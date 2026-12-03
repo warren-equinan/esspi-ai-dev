@@ -1,0 +1,12 @@
+{
+  "name": "esspi-marketplace",
+  "description": "Claude Code plugins for ESSPI AI-assisted software delivery",
+  "owner": { "name": "ESSPI" },
+  "plugins": [
+    {
+      "name": "esspi-ai-dev",
+      "source": "./plugins/esspi-ai-dev",
+      "description": "Parallel AI dev teams on AI Blueprint with code-enforced approval gates, safe worktrees, GitHub PR monitoring and branch sync"
+    }
+  ]
+}

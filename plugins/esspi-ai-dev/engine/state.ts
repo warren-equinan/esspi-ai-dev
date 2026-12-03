@@ -1,0 +1,66 @@
+// Persistent coordinator state: one JSON document guarded by a cross-process lock,
+// plus an append-only event log. All mutations go through Store.mutate().
+import { join } from "node:path";
+import { appendLine, readJson, withLock, writeJson, ensureDir } from "./fsx.ts";
+import type { RepoCtx } from "./paths.ts";
+import { DEFAULT_CONFIG, type Config, type State, type Task } from "./types.ts";
+import { EsspiError, now, redact } from "./util.ts";
+
+export const emptyState = (): State => ({
+  schema: 1, rev: 0, repo: null, teams: {}, tasks: {}, approvals: [],
+  monitor: { failures: 0, targets: {} },
+});
+
+export class Store {
+  ctx: RepoCtx;
+  constructor(ctx: RepoCtx) {
+    this.ctx = ctx;
+  }
+
+  get stateFile(): string { return join(this.ctx.stateDir, "state.json"); }
+  get lockFile(): string { return join(this.ctx.stateDir, "locks", "state.lock"); }
+  get eventsFile(): string { return join(this.ctx.stateDir, "events.jsonl"); }
+  get configFile(): string { return join(this.ctx.stateDir, "config.json"); }
+  lockPath(name: string): string { return join(this.ctx.stateDir, "locks", `${name}.lock`); }
+
+  /** Lock-free read: writes are atomic renames, so a reader always sees a complete document. */
+  read(): State {
+    const s = readJson<State>(this.stateFile, emptyState());
+    if (s.schema !== 1) throw new EsspiError("CORRUPT_STATE", `Unsupported state schema ${String((s as { schema: unknown }).schema)}.`);
+    return s;
+  }
+
+  mutate<T>(fn: (s: State) => T): T {
+    ensureDir(this.ctx.stateDir);
+    return withLock(this.lockFile, () => {
+      const s = this.read();
+      const result = fn(s);
+      s.rev += 1;
+      writeJson(this.stateFile, s);
+      return result;
+    });
+  }
+
+  config(): Config {
+    const c = readJson<Partial<Config>>(this.configFile, {});
+    return { ...DEFAULT_CONFIG, ...c, workspaceManager: { ...DEFAULT_CONFIG.workspaceManager, ...(c.workspaceManager ?? {}) }, sandbox: { required: process.env.ESSPI_SANDBOX_REQUIRED === "0" ? false : DEFAULT_CONFIG.sandbox.required, ...(c.sandbox ?? {}) } };
+  }
+
+  event(kind: string, data: Record<string, unknown> = {}): void {
+    appendLine(this.eventsFile, redact(JSON.stringify({ at: now(), kind, ...data })));
+  }
+
+  task(id: string): Task {
+    const t = this.read().tasks[id];
+    if (!t) throw new EsspiError("NO_TASK", `Unknown task ${id}`);
+    return t;
+  }
+
+  /** The active task of a team slot, or throws a helpful error. */
+  activeTask(s: State, team: string): Task {
+    const slot = s.teams[team];
+    const id = slot?.activeTaskId;
+    if (!id || !s.tasks[id]) throw new EsspiError("NO_ACTIVE_TASK", `Team ${team} has no active task.`);
+    return s.tasks[id]!;
+  }
+}

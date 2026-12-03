@@ -1,0 +1,286 @@
+// The `esspi` command: thin dispatcher over the coordinator. Deterministic; no model calls.
+import { existsSync, readdirSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  activateQueued, advance, cancel, cleanup, specCheck, conflictPropose, pendingKind, requestChanges, connectRepo, describePending, logsFor, openStore, planSubmit, publish, reportPrepare,
+  readTaskFile, resume, revisionsSubmit, startTeam, stop, syncComplete, syncTask, verifyRecord,
+} from "./coordinator.ts";
+import { EsspiError, redact, shortHash } from "./util.ts";
+import { tick } from "./monitor.ts";
+import { disable as wsDisable, enable as wsEnable, openText, setHidden, statusText as wsStatus, syncText } from "./workspace.ts";
+import { computeMetrics, formatMetrics } from "./metrics.ts";
+import { consumeAuthorization } from "./authorize.ts";
+import { PERMISSIONS_NOTES, recommendedPermissions } from "./permissions.ts";
+import { formatSandbox, proposedSandboxSettings, sandboxStatus, setSandboxRequired } from "./sandbox.ts";
+import { formatRecover, recoverTask, worktreeHealth } from "./recover.ts";
+import { previewStatus, startPreview, stopPreview, tailLog } from "./preview.ts";
+import { teamKey, TERMINAL_STATES, type Task, type TaskState } from "./types.ts";
+import { discover, formatReport } from "../scripts/setup-project.ts";
+import type { Store } from "./state.ts";
+
+
+function flag(args: string[], name: string): string | undefined {
+  const i = args.indexOf(name);
+  if (i < 0) return undefined;
+  const v = args[i + 1];
+  args.splice(i, v && !v.startsWith("--") ? 2 : 1);
+  return v && !v.startsWith("--") ? v : "true";
+}
+const has = (args: string[], name: string): boolean => flag(args, name) !== undefined;
+
+function table(rows: string[][]): string {
+  const w = rows[0]!.map((_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length)));
+  return rows.map((r) => r.map((c, i) => (c ?? "").padEnd(w[i]!)).join("  ").trimEnd()).join("\n");
+}
+
+function scopeTasks(store: Store, scope: string): Task[] {
+  const s = store.read();
+  const all = Object.values(s.tasks).filter((t) => !(TERMINAL_STATES as readonly string[]).includes(t.state) || scope === "history");
+  if (scope === "all" || scope === "history") return all;
+  const team = teamKey(scope);
+  return all.filter((t) => t.team === team);
+}
+
+function previewCell(t: Task): string {
+  const p = t.preview;
+  if (!p || p.state === "NOT_STARTED") return "NOT_STARTED";
+  return `${p.state}${p.state === "READY" && p.url ? ` ${p.url}${p.mode === "live" ? " (LIVE, unverified)" : ""}` : ""}`;
+}
+
+function statusText(store: Store, scope: string): string {
+  const tasks = scopeTasks(store, scope);
+  const s = store.read();
+  if (!tasks.length) return `No active tasks for ${scope}. Start one with: /esspi-ai-dev:team <n> "<what to build>"`;
+  const rows = [["TEAM", "TASK", "STATE", "SYNC", "PR", "PREVIEW", "TITLE"]];
+  for (const t of tasks) {
+    rows.push([`team${t.team}`, t.id, t.state, t.sync.state, t.pr?.number ? `#${t.pr.number} ${t.pr.state ?? ""}${t.pr.ci ? ` ci:${t.pr.ci}` : ""}` : "-", previewCell(t), t.title]);
+  }
+  const out = [table(rows)];
+  for (const t of tasks) {
+    const p = describePending(t);
+    if (p) out.push(`\nteam${t.team} needs you: ${p.what}`);
+    if (t.state === "QUEUED") out.push(`\nteam${t.team} is queued: ${t.sync.note ?? "waiting for another team's merge"}`);
+    if (t.blockedReason) out.push(`team${t.team} ${t.state}: ${t.blockedReason}`);
+    if (t.pr?.lastError) out.push(`team${t.team} GitHub status is UNKNOWN (${t.pr.lastError}); publishing is blocked until it can be verified.`);
+  }
+  for (const t of tasks) if (t.state !== "QUEUED" && !existsSync(t.worktree)) out.push(`\nteam${t.team} WORKTREE MISSING (${t.worktree}). Committed work is safe on ${t.branch}. Run from the main checkout: esspi recover team${t.team} --dry-run`);
+  out.push(`\n(last monitor poll: ${s.monitor.lastTickAt ?? "never"})`);
+  return out.join("\n");
+}
+
+function reportText(store: Store, scope: string): string {
+  const tasks = scopeTasks(store, scope);
+  if (!tasks.length) return "No active task.";
+  return tasks.map((t) => [
+    `Task ${t.id} — team ${t.team}: ${t.title}`, `  state: ${t.state}  sync: ${t.sync.state}  retries: ${t.retries}`,
+    `  branch: ${t.branch} -> ${t.targetRef}`, `  worktree: ${t.worktree}`,
+    t.plan ? `  plan: v${t.plan.version} (${shortHash(t.plan.hash)})` : "  plan: none",
+    t.verification ? `  verification: ${t.verification.passed ? "PASSED" : "NOT PASSED"} (${t.verification.requiredCount} required checks, ${t.verification.findings.length} findings) at code ${shortHash(t.verification.codeId)}` : "  verification: none",
+    t.report ? `  report: ${t.report.file}` : "  report: none",
+    t.pr?.url ? `  PR: ${t.pr.url} (${t.pr.state}, ci ${t.pr.ci ?? "?"}, review ${t.pr.reviewDecision ?? "none"})` : "  PR: none",
+  ].join("\n")).join("\n\n");
+}
+
+/**
+ * Fail closed when ESSPI's state looks MISSING while team worktrees exist. Found by sandbox testing: inside the OS sandbox a denied folder is replaced by an EMPTY
+ * mount, so an `esspi` that was not excluded from the sandbox silently saw "no tasks" instead of an error. Starting from an empty state could create duplicate teams.
+ */
+export function assertStatePresent(store: Store): void {
+  if (process.env.ESSPI_ALLOW_EMPTY_STATE === "1" || existsSync(store.stateFile)) return;
+  const names = existsSync(store.ctx.worktreesDir) ? readdirSync(store.ctx.worktreesDir).filter((n) => /^team\d+-/.test(n)) : [];
+  if (!names.length) return;
+  throw new EsspiError("STATE_MISSING", `ESSPI's state for this repository is missing or hidden, but team worktrees exist (${names.join(", ")}). Most likely 'esspi' is running inside the OS sandbox without being excluded from it (add "esspi *" to sandbox.excludedCommands), or the state folder was deleted (${store.ctx.stateDir}). Refusing to continue: working from an empty state could create duplicate teams or lose approvals.`);
+}
+
+const STATE_FREE_VERBS = new Set(["help", "setup-check", "paths", "permissions", "sandbox-check", "sandbox"]);
+
+export function main(argv: string[]): number {
+  const args = [...argv];
+  const verb = args.shift() ?? "help";
+  const json = has(args, "--json");
+  const print = (s: string): void => console.log(redact(s));
+  try {
+    // `coordinator <scope> <verb> ...` is the form used by the slash command; normalize it.
+    if (verb === "coordinator") {
+      const scope = args.shift() ?? "";
+      const v = args.shift() ?? "status";
+      if (scope === "workspace") return main(["workspace", v, ...args]);
+      if (["approve", "revise", "reject"].includes(v)) {
+        print("Approvals are recorded only from a message you type yourself (the approvals hook). Type it as your own message, for example:\n  /esspi-ai-dev:coordinator " + scope + " " + v + " plan");
+        return 0;
+      }
+      if (v === "preview") { const sv = args[0] === "status" || args[0] === "stop" ? args.shift()! : "start"; return main(["preview", sv, scope, ...args]); }
+      if (v === "pr") return main(["pr-status", scope, ...args.slice(args[0] === "status" ? 1 : 0)]);
+      if (v === "conflicts" && scope !== "all") return main(["conflicts", scope, ...args]);
+      return main([v, scope, ...args]);
+    }
+    if (verb === "help") {
+      print("esspi: start <n> <title> [--after <team>] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs teamN | report teamN | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor | setup-check [--apply]\nAgent-only: plan-submit, verify-record, revisions-submit, report-prepare, advance, publish, conflict-propose, sync-complete");
+      return 0;
+    }
+    const store = openStore(process.cwd());
+    if (!STATE_FREE_VERBS.has(verb)) assertStatePresent(store);
+
+    switch (verb) {
+      case "setup-check": {
+        const apply = has(args, "--apply");
+        if (apply) { consumeAuthorization(store, "setup-apply", "*", []); if (args.includes("--enable-workspace")) consumeAuthorization(store, "workspace", "enable", []); }
+        const report = discover(store.ctx, { blueprintCli: !has(args, "--no-blueprint-cli") });
+        print(json ? JSON.stringify(report, null, 2) : formatReport(report));
+        if (apply) {
+          if (report.blockers.length) { print("\nNot saving: blockers must be resolved first."); return 2; }
+          const wantWs = has(args, "--enable-workspace");
+          const meta = connectRepo(store, { remote: flag(args, "--remote"), target: flag(args, "--target") });
+          if (wantWs) print(wsEnable(store));
+          store.mutate((s) => { if (s.repo) s.repo.validatedAt = new Date().toISOString(); });
+          print(`\nSaved non-secret repository metadata (${meta.provider}, target ${meta.targetRef}). No remote changes were made.`);
+        }
+        return report.blockers.length ? 2 : 0;
+      }
+      case "start": {
+        const remote = flag(args, "--remote"); const target = flag(args, "--target");
+        const after = (flag(args, "--after") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+        const team = args.shift() ?? "";
+        const t = startTeam(store, { team, title: args.join(" "), remote, target, after });
+        if (t.state === "QUEUED") {
+          print(json ? JSON.stringify(t, null, 2) : [`Team ${t.team} QUEUED task ${t.id}: ${t.title}`, `It waits for: ${(t.dependsOn ?? []).map((id) => { const d = store.read().tasks[id]; return d ? `team ${d.team} (${d.title})` : id; }).join(", ")}.`,
+            "No worktree exists yet. When GitHub confirms the merge, the next status/monitor poll creates the worktree from the updated target and starts this team. Nothing for you to do now; check with: /esspi-ai-dev:coordinator all status"].join("\n"));
+          return 0;
+        }
+        print(json ? JSON.stringify(t, null, 2) : [
+          `Team ${t.team} claimed task ${t.id}: ${t.title}`, `Branch:   ${t.branch}`, `Worktree: ${t.worktree}`, `Target:   ${t.targetRef} (${shortHash(t.baseSha)})`, `Run dir:  ${t.runDir}`,
+          t.sync.state === "UNKNOWN" ? `Warning: ${t.sync.note}` : "",
+          "", "Work ONLY inside the worktree. If this session is not already in it, run:", `  cd "${t.worktree}" && claude`,
+        ].filter(Boolean).join("\n"));
+        return 0;
+      }
+      case "activate": { tick(store, { force: true }); const r = activateQueued(store); print(r.map((a) => `team${a.team}: ${a.result} — ${a.detail}`).join("\n") || "No queued tasks."); return 0; }
+      case "status": { if (!has(args, "--no-refresh")) tick(store); print(json ? JSON.stringify(scopeTasks(store, args[0] ?? "all"), null, 2) : statusText(store, args[0] ?? "all")); return 0; }
+      case "metrics": {
+        const scope = args[0] ?? "all";
+        const all = scope === "history" ? scopeTasks(store, "history") : Object.values(store.read().tasks).filter((t) => scope === "all" || t.team === teamKey(scope) || t.id === scope);
+        const ms = all.map((t) => computeMetrics(store, t));
+        print(json ? JSON.stringify(ms, null, 2) : ms.map(formatMetrics).join("\n\n") || "No tasks.");
+        return 0;
+      }
+      case "pending": {
+        const tasks = scopeTasks(store, args[0] ?? "all"); const lines: string[] = [];
+        if (json) { print(JSON.stringify(tasks.map((t) => ({ team: t.team, taskId: t.id, state: t.state, pending: pendingKind(t) })), null, 2)); return 0; }
+        for (const t of tasks) { const p = describePending(t); if (p) lines.push(`team${t.team} (${t.id}): ${p.what}${p.how.length ? "\n  " + p.how.join("\n  ") : ""}`); }
+        print(lines.join("\n\n") || "Nothing is waiting for you."); return 0;
+      }
+      case "logs": {
+        const n = Number(flag(args, "-n") ?? 50); const t = scopeTasks(store, args[0] ?? "all")[0];
+        print(t ? logsFor(store, t.id, n).join("\n") || "(no events)" : "No task."); return 0;
+      }
+      case "permissions": {
+        const rec = recommendedPermissions(store.config().protectedPaths);
+        print(json ? JSON.stringify(rec, null, 2) : [JSON.stringify(rec, null, 2), "", ...PERMISSIONS_NOTES.map((n) => `- ${n}`)].join("\n"));
+        return 0;
+      }
+      case "sandbox-check": {
+        const st = sandboxStatus(store.ctx, store.config().sandbox.required);
+        print(json ? JSON.stringify(st, null, 2) : formatSandbox(st));
+        if (has(args, "--settings")) print("\nSandbox settings verified on Claude Code 2.1.335 (Ubuntu 24.04 / WSL2) in an isolated Next.js sample project, see docs/SANDBOX-TEST.md. Review before adopting; ESSPI does not apply them for you:\n" + JSON.stringify(proposedSandboxSettings(), null, 2) + "\nAlso: run npm with its cache in the writable temp folder, e.g. export npm_config_cache=\"$TMPDIR/npm-cache\" (the default ~/.npm is read-only inside the sandbox).");
+        return st.required && !st.ready ? 5 : 0;
+      }
+      case "sandbox": {
+        const mode = args[0];
+        if (mode === "require" || mode === "optional") consumeAuthorization(store, "sandbox-policy", mode, []);
+        if (mode !== "require" && mode !== "optional") { print("usage: esspi sandbox require | optional   (this changes only ESSPI's own configuration, never Claude Code settings)"); return 64; }
+        setSandboxRequired(store, mode === "require");
+        print(mode === "require" ? "Sandbox is now REQUIRED for this repository: ESSPI will refuse to start teams until 'esspi sandbox-check' reports READY, and the guard refuses any command that asks to run with the sandbox disabled." : "Sandbox is now optional for this repository.");
+        return 0;
+      }
+      case "doctor": {
+        const tasks = scopeTasks(store, args[0] ?? "all");
+        print(tasks.map((t) => { const h = worktreeHealth(store, t); return h.ok ? `team${t.team} (${t.id}): healthy` : `team${t.team} (${t.id}): PROBLEM\n${h.problems.map((p) => `  - ${p.code}: ${p.detail}`).join("\n")}\n  next: ${h.problems.some((p) => p.code === "WORKTREE_MISSING") ? `esspi recover team${t.team} --dry-run   (then without --dry-run; run it from the main checkout)` : "see above; ESSPI will not change anything that holds your work"}`; }).join("\n") || "No active tasks.");
+        return 0;
+      }
+      case "recover": { const r = recoverTask(store, args.find((a) => !a.startsWith("--")) ?? "", { dryRun: args.includes("--dry-run") }); print(formatRecover(r)); return r.action === "refused" || r.action === "blocked" ? 4 : 0; }
+      case "spec-check": {
+        const t = store.activeTask(store.read(), teamKey(args[0] ?? ""));
+        const st = specCheck(store, t);
+        print(st.kind === "ok" ? `Spec contract OK (matches the approved contract${st.via === "archive" ? "; validated against the archived spec" : ""}). Progress edits are fine.` : st.kind === "not-protected" ? `Spec not protected: ${st.why}.` : `SPEC CHANGED: ${st.why}.\n${st.diff}\nFresh Plan Approval is required; this is enforced automatically at verify-record, report-prepare and publish.`);
+        return st.kind === "drift" ? 3 : 0;
+      }
+      case "paths": {
+        const c = store.ctx;
+        print(["ESSPI locations for this repository (read-only; nothing is changed):", `  state (tasks, approvals, logs, previews, workspace file): ${c.stateDir}`, `  task worktrees:  ${c.worktreesDir}`, `  task run folders: ${c.runsDir}`, `  config override: ${store.configFile}`, `  state root for ALL repositories: ${dirname(c.stateDir)}`].join("\n"));
+        return 0;
+      }
+      case "workspace": {
+        const sv = args.shift() ?? "status";
+        if (sv === "open" || sv === "enable" || sv === "disable") consumeAuthorization(store, "workspace", sv, []);
+        if (sv === "status") print(wsStatus(store));
+        else if (sv === "open") print(openText(store));
+        else if (sv === "sync") print(syncText(store, has(args, "--rebuild")));
+        else if (sv === "enable") print(wsEnable(store));
+        else if (sv === "disable") print(wsDisable(store));
+        else if (sv === "remove" || sv === "add") print(setHidden(store, args[0] ?? "", sv === "remove"));
+        else { print("workspace: open | sync [--rebuild] | status | remove teamN | add teamN | enable | disable"); return 64; }
+        return 0;
+      }
+      case "preview": {
+        const sv = args.shift() ?? "status"; const scope = args.shift() ?? "all";
+        if (sv === "status") {
+          const rows = previewStatus(store, scope);
+          print(rows.length ? rows.map((r) => [`team${r.team} (${r.taskId}, workflow ${r.workflowState}): preview ${r.preview.state}${r.preview.mode === "live" && r.preview.state === "READY" ? " [LIVE, NOT verified]" : ""}`, r.preview.url ? `  url: ${r.preview.url}` : "", r.preview.codeId ? `  code version: ${shortHash(r.preview.codeId)}` : "", r.preview.log ? `  log: ${r.preview.log}` : "", r.preview.note ? `  ${r.preview.note}` : "", ...(r.preview.warnings ?? []).map((w) => `  warning: ${w}`)].filter(Boolean).join("\n")).join("\n\n") : "No active teams.");
+          return 0;
+        }
+        if (sv === "stop") { print(stopPreview(store, scope).detail); return 0; }
+        if (sv === "logs") { const t = previewStatus(store, scope)[0]; print(t ? tailLog(t.preview.log, 40) : "No preview."); return 0; }
+        const wantFlags = ["--live", "--install", "--allow-shared-services", "--port"].filter((f) => args.includes(f));
+        consumeAuthorization(store, "preview", teamKey(scope), wantFlags);
+        const port = flag(args, "--port");
+        const r = startPreview(store, scope, { live: has(args, "--live"), install: has(args, "--install"), allowSharedServices: has(args, "--allow-shared-services"), port: port ? Number(port) : undefined });
+        print([...r.messages, r.reused ? "" : `Preview READY for team ${scope.replace(/^team/i, "")}: ${r.preview.url}`, r.reused ? `Preview: ${r.preview.url}` : "", `Showing: ${r.preview.mode === "live" ? "LIVE work in progress (UNVERIFIED, unstable)" : `verified code version ${shortHash(r.preview.codeId ?? "")}`} | command: ${r.preview.command} | log: ${r.preview.log}`, ...(r.preview.warnings ?? []).map((w) => `Warning: ${w}`), "A preview is for your own QA. It is not an approval and does not publish anything. Stop it with: /esspi-ai-dev:coordinator team" + scope.replace(/^team/i, "") + " preview stop"].filter(Boolean).join("\n"));
+        return 0;
+      }
+      case "report": print(reportText(store, args[0] ?? "all")); return 0;
+      case "stop": { const t = stop(store, args[0] ?? ""); print(`Team ${t.team} paused at a safe point. Progress and files are preserved. Resume with: /esspi-ai-dev:coordinator team${t.team} resume`); return 0; }
+      case "resume": { const t = resume(store, args[0] ?? ""); print(`Team ${t.team} resumed at ${t.state}.`); return 0; }
+      case "cancel": { const r = cancel(store, args[0] ?? ""); print(`Team ${r.task.team} task cancelled; the team is free. Worktree and branch were kept${r.dirty ? " (it has uncommitted changes, preserved)" : ""}: ${r.task.worktree}`); return 0; }
+      case "advance": { const t = advance(store, args[0] ?? "", (args[1] ?? "") as TaskState); print(`Team ${t.team}: ${t.state}`); return 0; }
+      case "plan-submit": {
+        const team = args.shift() ?? ""; const files = (flag(args, "--files") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+        const r = planSubmit(store, team, args[0] ?? "", files);
+        print(`Plan v${r.version} recorded (version ${shortHash(r.hash)}). Waiting for the developer's decision; do NOT edit code.\n${r.warnings.map((w) => "Warning: " + w).join("\n")}`); return 0;
+      }
+      case "verify-record": {
+        let input: Parameters<typeof verifyRecord>[2];
+        try { input = JSON.parse(readTaskFile(store, args[0] ?? "", args[1] ?? "")); } catch (e) { if (e instanceof EsspiError) throw e; throw new EsspiError("BAD_INPUT", "The verification file is not valid JSON."); }   // never echo file content in an error
+        const r = verifyRecord(store, args[0] ?? "", input);
+        print(`Verification ${r.passed ? "PASSED" : "NOT passed"}; ${r.substantive} substantive finding(s). Next: ${r.next}`); return 0;
+      }
+      case "revisions-submit": { const r = revisionsSubmit(store, args[0] ?? "", args[1] ?? ""); print(`Revision proposal v${r.version} (${shortHash(r.hash)}) recorded. Waiting for the developer's decision.`); return 0; }
+      case "report-prepare": {
+        const team = args.shift() ?? ""; const title = flag(args, "--title") ?? ""; const body = flag(args, "--body-file") ?? "";
+        const r = reportPrepare(store, team, { title, bodyFile: body });
+        print(`Final report ready (version ${shortHash(r.hash)}): ${r.reportFile}\nPresent it to the developer. Remote publishing needs PR Creation Approval.`); return 0;
+      }
+      case "publish": { const r = publish(store, args[0] ?? ""); print(`${r.created ? "Created" : "Updated"} PR #${r.pr.number}: ${r.pr.url}\nThis is NOT a merge. CI and human review happen in GitHub; a human merges.`); return 0; }
+      case "pr-status": { tick(store, { force: true }); print(reportText(store, args[0] ?? "all")); return 0; }
+      case "monitor": { const r = tick(store, { force: has(args, "--force") }); print(r.ran ? `Poll done. ${r.changes.join("; ") || "No changes."}${r.offline ? " (offline: " + r.reason + ")" : ""}` : `Skipped: ${r.reason}`); return 0; }
+      case "sync": {
+        tick(store, { force: true });
+        const scope = args[0] ?? "all"; const out = scopeTasks(store, scope).map((t) => { const r = syncTask(store, t.team); return `team${r.team}: ${r.result} — ${r.detail}`; });
+        print(out.join("\n") || "No active tasks to sync."); return 0;
+      }
+      case "conflicts": {
+        const tasks = scopeTasks(store, args[0] ?? "all").filter((t) => ["CONFLICT", "WAITING_CONFLICT_APPROVAL", "SYNCING"].includes(t.sync.state));
+        print(tasks.map((t) => `team${t.team}: ${t.sync.state} — ${(t.sync.conflictFiles ?? t.conflict?.files ?? []).join(", ")}${describePending(t) ? "\n  " + describePending(t)!.how.join("\n  ") : ""}`).join("\n") || "No conflicts."); return 0;
+      }
+      case "request-changes": { const team = args.shift() ?? ""; const t = requestChanges(store, team, args.join(" ")); print(`Team ${t.team}: changes requested; a revision proposal is needed (state ${t.state}). The existing PR is unchanged until a fresh PR update approval.`); return 0; }
+      case "cleanup": { const r = cleanup(store, args[0] ?? ""); print(r.detail); return 0; }
+      case "conflict-propose": { const r = conflictPropose(store, args[0] ?? "", args[1] ?? ""); print(`Conflict proposal recorded (${shortHash(r.hash)}). Waiting for the developer's decision.`); return 0; }
+      case "sync-complete": { const r = syncComplete(store, args[0] ?? ""); print(r.detail); return 0; }
+      default:
+        print(`Unknown command '${verb}'. Try: esspi help`); return 64;
+    }
+  } catch (e) {
+    const err = e as EsspiError;
+    console.error(redact(`esspi: ${err.message}`));
+    return err instanceof EsspiError ? 1 : 70;
+  }
+}

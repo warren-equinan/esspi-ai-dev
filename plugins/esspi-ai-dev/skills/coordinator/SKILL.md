@@ -1,0 +1,39 @@
+---
+name: coordinator
+description: Status, pending approvals, logs, reports, stop/resume/cancel, PR status and branch sync across teams. Approvals are typed here too. Usage /esspi-ai-dev:coordinator <all|teamN> <status|pending|logs|report|stop|resume|cancel|sync|conflicts|pr status|approve ...|revise ...|reject ...>.
+argument-hint: <all|teamN> <command> [plan|revisions|pr|conflicts] ["feedback"]
+disable-model-invocation: true
+allowed-tools: Bash(esspi *)
+---
+
+Arguments: `$ARGUMENTS`
+
+**Requests that need the developer's own typed message.** `preview` (start), `workspace open|enable|disable`, `sandbox require|optional` run outside the OS sandbox or change
+its policy, so `esspi` refuses them unless the developer typed that exact request (the hook records it: one use, 10 minutes, only the flags typed). If `esspi` answers
+"needs YOUR explicit request", relay the exact command to the developer and stop. Never add `--install`, `--live` or `--allow-shared-services` on your own, and never look for another way.
+
+**Decisions (approve / revise / reject).** If the arguments contain `approve`, `revise` or `reject`, do NOT run any command.
+A hook has already read the message you typed and recorded the decision, and added a line starting with `[esspi]` to your
+context. Repeat that line to the developer exactly. If there is no such line, say the decision was NOT recorded and
+nothing was approved. You can never approve on a developer's behalf.
+
+**Everything else:** run exactly one command and print its output unchanged, with no extra analysis:
+
+`esspi coordinator $ARGUMENTS`
+
+Examples: `all status`, `all pending`, `team1 logs`, `team1 report`, `team1 stop`, `team1 resume`, `team1 cancel`,
+`team1 pr status`, `all sync`, `all conflicts`, `team2 sync`. `team1 preview`, `team1 preview status`, `team1 preview stop`, `all preview status`. A preview starts only when the developer
+asked, shows the **verified** code on `127.0.0.1` (refused if unverified; add `--live` only if they ask for an explicitly
+unstable view of work in progress), and never installs packages unless they ask for `--install`. If it reports a possibly
+production endpoint, relay that and do NOT add `--allow-shared-services` on your own. 
+`all doctor` checks every team's worktree health; `team1 recover` (try `--dry-run` first) rebuilds a worktree that was removed by hand from its branch, restores archived run files, never forces or overwrites anything, lists what cannot be recovered, and leaves the team PAUSED for you to resume. Run recover from the main checkout.
+`all activate` starts queued teams whose dependencies have merged (it also happens automatically on each status/monitor poll).
+`team1 metrics` / `all metrics` show real measurements for a task: elapsed split into active vs waiting, approvals, revision cycles, agent calls, and
+tokens from the linked session transcripts. Anything not measured prints `n/a`; cost is never estimated.
+
+**Editor view (optional, off by default):** `workspace enable` (opt-in), `workspace status`, `workspace sync`, `workspace open`,
+`workspace remove team2`, `workspace add team2`, `workspace disable`. `open` launches VS Code in a NEW window and only when the
+developer asked; never run it on your own. It is a read-only view of the team worktrees: it does not change any team, branch,
+approval or preview, and it is not a security boundary. Stop preserves progress. Cancel keeps the worktree and branch and never discards edits.
+
+If the output says a team needs a decision, show the exact commands it lists.

@@ -1,0 +1,21 @@
+{
+  "name": "EXAMPLE: replace every value; no results exist for this suite",
+  "project": {
+    "path": "<ABSOLUTE-PATH-TO-THE-PROJECT-REPO>",
+    "ref": "main",
+    "prepare": ["npm ci"],
+    "verify": "npm test && npm run build"
+  },
+  "tasks": [
+    { "id": "t1-small", "title": "Develop the header", "size": "small", "buildPlanIds": ["1"], "acceptance": ["test -f components/Header.tsx"] },
+    { "id": "t2-small", "title": "Develop the footer", "size": "small", "buildPlanIds": ["2"], "acceptance": ["test -f components/Footer.tsx"] }
+  ],
+  "arms": {
+    "esspi": { "pluginDir": "<ABSOLUTE-PATH-TO-THIS-CLONE>/plugins/esspi-ai-dev" },
+    "isaac": { "pluginDir": "<ABSOLUTE-PATH-TO-ISAAC-AI-DEV-PLUGIN-DIR>", "ref": "main-with-ai-dev-setup", "validatedAgainstLiveRun": false }
+  },
+  "limits": { "maxBudgetUsdPerCall": 3, "maxBudgetUsdPerTask": 12, "maxContinues": 3, "maxTurnsPerCall": 60, "maxCallsPerTask": 14 },
+  "allowedTools": ["Bash(esspi *)", "Bash(ai-dev-orch *)", "Bash(git *)", "Bash(npm *)", "Bash(npx *)", "Bash(node *)", "Agent", "Read", "Write", "Edit", "Glob", "Grep"],
+  "permissionMode": "acceptEdits",
+  "model": "sonnet"
+}

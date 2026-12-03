@@ -1,0 +1,43 @@
+# Dependencies and build output
+node_modules/
+coverage/
+dist/
+
+# Secrets and credentials: never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+credentials*.json
+*.token
+
+# Local Claude Code state and machine-specific settings
+.claude/settings.local.json
+.claude/worktrees/
+.claude/esspi-runs/
+
+# ESSPI runtime state (lives in ~/.esspi-ai-dev by default; ignored in case ESSPI_STATE_HOME points inside the repo)
+.esspi-ai-dev/
+.esspi-state/
+*.code-workspace
+*.code-workspace.bak
+preview-resources-*.json
+
+# Benchmark output: generated templates, per-run copies of the test project, logs and results
+bench/results/
+bench/template-*/
+bench/work-*/
+bench/state-*/
+
+# Editor / OS / temp files
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.swp
+.idea/
+.vscode/

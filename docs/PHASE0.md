@@ -1,0 +1,19 @@
+# Phase 0: discovery findings (verified on this machine, 2026-12-03)
+
+| Question | Finding | Consequence |
+|---|---|---|
+| Can Node run the TypeScript without a build? | Yes, Node 24.19 strips types (`.mjs` importing `.ts` works). | Zero dependencies, no build step. Needs Node >= 22.18; code uses erasable syntax only (checked with `erasableSyntaxOnly`). |
+| Can agents call Blueprint skills? | **No.** Every Blueprint skill is `disable-model-invocation: true`. | Agents read `.claude/skills/<name>/SKILL.md` and follow it as if the developer typed it (the pattern Isaac's plugin uses). |
+| Blueprint skill names | `onboard adopt feature implement tests check audit complete ci doctor status ...` exist (v1.9.0). `blueprint/config.json` holds `git.featureBranchPrefix: "feature/"`. | Branches are `feature/team<N>-<slug>-<id>`. |
+| `/complete` behavior | Makes the work commit **and squash-merges after asking**. | ESSPI runs it only up to the work commit; PR + human merge replace the merge. |
+| `/complete` edits `blueprint/` and `.claude/` after verification | Yes (archives spec, updates plans). | "Verified code identity" is a tree hash of the code **excluding** `blueprint/` and `.claude/`. |
+| Worktrees under `.claude/worktrees/` | Works; `git rev-parse --git-common-dir` resolves identically from every worktree. | Shared state root `~/.esspi-ai-dev/<hash-of-common-dir>`. |
+| Re-rooting a running session | Only `EnterWorktree` (paths under `.claude/worktrees/`) or a new `cd <wt> && claude`. Hook `cwd` follows the worktree. | `team` tries EnterWorktree and prints the exact fallback. |
+| Agent Teams | Experimental, 1 team/session, no nesting, die with the lead. | Each ESSPI team is its own top-level session with on-demand subagents. |
+| Hooks | PreToolUse can deny; UserPromptSubmit can add context; SessionStart exists; hooks fire inside subagents (`agent_type`/`agent_id` in input). Plugin subagents ignore `hooks`/`permissionMode`; plugin-level hooks still apply. | Gates live in plugin hooks + the `esspi` CLI. |
+| `git merge-tree --write-tree` | git 2.43: exit 0 clean / 1 conflict. Tests confirm worktree and HEAD are untouched. | Used for read-only simulation (needs git >= 2.38). |
+| gh 2.45 JSON fields | All fields needed by the monitor exist. `gh auth status --hostname` works; no `--json`. | Monitor and publish use only these. |
+| Claude Code 2.1.300 -> **2.1.335** (upgraded 2026-12-03 with your approval, via `claude update`) | 2.1.300 lacked `permissions.blockWritesOutsideWorkingDirectories` (added 2.1.314) and several built-in permission/sandbox security fixes (2.1.319-2.1.325). The plugin never depended on them. On 2.1.335: all 100 tests, strict validation, a live guard-hook denial and live metrics session linking pass; hooks receive `session_id` and `transcript_path` in SessionStart, UserPromptSubmit and PreToolUse. | Tested on 2.1.335 (7 runs, no bypass mode): the setting blocks Write/Edit outside the working directory, including inside sub-agents, but does NOT block Bash writes. ESSPI's per-team run folder now lives inside the worktree (`.esspi/run`), so the setting works with no extra configuration (verified live: own run folder writable; original checkout and other teams' folders blocked). Not enabled by ESSPI; documented in README "Optional hardening". |
+| Background monitor on WSL | Not testable non-interactively (closing a terminal). | Lazy polling instead: every `esspi status/sync/publish` and SessionStart reconciles; no daemon. |
+| Plain-subagent inheritance of deny rules/sandbox | **Unverified.** | Nothing relies on it; hooks apply to subagents. |
+| The user's real project (EyeClinic) | Remotes are **Bitbucket** (3 remotes, with credentials embedded in the URLs), Blueprint 1.9.0 working, no tests, no CI, no `Verify:` command. | Bitbucket is excluded for now (decision 2026-12-03). ESSPI treats the host as unsupported: local work runs, remote publishing is blocked. |

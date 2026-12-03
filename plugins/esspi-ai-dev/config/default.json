@@ -1,0 +1,11 @@
+{
+  "_comment": "Defaults. Override per repository in ~/.esspi-ai-dev/<repoId>/config.json (run 'esspi setup-check' to see the path via state). Changing models: edit 'model:' in agents/*.md.",
+  "maxRepairAttempts": 2,
+  "pollIntervalSeconds": 60,
+  "previewPortStart": 3001,
+  "protectedBranches": ["main", "master", "develop", "release"],
+  "mergeStrategy": "merge",
+  "githubHosts": [],
+  "workspaceManager": { "enabled": false },
+  "worktreeSetup": false
+}

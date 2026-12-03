@@ -1,0 +1,4 @@
+#!/usr/bin/env node
+// esspi: deterministic coordinator CLI (on the Bash PATH while the plugin is enabled).
+import { main } from "../engine/cli.ts";
+process.exitCode = main(process.argv.slice(2));

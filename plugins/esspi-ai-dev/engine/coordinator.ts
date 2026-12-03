@@ -1,0 +1,694 @@
+// The Main Coordinator: deterministic operations on teams and tasks. No model calls anywhere in here.
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
+import { isApproved, releaseSlot } from "./approval.ts";
+import { ensureDir, atomicWrite } from "./fsx.ts";
+import {
+  changedFiles, codeIdentity, createWorktree, diffStat, excludeLocally, fetchRemote, forbiddenCommitted, git, gitOk, hasConflictMarkers,
+  headSha, isAncestor, isClean, mergeTargetInto, prHash, remoteUrlRaw, remotes, revParse, simulateMerge, uncoveredFiles,
+} from "./git.ts";
+import { resolveRepo, realish, isInside } from "./paths.ts";
+import { parseRemote, providerFor, providerIdFor, type Provider, type RepoRef } from "./provider.ts";
+import { Store } from "./state.ts";
+import { teamKey, type Check, type Finding, type RepoMeta, type State, type Task, type TaskState } from "./types.ts";
+import { EsspiError, newId, now, redact, sha256, shortHash, slugify } from "./util.ts";
+import { isTerminal, markState, transition, WRITE_STATES } from "./workflow.ts";
+import { stopOwnedPreview } from "./preview.ts";
+import { archiveRunDir, checkpointRunDir, prepareRunDir } from "./rundir.ts";
+import { needWorktree } from "./recover.ts";
+import { assertSandboxIfRequired } from "./sandbox.ts";
+import { contractDiff, parseContract, readActiveSpec, specStatus, DEFAULT_PROGRESS_SECTIONS } from "./spec.ts";
+import { safeReconcile } from "./workspace.ts";
+
+// ---- provider injection (tests use a fake; production uses the registry) -------------------------------
+let providerOverride: Provider | null = null;
+export const setProviderOverride = (p: Provider | null): void => { providerOverride = p; };
+export function providerOf(meta: RepoMeta | null): Provider | null {
+  if (providerOverride) return providerOverride;
+  return meta ? providerFor(meta.provider) : null;
+}
+export const repoRef = (m: RepoMeta): RepoRef | null => (m.host && m.owner && m.repo ? { host: m.host, owner: m.owner, repo: m.repo } : null);
+
+export function openStore(cwd: string): Store {
+  return new Store(resolveRepo(cwd));
+}
+
+const SHARED_FILE_HINTS = ["package.json", "lock", "tsconfig", "globals.css", "global.css", "next.config", "tailwind.config", "blueprint/build-plan.md", "blueprint/project-plan.md", "types/", "api/"];
+
+// ---- repository connection (read-only detection; saves non-secret metadata only) ------------------------
+export function connectRepo(store: Store, opts: { remote?: string; target?: string } = {}): RepoMeta {
+  const existing = store.read().repo;
+  if (existing && !opts.remote && !opts.target) return existing;
+  const rs = remotes(store.ctx.repoRoot);
+  if (rs.length === 0) throw new EsspiError("NO_REMOTE", "This repository has no remote. Ask your developer to approve connecting a remote; ESSPI will not create or change one.");
+  let remote = opts.remote;
+  if (!remote) {
+    if (rs.length === 1) remote = rs[0]!.name;
+    else if (rs.some((r) => r.name === "origin")) remote = "origin";
+    else throw new EsspiError("AMBIGUOUS_REMOTE", `Several remotes found (${rs.map((r) => r.name).join(", ")}). Re-run with --remote <name>.`);
+  }
+  if (!rs.some((r) => r.name === remote)) throw new EsspiError("NO_REMOTE", `Remote '${remote}' is not configured.`);
+  const ref = parseRemote(remoteUrlRaw(store.ctx.repoRoot, remote));
+
+  let target = opts.target;
+  if (!target) {
+    const sym = git(store.ctx.repoRoot, ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`]);
+    if (sym.code === 0 && sym.out.trim()) target = sym.out.trim();
+    else target = ["main", "master"].map((b) => `${remote}/${b}`).find((r) => revParse(store.ctx.repoRoot, r));
+  }
+  if (!target || !revParse(store.ctx.repoRoot, target)) {
+    throw new EsspiError("AMBIGUOUS_TARGET", `Cannot determine the target branch for remote '${remote}'. Re-run with --target <remote>/<branch>.`);
+  }
+  const cfgHosts = (store.config() as unknown as { githubHosts?: string[] }).githubHosts ?? [];
+  const meta: RepoMeta = {
+    provider: ref ? providerIdFor(ref.host, cfgHosts) : "unknown",
+    remote, host: ref?.host, owner: ref?.owner, repo: ref?.repo, targetRef: target,
+  };
+  store.mutate((s) => { s.repo = meta; });
+  store.event("repo-connected", { provider: meta.provider, host: meta.host, repo: meta.owner && `${meta.owner}/${meta.repo}`, target });
+  return meta;
+}
+
+// ---- team start ---------------------------------------------------------------------------------------
+/** Resolve `--after` tokens (team numbers or task ids) to the tasks they refer to. */
+function resolveDependencies(s: State, team: string, tokens: string[]): Task[] {
+  const out: Task[] = [];
+  for (const raw of tokens) {
+    const tok = raw.trim();
+    if (!tok) continue;
+    let dep: Task | undefined;
+    if (/^T-/.test(tok)) dep = s.tasks[tok];
+    else {
+      const slot = s.teams[teamKey(tok)];
+      dep = (slot?.activeTaskId ? s.tasks[slot.activeTaskId] : undefined) ?? (slot?.lastTaskId ? s.tasks[slot.lastTaskId] : undefined);
+    }
+    if (!dep) throw new EsspiError("NO_DEPENDENCY", `Cannot wait for '${tok}': no such team or task.`);
+    if (dep.team === team) throw new EsspiError("SELF_DEPENDENCY", "A team cannot wait for itself.");
+    if (dep.state === "CANCELLED") throw new EsspiError("DEPENDENCY_CANCELLED", `${dep.id} (team ${dep.team}) was cancelled, so waiting for it would never end.`);
+    if (!out.some((x) => x.id === dep!.id)) out.push(dep);
+  }
+  return out;
+}
+
+export function startTeam(store: Store, args: { team: string; title: string; remote?: string; target?: string; after?: string[] }): Task {
+  const team = teamKey(args.team);
+  if (!/^\d+$/.test(team)) throw new EsspiError("BAD_TEAM", "Team must be a number, for example 1 or team1.");
+  if (!args.title.trim()) throw new EsspiError("BAD_TITLE", "A task title is required.");
+  assertSandboxIfRequired(store);                                       // never starts unconfined work when the sandbox is required but not ready
+  const meta = connectRepo(store, { remote: args.remote, target: args.target });
+  const waitingFor = resolveDependencies(store.read(), team, args.after ?? []).filter((d) => d.state !== "COMPLETED");
+  const fetched = fetchRemote(store.ctx.repoRoot, meta.remote); // refresh the target ref (fails soft when offline)
+  excludeLocally(store.ctx.repoRoot, [".claude/worktrees/", ".claude/esspi-runs/", ".esspi/"]);
+
+  const created = store.mutate((s): Task => {
+    s.teams[team] ??= { id: team, activeTaskId: null };
+    const slot = s.teams[team]!;
+    if (slot.activeTaskId) {
+      const t = s.tasks[slot.activeTaskId];
+      throw new EsspiError("TEAM_BUSY", `Team ${team} is busy with ${slot.activeTaskId} "${t?.title ?? ""}" (${t?.state ?? "?"}). It will not be replaced. Use another team number, or stop/cancel it first.`);
+    }
+    let id = newId("T");
+    while (s.tasks[id]) id = newId("T");
+    const slug = slugify(args.title);
+    const branch = `feature/team${team}-${slug}-${id.slice(-4)}`;
+    const worktree = join(store.ctx.worktreesDir, `team${team}-${id.slice(-8)}`);
+    const runDir = join(worktree, ".esspi", "run");
+    if (waitingFor.length) {
+      // Queued: claim the team slot but create nothing on disk; the worktree is made when every dependency is merged.
+      const q: Task = {
+        id, team, title: args.title.trim(), slug, state: "QUEUED", history: [{ state: "QUEUED", at: now() }], dependsOn: waitingFor.map((d) => d.id), branch, worktree: realish(worktree), runDir: realish(runDir),
+        remote: meta.remote, targetRef: meta.targetRef, baseSha: "", createdAt: now(), updatedAt: now(), retries: 0,
+        sync: { state: "UNKNOWN", note: `queued behind ${waitingFor.map((d) => `team ${d.team}`).join(", ")}` },
+      };
+      s.tasks[id] = q;
+      slot.activeTaskId = id;
+      store.event("team-queued", { task: id, team, waitingFor: q.dependsOn });
+      return q;
+    }
+    const baseSha = revParse(store.ctx.repoRoot, meta.targetRef);
+    if (!baseSha) throw new EsspiError("NO_TARGET", `Target ref ${meta.targetRef} does not resolve.`);
+    ensureDir(store.ctx.worktreesDir);
+    createWorktree(store.ctx.repoRoot, worktree, branch, meta.targetRef);
+    prepareRunDir(runDir);
+    const t: Task = {
+      id, team, title: args.title.trim(), slug, state: "INITIALIZING", history: [{ state: "INITIALIZING", at: now() }], branch, worktree: realish(worktree), runDir: realish(runDir),
+      remote: meta.remote, targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0,
+      sync: { state: fetched.ok ? "UP_TO_DATE" : "UNKNOWN", targetSha: baseSha, headSha: baseSha, checkedAt: now(), note: fetched.ok ? undefined : `fetch failed: ${fetched.err}` },
+    };
+    s.tasks[id] = t;
+    slot.activeTaskId = id;
+    store.event("team-start", { task: id, team, branch, worktree: t.worktree });
+    return t;
+  });
+  safeReconcile(store); // editor view only; a workspace problem never blocks the team
+  return created;
+}
+
+export interface ActivationResult { team: string; result: "ACTIVATED" | "WAITING" | "BLOCKED" | "ERROR"; detail: string }
+
+/**
+ * Start queued tasks whose dependencies are all COMPLETED (merge confirmed by the provider). The worktree is created from the
+ * freshly fetched target, so it already contains the dependency's merged work. A cancelled dependency blocks (never silently
+ * unblocks) the waiting task.
+ */
+export function activateQueued(store: Store): ActivationResult[] {
+  const s0 = store.read();
+  const queued = Object.values(s0.tasks).filter((t) => t.state === "QUEUED");
+  if (!queued.length || !s0.repo) return [];
+  const out: ActivationResult[] = [];
+  const ready: Task[] = [];
+  const blocked: Array<{ t: Task; why: string }> = [];
+  for (const t of queued) {
+    const deps = (t.dependsOn ?? []).map((id) => s0.tasks[id]).filter((d): d is Task => Boolean(d));
+    const gone = deps.find((d) => d.state === "CANCELLED");
+    if (gone) blocked.push({ t, why: `waiting for team ${gone.team}, but ${gone.id} was cancelled` });
+    else if (deps.every((d) => d.state === "COMPLETED")) ready.push(t);
+    else out.push({ team: t.team, result: "WAITING", detail: `waiting for ${deps.filter((d) => d.state !== "COMPLETED").map((d) => `team ${d.team} (${d.state})`).join(", ")}` });
+  }
+  if (ready.length) { assertSandboxIfRequired(store); fetchRemote(store.ctx.repoRoot, s0.repo.remote); } // so the new worktree contains the merged dependency
+  store.mutate((s) => {
+    for (const { t, why } of blocked) {
+      const x = s.tasks[t.id]!;
+      markState(x, "BLOCKED"); x.resumeTo = "QUEUED"; x.blockedReason = why;
+      out.push({ team: x.team, result: "BLOCKED", detail: why });
+      store.event("queued-blocked", { task: x.id, why });
+    }
+    for (const t of ready) {
+      const x = s.tasks[t.id]!;
+      try {
+        const baseSha = revParse(store.ctx.repoRoot, x.targetRef);
+        if (!baseSha) throw new EsspiError("NO_TARGET", `Target ref ${x.targetRef} does not resolve.`);
+        ensureDir(store.ctx.worktreesDir);
+        createWorktree(store.ctx.repoRoot, x.worktree, x.branch, x.targetRef);
+        prepareRunDir(x.runDir);
+        x.baseSha = baseSha;
+        x.sync = { state: "UP_TO_DATE", targetSha: baseSha, headSha: baseSha, checkedAt: now() };
+        transition(s, x, "INITIALIZING", { store });
+        store.event("team-activated", { task: x.id, team: x.team, worktree: x.worktree });
+        out.push({ team: x.team, result: "ACTIVATED", detail: `worktree ready at ${x.worktree}` });
+      } catch (e) {
+        out.push({ team: x.team, result: "ERROR", detail: (e as Error).message });
+      }
+    }
+  });
+  if (out.some((o) => o.result === "ACTIVATED")) safeReconcile(store);
+  return out;
+}
+
+// ---- helpers ------------------------------------------------------------------------------------------
+function lookup(store: Store, s: State, teamArg: string): Task {
+  return store.activeTask(s, teamKey(teamArg));
+}
+
+function mustBeIn(task: Task, states: TaskState[], what: string): void {
+  if (!states.includes(task.state)) throw new EsspiError("WRONG_STATE", `${what} is not allowed while the task is ${task.state} (needs: ${states.join(" or ")}).`);
+}
+
+/** Read a file an agent named on the command line, confined to that team's run folder and worktree (this code runs outside the sandbox, so the agent must not be able to read anything else through it). */
+export function readTaskFile(store: Store, teamArg: string, file: string): string {
+  return readSubmitted(lookup(store, store.read(), teamArg), file);
+}
+
+function readSubmitted(task: Task, file: string): string {
+  const real = realish(file);
+  if (!isInside(real, task.runDir) && !isInside(real, task.worktree)) {
+    throw new EsspiError("OUT_OF_SCOPE", `File ${file} is outside this task's run folder and worktree.`);
+  }
+  if (!existsSync(real) || !statSync(real).isFile()) throw new EsspiError("NO_FILE", `File not found: ${file}`);
+  if (statSync(real).size > 1_000_000) throw new EsspiError("TOO_BIG", "Submitted file is over 1 MB.");
+  return readFileSync(real, "utf8");
+}
+
+function archive(store: Store, task: Task, name: string, content: string): string {
+  const dir = join(store.ctx.stateDir, "tasks", task.id);
+  ensureDir(dir);
+  const file = join(dir, name);
+  atomicWrite(file, content);
+  return file;
+}
+
+// ---- planning gate ------------------------------------------------------------------------------------
+export function planSubmit(store: Store, teamArg: string, file: string, files: string[] = []): { version: number; hash: string; warnings: string[] } {
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    mustBeIn(task, ["INITIALIZING", "ANALYZING", "PLANNING", "DEVELOPING", "REVISING"], "Submitting a plan");
+    needWorktree(task);
+    const text = readSubmitted(task, file);
+    if (text.trim().length < 20) throw new EsspiError("EMPTY_PLAN", "The plan is empty or too short.");
+    const version = (task.plan?.version ?? 0) + 1;
+    // The approval covers the plan AND Blueprint's feature specification: change either and the hash changes, so the old approval no longer matches.
+    const spec = readActiveSpec(task.worktree);
+    const contract = spec === null ? undefined : parseContract(spec, progressSections(store));
+    const hash = sha256(text + "\n#files:" + files.join(",") + "\n#spec-contract:" + (contract?.hash ?? "none"));
+    const archived = archive(store, task, `plan.v${version}.md`, text);
+    if (spec !== null) { archive(store, task, `spec.v${version}.md`, spec); archive(store, task, `spec-contract.v${version}.json`, JSON.stringify(contract!.sections, null, 1)); }
+    task.plan = { version, hash, file: archived, submittedAt: now(), files, specHash: spec === null ? undefined : sha256(spec), specContract: contract && { hash: contract.hash, names: contract.names, unclassified: contract.unclassified } };
+    if (contract?.unclassified.length) store.event("spec-unclassified-sections", { task: task.id, sections: contract.unclassified });
+    // A new plan version always needs a fresh decision; earlier approvals no longer match the hash.
+    if (task.state === "INITIALIZING") transition(s, task, "PLANNING", { store });
+    if (task.state === "ANALYZING") transition(s, task, "PLANNING", { store });
+    if (task.state === "DEVELOPING" || task.state === "REVISING" || task.state === "PROPOSING_REVISIONS") task.verification = undefined;
+    transition(s, task, "WAITING_PLAN_APPROVAL", { store });
+
+    const warnings: string[] = [];
+    for (const other of Object.values(s.tasks)) {
+      if (other.id === task.id || isTerminal(other.state) || !other.plan) continue;
+      const overlap = files.filter((f) => other.plan!.files.includes(f));
+      if (overlap.length) warnings.push(`Team ${other.team} also plans to change: ${overlap.join(", ")}. Coordinate or queue one of them.`);
+    }
+    const shared = files.filter((f) => SHARED_FILE_HINTS.some((h) => f.includes(h)));
+    if (shared.length) warnings.push(`Shared/high-conflict files in this plan: ${shared.join(", ")}.`);
+    checkpointRunDir(store, task);                                                              // safe checkpoint: a human decision is about to be requested
+    store.event("plan-submitted", { task: task.id, version, hash: shortHash(hash), warnings });
+    return { version, hash, warnings };
+  });
+}
+
+// ---- spec contract enforcement -------------------------------------------------------------------------
+const progressSections = (store: Store): string[] => [...DEFAULT_PROGRESS_SECTIONS, ...store.config().specProgressSections.map((x) => x.toLowerCase())];
+const POST_APPROVAL: TaskState[] = ["DEVELOPING", "VERIFYING", "ADVANCED_REVIEW", "PROPOSING_REVISIONS", "WAITING_REVISION_APPROVAL", "REVISING", "PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "PUBLISHING", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"];
+
+export function approvedSections(store: Store, task: Task): Record<string, string[]> | undefined {
+  if (!task.plan) return undefined;
+  const f = join(store.ctx.stateDir, "tasks", task.id, `spec-contract.v${task.plan.version}.json`);
+  try { return JSON.parse(readFileSync(f, "utf8")) as Record<string, string[]>; } catch { return undefined; }
+}
+
+export function specCheck(store: Store, task: Task): ReturnType<typeof specStatus> {
+  return specStatus(task.worktree, task.targetRef, task.plan?.specContract, approvedSections(store, task), progressSections(store));
+}
+
+/**
+ * Enforce the approved spec contract. Progress edits pass silently. A changed contract sends the task back to PLANNING with the exact difference
+ * attached: implementation edits are blocked again, verification and the report are discarded, and the old approval no longer matches.
+ */
+export function enforceSpecContract(store: Store, teamArg: string, where: string): void {
+  const t0 = lookup(store, store.read(), teamArg);
+  if (!POST_APPROVAL.includes(t0.state)) return;
+  const st = specCheck(store, t0);
+  if (st.kind !== "drift") return;
+  store.mutate((s) => {
+    const t = s.tasks[t0.id]!;
+    if (!POST_APPROVAL.includes(t.state)) return;
+    t.planFeedback = `Fresh Plan Approval needed: ${st.why}.\nChange to the approved contract:\n${st.diff}\nRe-submit the plan (esspi plan-submit) so the developer can approve the new scope.`;
+    t.verification = undefined; t.report = undefined;
+    transition(s, t, "PLANNING", { store, reason: "spec-drift" });
+    store.event("spec-drift", { task: t.id, where, via: st.via });
+  });
+  throw new EsspiError("SPEC_DRIFT", `The Blueprint feature spec's approved contract changed (${st.why}). The task was returned to planning: a fresh Plan Approval is required before more work.\n${st.diff}`);
+}
+
+// ---- generic forward moves the orchestrator may make --------------------------------------------------
+export function advance(store: Store, teamArg: string, to: TaskState): Task {
+  const allowed: TaskState[] = ["ANALYZING", "PLANNING", "VERIFYING", "ADVANCED_REVIEW", "WAITING_CI"];
+  if (!allowed.includes(to)) throw new EsspiError("NOT_ALLOWED", `'advance' cannot move a task to ${to}. Gated moves happen through plan-submit, verify-record, revisions-submit, report-prepare, publish and the human approval commands.`);
+  if (to === "VERIFYING" || to === "ADVANCED_REVIEW") needWorktree(lookup(store, store.read(), teamArg));
+  if (to === "VERIFYING") enforceSpecContract(store, teamArg, "advance");
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    const from = task.state;
+    if (to === "VERIFYING" && from === "REVISING") {
+      task.retries += 1;
+      if (task.retries > store.config().maxRepairAttempts) {
+        transition(s, task, "FAILED", { store });
+        task.blockedReason = `retry limit (${store.config().maxRepairAttempts}) reached; report and stop`;
+        store.event("retries-exhausted", { task: task.id });
+        return task;
+      }
+    }
+    transition(s, task, to, { store });
+    store.event("advance", { task: task.id, from, to });
+    return task;
+  });
+}
+
+// ---- verification (recorded evidence; engine decides pass/fail, not the caller) -------------------------
+export interface VerifyInput { checks: Check[]; findings?: Finding[] }
+
+export function verifyRecord(store: Store, teamArg: string, input: VerifyInput): { passed: boolean; next: TaskState; substantive: number } {
+  enforceSpecContract(store, teamArg, "verify-record");
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    mustBeIn(task, ["VERIFYING", "ADVANCED_REVIEW"], "Recording verification");
+    needWorktree(task);
+    if (!Array.isArray(input.checks)) throw new EsspiError("BAD_INPUT", "checks must be an array.");
+    const codeId = codeIdentity(task.worktree);
+    const required = input.checks.filter((c) => c.required);
+    const passed = required.every((c) => c.status === "passed");
+    const findings = input.findings ?? [];
+    const substantive = findings.filter((f) => ["P0", "P1", "P2"].includes(f.severity)).length;
+    const hash = sha256(JSON.stringify([codeId, input.checks, findings]));
+    task.verification = { codeId, headSha: headSha(task.worktree), passed, requiredCount: required.length, at: now(), checks: input.checks, findings, hash };
+    const next: TaskState = !passed || substantive > 0 ? "PROPOSING_REVISIONS" : "PREPARING_FINAL_REPORT";
+    transition(s, task, next, { store });
+    store.event("verification", { task: task.id, passed, substantive, requiredChecks: required.length, next });
+    return { passed, next, substantive };
+  });
+}
+
+// ---- revision proposal gate ---------------------------------------------------------------------------
+export function revisionsSubmit(store: Store, teamArg: string, file: string): { version: number; hash: string } {
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    mustBeIn(task, ["PROPOSING_REVISIONS"], "Submitting a revision proposal");
+    needWorktree(task);
+    const text = readSubmitted(task, file);
+    const codeId = codeIdentity(task.worktree);
+    const version = (task.revisions?.version ?? 0) + 1;
+    const hash = sha256(text + "\n#code:" + codeId);
+    task.revisions = { version, hash, file: archive(store, task, `revisions.v${version}.md`, text), codeId, submittedAt: now() };
+    transition(s, task, "WAITING_REVISION_APPROVAL", { store });
+    checkpointRunDir(store, task);
+    store.event("revisions-submitted", { task: task.id, version, hash: shortHash(hash) });
+    return { version, hash };
+  });
+}
+
+// ---- final report and PR creation approval request ------------------------------------------------------
+export function reportPrepare(store: Store, teamArg: string, args: { title: string; bodyFile: string }): { hash: string; reportFile: string } {
+  enforceSpecContract(store, teamArg, "report-prepare");
+  const early = store.read();
+  const t0 = lookup(store, early, teamArg);
+  const meta = early.repo;
+  if (!meta) throw new EsspiError("NO_REPO", "Repository is not connected; run setup.");
+  fetchRemote(store.ctx.repoRoot, meta.remote); // network outside the state lock
+
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    if (task.id !== t0.id) throw new EsspiError("RACE", "Team changed task while preparing the report.");
+    mustBeIn(task, ["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL"], "Preparing the final report");
+    needWorktree(task);
+    if (!task.verification?.passed) throw new EsspiError("NOT_VERIFIED", "Required verification has not passed for this task.");
+    if (!isClean(task.worktree)) throw new EsspiError("DIRTY", "The worktree has uncommitted changes. Make the work commit first so the exact code version can be approved.");
+    const codeId = codeIdentity(task.worktree);
+    if (codeId !== task.verification.codeId) throw new EsspiError("STALE_VERIFICATION", "The code changed after verification. Re-run verification.");
+    const targetSha = revParse(store.ctx.repoRoot, task.targetRef);
+    const head = headSha(task.worktree);
+    if (!targetSha) throw new EsspiError("NO_TARGET", `Target ${task.targetRef} does not resolve.`);
+    if (!isAncestor(task.worktree, targetSha, head)) {
+      throw new EsspiError("NEEDS_SYNC", `The branch does not contain the latest ${task.targetRef} (${shortHash(targetSha)}). Run 'esspi sync team${task.team}' first, then re-verify.`);
+    }
+    const forbidden = forbiddenCommitted(task.worktree, task.targetRef);
+    if (forbidden.length) throw new EsspiError("RUNTIME_FILES_COMMITTED", `The branch contains ESSPI runtime files that must never be published: ${forbidden.slice(0, 5).join(", ")}${forbidden.length > 5 ? ", ..." : ""}. Remove them from the commit (git rm --cached <file>) and commit again.`);
+    const uncovered = uncoveredFiles(task.worktree, task.targetRef);
+    const body = readSubmitted(task, args.bodyFile);
+    const hash = prHash({ codeId, headSha: head, targetSha, targetRef: task.targetRef, branch: task.branch, title: args.title, body, remoteId: `${meta.host}/${meta.owner}/${meta.repo}` });
+    const lines = [
+      `# Final report: ${task.title}`, "", `Task ${task.id} (team ${task.team})`, `Branch: ${task.branch} -> ${task.targetRef} (${shortHash(targetSha)})`,
+      `Code version: ${shortHash(codeId)}  Commit: ${shortHash(head)}  Approval version: ${shortHash(hash)}`, "",
+      "## PR title", args.title, "", "## PR description", body, "", "## Changed files", ...changedFiles(task.worktree, task.targetRef).map((f) => `- ${f}`), "",
+      "## Diff summary", diffStat(task.worktree, task.targetRef) || "(none)", "",
+      "## Files NOT covered by verification", ...(uncovered.length ? ["These changed files are excluded from the verified code identity (Blueprint's own bookkeeping). The published commit contains them; review them yourself:", ...uncovered.map((f) => `- ${f}`)] : ["- none: every changed file is covered by the verified code identity"]), "",
+      "## Verification evidence", ...task.verification.checks.map((c) => `- [${c.status}] ${c.required ? "(required) " : ""}${c.name}${c.evidence ? ` — ${c.evidence}` : ""}`),
+      task.verification.requiredCount === 0 ? "NOTE: no required checks were recorded for this task." : "",
+      "", "## Open findings", ...(task.verification.findings.length ? task.verification.findings.map((f) => `- ${f.severity} ${f.title}`) : ["- none"]),
+      "", `Revision cycles used: ${task.retries}`,
+    ];
+    const reportFile = archive(store, task, `report.${shortHash(hash)}.md`, lines.join("\n"));
+    task.report = { uncovered, file: reportFile, title: args.title, bodyFile: archive(store, task, `pr-body.${shortHash(hash)}.md`, body), codeId, headSha: head, targetSha, targetRef: task.targetRef, hash, preparedAt: now() };
+    if (task.state === "PREPARING_FINAL_REPORT") transition(s, task, "WAITING_PR_CREATION_APPROVAL", { store });
+    checkpointRunDir(store, task);
+    store.event("report-prepared", { task: task.id, hash: shortHash(hash), head: shortHash(head) });
+    return { hash, reportFile };
+  });
+}
+
+// ---- the publishing gate: the only code path that pushes or opens a PR -------------------------------------
+export interface PublishResult { pr: { number: number; url: string }; created: boolean }
+
+export function publish(store: Store, teamArg: string): PublishResult {
+  assertSandboxIfRequired(store);
+  const s0 = store.read();
+  const t0 = lookup(store, s0, teamArg);
+  const meta = s0.repo;
+  const provider = providerOf(meta);
+  if (!meta || !provider) throw new EsspiError("NO_PROVIDER", "Only GitHub is supported in this release; remote publishing is blocked for this repository's host. Local work is unaffected.");
+  const ref = repoRef(meta);
+  if (!ref) throw new EsspiError("NO_REMOTE_REF", "The remote is not a recognised hosted repository URL; cannot publish.");
+  if (t0.state !== "PUBLISHING") throw new EsspiError("NOT_APPROVED", `Publishing needs PR Creation Approval first (task is ${t0.state}).`);
+  const task = t0;
+  needWorktree(task);
+  enforceSpecContract(store, teamArg, "publish");
+  // Fail closed if the hosting service cannot be verified right now.
+  const auth = provider.authStatus(ref.host);
+  if (!auth.ok) throw new EsspiError("AUTH", auth.detail);
+  const fetched = fetchRemote(store.ctx.repoRoot, meta.remote);
+  if (!fetched.ok) throw new EsspiError("OFFLINE", `Cannot verify the latest ${task.targetRef} (${fetched.err}). Publishing is blocked until it can be verified.`);
+
+  const invalidate = (why: string): never => {
+    store.mutate((s) => {
+      const t = s.tasks[task.id]!;
+      t.report = undefined;
+      transition(s, t, "PREPARING_FINAL_REPORT", { store });
+      store.event("approval-invalidated", { task: t.id, why });
+    });
+    throw new EsspiError("STALE_APPROVAL", `The approved version is no longer current (${why}). Approval was invalidated; prepare a new report and ask again.`);
+  };
+
+  const report = task.report;
+  if (!report) return invalidate("no report");
+  if (!isClean(task.worktree)) return invalidate("worktree has uncommitted changes");
+  const codeId = codeIdentity(task.worktree);
+  const head = headSha(task.worktree);
+  const targetSha = revParse(store.ctx.repoRoot, task.targetRef) ?? "";
+  const body = readFileSync(report.bodyFile, "utf8");
+  const nowHash = prHash({ codeId, headSha: head, targetSha, targetRef: task.targetRef, branch: task.branch, title: report.title, body, remoteId: `${meta.host}/${meta.owner}/${meta.repo}` });
+  if (nowHash !== report.hash) return invalidate(codeId !== report.codeId ? "code changed" : targetSha !== report.targetSha ? `${task.targetRef} moved` : "metadata or head changed");
+  if (!isApproved(store.read(), task, "pr", report.hash, store)) throw new EsspiError("NOT_APPROVED", "No valid PR Creation Approval for this exact version.");
+
+  const forbidden = forbiddenCommitted(task.worktree, task.targetRef);
+  if (forbidden.length) throw new EsspiError("RUNTIME_FILES_COMMITTED", `Refusing to publish: the branch contains ESSPI runtime files (${forbidden.slice(0, 3).join(", ")}). Nothing was pushed.`);
+  const bare = task.branch;
+  if (store.config().protectedBranches.includes(bare) || `${meta.remote}/${bare}` === task.targetRef) {
+    throw new EsspiError("PROTECTED", `Refusing to push to protected/target branch ${bare}.`);
+  }
+  const push = git(task.worktree, ["push", "--set-upstream", meta.remote, `${bare}:${bare}`], 120_000); // never --force
+  if (push.code !== 0) throw new EsspiError("PUSH_FAILED", `Push failed (nothing was force-pushed): ${redact(push.err.trim())}. Fix the cause and run publish again.`);
+
+  let pr = task.pr?.number ? { number: task.pr.number, url: task.pr.url ?? "" } : null;
+  let created = false;
+  if (!pr) {
+    const existing = provider.findPrByBranch(ref, bare); // never create a duplicate PR
+    if (existing.ok && existing.data) pr = { number: existing.data.number!, url: existing.data.url! };
+    else if (!existing.ok) throw new EsspiError("PR_LOOKUP", `${existing.detail}. The branch was pushed; run publish again once GitHub is reachable.`);
+  }
+  if (!pr) {
+    const c = provider.createPr(ref, { head: bare, base: task.targetRef.slice(meta.remote.length + 1), title: report.title, body });
+    if (!c.ok || !c.data) throw new EsspiError("PR_CREATE", `${c.detail}. The branch was pushed; run publish again.`);
+    pr = c.data;
+    created = true;
+  }
+  store.mutate((s) => {
+    const t = s.tasks[task.id]!;
+    t.pr = { ...(t.pr ?? {}), number: pr!.number, url: pr!.url, state: "OPEN", headSha: head, lastCheckedAt: now() };
+    transition(s, t, "PR_CREATED", { store });
+    transition(s, t, "WAITING_CI", { store });
+    store.event("published", { task: t.id, pr: pr!.number, created });
+  });
+  return { pr: pr!, created };
+}
+
+// ---- stop / resume / cancel ---------------------------------------------------------------------------
+export function stop(store: Store, teamArg: string): Task {
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    if (task.state === "PAUSED") return task;
+    transition(s, task, "PAUSED", { store });
+    checkpointRunDir(store, task);                                                              // safe checkpoint
+    const here = existsSync(task.worktree);
+    store.event("stop", { task: task.id, resumeTo: task.resumeTo, worktreeMissing: !here, clean: here ? isClean(task.worktree) : null, head: here ? shortHash(headSha(task.worktree)) : null });
+    return task;
+  });
+}
+
+export function resume(store: Store, teamArg: string): Task {
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    if (task.state !== "PAUSED" && task.state !== "BLOCKED") throw new EsspiError("NOT_PAUSED", `Task is ${task.state}; only PAUSED or BLOCKED tasks can be resumed.`);
+    needWorktree(task);
+    const to = task.resumeTo ?? "PLANNING";
+    transition(s, task, to, { store }); // approval gates are re-checked here
+    store.event("resume", { task: task.id, to });
+    return task;
+  });
+}
+
+export function cancel(store: Store, teamArg: string): { task: Task; dirty: boolean } {
+  const out = store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    transition(s, task, "CANCELLED", { store });
+    stopOwnedPreview(task); // stop only the server we started; the worktree and branch are kept
+    releaseSlot(s, task);
+    checkpointRunDir(store, task);
+    const dirty = existsSync(task.worktree) && !isClean(task.worktree);
+    store.event("cancel", { task: task.id, dirtyWorktreePreserved: dirty });
+    return { task, dirty };
+  });
+  safeReconcile(store);
+  return out;
+}
+
+// ---- views ---------------------------------------------------------------------------------------------
+export function describePending(task: Task): { what: string; how: string[] } | null {
+  const t = `team${task.team}`;
+  const h = (x?: string): string => (x ? shortHash(x) : "?");
+  if (task.state === "WAITING_PLAN_APPROVAL") return { what: `Plan v${task.plan?.version} (${h(task.plan?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve plan`, `/esspi-ai-dev:coordinator ${t} revise plan "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject plan`] };
+  if (task.state === "WAITING_REVISION_APPROVAL") return { what: `Revision proposal v${task.revisions?.version} (${h(task.revisions?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve revisions`, `/esspi-ai-dev:coordinator ${t} revise revisions "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject revisions`] };
+  if (task.state === "WAITING_PR_CREATION_APPROVAL") return { what: `PR Creation Approval for version ${h(task.report?.hash)} (push + open PR; NOT merge)${task.report?.uncovered?.length ? `; ${task.report.uncovered.length} changed file(s) are NOT covered by verification: see the report` : ""}`, how: [`/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} revise pr "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject pr`] };
+  if (task.sync.state === "WAITING_CONFLICT_APPROVAL") return { what: `Conflict resolution proposal (${h(task.conflict?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve conflicts`, `/esspi-ai-dev:coordinator ${t} revise conflicts "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject conflicts`] };
+  if (task.state === "WAITING_HUMAN_MERGE") return { what: `PR ${task.pr?.url ?? ""} is ready for a human to merge in GitHub (ESSPI never merges)`, how: [] };
+  return null;
+}
+
+/** Machine-readable form of what is waiting for a human decision (used by the benchmark harness and tooling). */
+export function pendingKind(task: Task): { type: "plan" | "revisions" | "pr" | "conflicts"; hash?: string } | null {
+  if (task.state === "WAITING_PLAN_APPROVAL") return { type: "plan", hash: task.plan?.hash };
+  if (task.state === "WAITING_REVISION_APPROVAL") return { type: "revisions", hash: task.revisions?.hash };
+  if (task.state === "WAITING_PR_CREATION_APPROVAL") return { type: "pr", hash: task.report?.hash };
+  if (task.sync.state === "WAITING_CONFLICT_APPROVAL") return { type: "conflicts", hash: task.conflict?.hash };
+  return null;
+}
+
+export function logsFor(store: Store, taskId: string, limit = 50): string[] {
+  if (!existsSync(store.eventsFile)) return [];
+  return readFileSync(store.eventsFile, "utf8").split("\n").filter((l) => l.includes(`"${taskId}"`)).slice(-limit);
+}
+
+export const writableNow = (t: Task): boolean => WRITE_STATES.includes(t.state) || t.sync.state === "SYNCING";
+
+// ---- synchronization -----------------------------------------------------------------------------------
+const BUSY_STATES: TaskState[] = ["DEVELOPING", "REVISING", "VERIFYING", "ADVANCED_REVIEW", "PUBLISHING"];
+
+export interface SyncOutcome { team: string; result: "UP_TO_DATE" | "SYNCED" | "CONFLICT" | "DEFERRED" | "UNKNOWN" | "BLOCKED"; detail: string }
+
+/** Safe local synchronization of one task: merge target into the feature branch at a safe checkpoint. */
+export function syncTask(store: Store, teamArg: string): SyncOutcome {
+  const s0 = store.read();
+  const task = lookup(store, s0, teamArg);
+  const meta = s0.repo;
+  if (!meta) throw new EsspiError("NO_REPO", "Repository is not connected.");
+  const team = task.team;
+  needWorktree(task);
+  const fetched = fetchRemote(store.ctx.repoRoot, meta.remote);
+  const mark = (state: Task["sync"]["state"], note?: string, extra: Partial<Task["sync"]> = {}): void => {
+    store.mutate((s) => { const t = s.tasks[task.id]!; t.sync = { ...t.sync, state, note, checkedAt: now(), ...extra }; });
+  };
+  if (!fetched.ok) { mark("UNKNOWN", `fetch failed: ${fetched.err}`); return { team, result: "UNKNOWN", detail: `Cannot fetch ${meta.remote}: ${fetched.err}. Treated as unknown, not clean.` }; }
+
+  const targetSha = revParse(store.ctx.repoRoot, task.targetRef);
+  if (!targetSha) { mark("UNKNOWN", "target does not resolve"); return { team, result: "UNKNOWN", detail: `${task.targetRef} does not resolve.` }; }
+  const head = headSha(task.worktree);
+  if (isAncestor(task.worktree, targetSha, head)) { mark("UP_TO_DATE", undefined, { targetSha, headSha: head }); return { team, result: "UP_TO_DATE", detail: "Branch already contains the latest target." }; }
+
+  // Safe checkpoint: no agent is actively editing/verifying, and the worktree is clean.
+  if (BUSY_STATES.includes(task.state)) { mark("QUEUED", `waiting for a safe checkpoint (task is ${task.state})`, { targetSha }); return { team, result: "DEFERRED", detail: `Task is ${task.state}; sync is queued for the next safe checkpoint.` }; }
+  if (!isClean(task.worktree)) { mark("BLOCKED", "uncommitted changes in worktree", { targetSha }); return { team, result: "BLOCKED", detail: "Worktree has uncommitted changes. Commit or checkpoint them, then sync again. Nothing was discarded." }; }
+
+  const sim = simulateMerge(store.ctx.repoRoot, targetSha, head);
+  if (sim.status === "unknown") { mark("UNKNOWN", sim.reason, { targetSha }); return { team, result: "UNKNOWN", detail: `Merge simulation unavailable: ${sim.reason}.` }; }
+  if (sim.status === "conflict") {
+    mark("CONFLICT", `${sim.files.length} conflicted file(s)`, { targetSha, headSha: head, conflictFiles: sim.files });
+    store.event("sync-conflict", { task: task.id, files: sim.files });
+    return { team, result: "CONFLICT", detail: `Conflicts in: ${sim.files.join(", ")}. Propose a resolution with 'conflict-propose'; no files were changed.` };
+  }
+
+  const m = mergeTargetInto(task.worktree, targetSha);
+  if (!m.ok) { mark("UNKNOWN", m.err, { targetSha }); return { team, result: "UNKNOWN", detail: `Merge did not complete cleanly: ${m.err}` }; }
+  const newHead = headSha(task.worktree);
+  store.mutate((s) => {
+    const t = s.tasks[task.id]!;
+    const touched = changedFiles(t.worktree, `${head}`);
+    const planHit = (t.plan?.files ?? []).filter((f) => touched.includes(f));
+    t.sync = { state: "VERIFYING", targetSha, headSha: newHead, checkedAt: now(), note: "synced cleanly; re-verification required" };
+    t.report = undefined; // any change to head/target invalidates publishing approval
+    if (t.verification) t.verification = undefined;
+    if (["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PUBLISHING"].includes(t.state)) transition(s, t, "VERIFYING", { store });
+    else if (planHit.length && (t.state === "WAITING_PLAN_APPROVAL")) { transition(s, t, "PLANNING", { store }); t.planFeedback = `Target changed files in your plan (${planHit.join(", ")}); replan.`; }
+    store.event("sync-merged", { task: t.id, newHead: shortHash(newHead), target: shortHash(targetSha) });
+  });
+  return { team, result: "SYNCED", detail: `Merged ${task.targetRef} (${shortHash(targetSha)}) into ${task.branch}. Re-verification is required and publishing approval was invalidated.` };
+}
+
+export function conflictPropose(store: Store, teamArg: string, file: string): { hash: string } {
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    needWorktree(task);
+    if (task.sync.state !== "CONFLICT") throw new EsspiError("NO_CONFLICT", `No open conflict for team ${task.team} (sync: ${task.sync.state}).`);
+    const text = readSubmitted(task, file);
+    const targetSha = task.sync.targetSha ?? "";
+    const head = task.sync.headSha ?? headSha(task.worktree);
+    const hash = sha256(text + `\n#target:${targetSha}\n#head:${head}`);
+    const version = (task.conflict?.version ?? 0) + 1;
+    task.conflict = { version, hash, file: archive(store, task, `conflict.v${version}.md`, text), targetSha, headSha: head, files: task.sync.conflictFiles ?? [], submittedAt: now() };
+    task.sync.state = "WAITING_CONFLICT_APPROVAL";
+    store.event("conflict-proposed", { task: task.id, hash: shortHash(hash) });
+    return { hash };
+  });
+}
+
+/** After an approved resolution was applied by the Development Agent: verify it and require re-verification. */
+export function syncComplete(store: Store, teamArg: string): SyncOutcome {
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    needWorktree(task);
+    if (task.sync.state !== "SYNCING") throw new EsspiError("NOT_SYNCING", "No approved conflict resolution is in progress.");
+    const target = revParse(store.ctx.repoRoot, task.targetRef);
+    if (!target || target !== task.conflict?.targetSha) {
+      task.sync = { ...task.sync, state: "STALE", note: "target moved during resolution; approval no longer applies" };
+      task.conflict = undefined;
+      return { team: task.team, result: "BLOCKED" as const, detail: "The target branch moved after the resolution was approved. Sync again and get a fresh proposal approved." };
+    }
+    const head = headSha(task.worktree);
+    if (!isClean(task.worktree)) throw new EsspiError("DIRTY", "Commit the resolution first.");
+    if (!isAncestor(task.worktree, target, head)) throw new EsspiError("NOT_MERGED", `The branch does not yet contain ${task.targetRef}; finish the merge.`);
+    if (hasConflictMarkers(task.worktree)) throw new EsspiError("MARKERS", "Conflict markers are still present in the code.");
+    task.sync = { state: "VERIFYING", targetSha: target, headSha: head, checkedAt: now(), note: "resolution applied; re-verification required" };
+    task.report = undefined;
+    task.verification = undefined;
+    const post: TaskState[] = ["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PUBLISHING"];
+    if (post.includes(task.state)) transition(s, task, "VERIFYING", { store });
+    else if ((task.state === "PAUSED" || task.state === "BLOCKED") && task.resumeTo && post.includes(task.resumeTo)) task.resumeTo = "VERIFYING";
+    store.event("sync-resolved", { task: task.id, head: shortHash(head) });
+    return { team: task.team, result: "SYNCED" as const, detail: "Resolution verified structurally. Independent re-verification is now required." };
+  });
+}
+
+/** Send CI failures or PR review feedback back into the approved revision loop. Never pushes anything. */
+export function requestChanges(store: Store, teamArg: string, reason: string): Task {
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    if (!reason.trim()) throw new EsspiError("NO_REASON", "Say what needs to change (CI failure, review comment).");
+    mustBeIn(task, ["WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"], "Requesting changes on a published PR");
+    task.revisionFeedback = reason;
+    task.report = undefined; // the published version is no longer the candidate
+    transition(s, task, "PROPOSING_REVISIONS", { store });
+    store.event("request-changes", { task: task.id, reason });
+    return task;
+  });
+}
+
+/** Safe cleanup after merge/cancel: removes the worktree only if it is clean (never forces). Branches are kept. */
+export function cleanup(store: Store, taskId: string): { removed: boolean; detail: string } {
+  const s = store.read();
+  const task = s.tasks[taskId] ?? Object.values(s.tasks).filter((t) => `team${t.team}` === taskId || t.team === teamKey(taskId)).pop();
+  if (!task) throw new EsspiError("NO_TASK", `Unknown task ${taskId}.`);
+  if (!isTerminal(task.state)) throw new EsspiError("NOT_FINISHED", `Task is ${task.state}; only COMPLETED or CANCELLED tasks can be cleaned up.`);
+  if (!existsSync(task.worktree)) return { removed: false, detail: "Worktree is already gone." };
+  if (!isClean(task.worktree)) return { removed: false, detail: `Worktree has uncommitted changes; kept untouched at ${task.worktree}. Nothing was discarded.` };
+  let archived: ReturnType<typeof archiveRunDir> = null;
+  try { archived = archiveRunDir(store, task); } catch { /* best effort */ }          // preserve runtime files BEFORE the worktree goes away
+  store.mutate((st) => { const t = st.tasks[task.id]; if (t) stopOwnedPreview(t); }); // owned server first, then the worktree
+  const r = git(store.ctx.repoRoot, ["worktree", "remove", task.worktree]); // no --force
+  if (r.code !== 0) return { removed: false, detail: `Could not remove the worktree safely: ${r.err.trim()}` };
+  store.event("cleanup", { task: task.id });
+  safeReconcile(store);
+  return { removed: true, detail: `Removed worktree ${task.worktree}. Branch ${task.branch} and any remote branch were left alone.${archived ? ` Run files (${archived.files}) were first saved to ${archived.dest}.` : ""}` };
+}
+
+export function pathsOf(task: Task): { worktree: string; branch: string; runDir: string } {
+  return { worktree: task.worktree, branch: task.branch, runDir: task.runDir };
+}
+
+export { basename, gitOk };
+
+export { archiveRunDir, prepareRunDir };

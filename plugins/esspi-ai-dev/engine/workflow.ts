@@ -1,0 +1,96 @@
+// Deterministic workflow: which state may follow which, and which transitions need a valid human approval.
+import { isApproved } from "./approval.ts";
+import type { Store } from "./state.ts";
+import { TERMINAL_STATES, type State, type Task, type TaskState } from "./types.ts";
+import { EsspiError, now } from "./util.ts";
+
+const T: Record<string, TaskState[]> = {
+  IDLE: ["QUEUED", "INITIALIZING"],
+  QUEUED: ["INITIALIZING"],
+  INITIALIZING: ["ANALYZING", "PLANNING"],
+  ANALYZING: ["PLANNING"],
+  PLANNING: ["WAITING_PLAN_APPROVAL"],
+  WAITING_PLAN_APPROVAL: ["DEVELOPING", "PLANNING"],
+  DEVELOPING: ["VERIFYING", "WAITING_PLAN_APPROVAL"],
+  VERIFYING: ["ADVANCED_REVIEW", "PROPOSING_REVISIONS", "PREPARING_FINAL_REPORT"],
+  ADVANCED_REVIEW: ["PROPOSING_REVISIONS", "PREPARING_FINAL_REPORT"],
+  PROPOSING_REVISIONS: ["WAITING_REVISION_APPROVAL"],
+  WAITING_REVISION_APPROVAL: ["REVISING", "PROPOSING_REVISIONS"],
+  REVISING: ["VERIFYING", "WAITING_PLAN_APPROVAL"],
+  PREPARING_FINAL_REPORT: ["WAITING_PR_CREATION_APPROVAL", "VERIFYING", "PROPOSING_REVISIONS", "ADVANCED_REVIEW"],
+  WAITING_PR_CREATION_APPROVAL: ["PUBLISHING", "PROPOSING_REVISIONS", "VERIFYING", "PREPARING_FINAL_REPORT"],
+  PUBLISHING: ["PR_CREATED", "WAITING_PR_CREATION_APPROVAL", "PREPARING_FINAL_REPORT"],
+  PR_CREATED: ["WAITING_CI"],
+  WAITING_CI: ["WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PROPOSING_REVISIONS", "VERIFYING", "COMPLETED"],
+  WAITING_HUMAN_REVIEW: ["WAITING_HUMAN_MERGE", "WAITING_CI", "PROPOSING_REVISIONS", "VERIFYING", "COMPLETED"],
+  WAITING_HUMAN_MERGE: ["COMPLETED", "WAITING_CI", "PROPOSING_REVISIONS", "VERIFYING"],
+};
+
+/** States from which a task may be paused, blocked, failed or cancelled. */
+const ANY_ACTIVE: TaskState[] = ["PAUSED", "BLOCKED", "FAILED", "CANCELLED"];
+
+/** Only these states allow source-code edits in the task worktree. */
+export const WRITE_STATES: readonly TaskState[] = ["DEVELOPING", "REVISING"];
+/** States where Blueprint planning files (spec, plan) may be written. */
+export const PLANNING_STATES: readonly TaskState[] = ["INITIALIZING", "ANALYZING", "PLANNING", "PROPOSING_REVISIONS"];
+
+/** The single place a task's state changes, so its timeline (used for real elapsed/active/waiting metrics) is always complete. */
+export function markState(task: Task, to: TaskState): void {
+  task.state = to;
+  task.updatedAt = now();
+  (task.history ??= []).push({ state: to, at: task.updatedAt });
+}
+
+export const isTerminal = (s: TaskState): boolean => (TERMINAL_STATES as readonly string[]).includes(s);
+
+export function canTransition(from: TaskState, to: TaskState): boolean {
+  if (isTerminal(from)) return false;
+  if (ANY_ACTIVE.includes(to)) return true;
+  return (T[from] ?? []).includes(to);
+}
+
+/**
+ * Move a task to a new state, enforcing both the transition table and the approval gates.
+ * Gates hold for every caller, so a buggy or malicious caller cannot skip them.
+ * Passing `store` makes the gate also verify approval signatures (fail closed on tampering).
+ */
+export function transition(s: State, task: Task, to: TaskState, opts: { store?: Store; reason?: "spec-drift" } = {}): void {
+  const from = task.state;
+  if (isTerminal(from)) throw new EsspiError("BAD_TRANSITION", `Task ${task.id} is already ${from}.`);
+  const stopping = to === "PAUSED" || to === "BLOCKED";
+  const wasStopped = from === "PAUSED" || from === "BLOCKED";
+  if (wasStopped) {
+    if (to !== task.resumeTo && !ANY_ACTIVE.includes(to)) {
+      throw new EsspiError("BAD_TRANSITION", `Task ${task.id} is ${from}; resume it first.`);
+    }
+  } else if (!(opts.reason === "spec-drift" && to === "PLANNING") && !canTransition(from, to)) {
+    throw new EsspiError("BAD_TRANSITION", `Illegal transition ${from} -> ${to} for ${task.id}.`);
+  }
+
+  if (to === "DEVELOPING" && from !== "DEVELOPING") {
+    if (!task.plan || !isApproved(s, task, "plan", task.plan.hash, opts.store)) {
+      throw new EsspiError("GATE_PLAN", "Implementation requires an approved plan for the exact current plan version.");
+    }
+  }
+  if (to === "REVISING") {
+    if (!task.revisions || !isApproved(s, task, "revisions", task.revisions.hash, opts.store)) {
+      throw new EsspiError("GATE_REVISIONS", "Applying review revisions requires approval of the exact current revision proposal.");
+    }
+  }
+  if (to === "PUBLISHING") {
+    if (!task.report || !isApproved(s, task, "pr", task.report.hash, opts.store)) {
+      throw new EsspiError("GATE_PR", "Publishing requires PR Creation Approval for the exact current code version and PR metadata.");
+    }
+  }
+  if (to === "COMPLETED" && task.pr?.state !== "MERGED") {
+    throw new EsspiError("GATE_MERGE", "A task is completed only after GitHub reports the PR as merged.");
+  }
+
+  if (stopping && !wasStopped) task.resumeTo = from;
+  if (!stopping && wasStopped) { task.resumeTo = undefined; task.blockedReason = undefined; }
+  markState(task, to);
+}
+
+export function resumeTarget(task: Task): TaskState {
+  return task.resumeTo ?? "PLANNING";
+}
