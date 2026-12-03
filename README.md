@@ -1,167 +1,529 @@
-# ESSPI marketplace: ESSPI AI-Dev `0.1.0-beta.1` (private Beta)
+# ESSPI AI-Dev
 
-A Claude Code plugin marketplace with one plugin, **esspi-ai-dev**: parallel AI dev teams on
-[AI Blueprint](https://ai-blueprint.dev), with approval gates enforced in code, isolated worktrees,
-independent verification, PR monitoring and safe branch synchronization.
+**Spec-driven development with Claude Code and AI Blueprint.**
 
-## Requirements
-Claude Code 2.1.335 or newer, Node 22.18+ (runs the TypeScript directly: no build step, **no npm dependencies**), Git 2.38+, and the official GitHub `gh` CLI.
-**GitHub is the only supported host for now**; other hosts are detected and remote publishing is blocked (local work still runs).
-**For the Beta the OS sandbox is mandatory and fail-closed** (Linux or WSL2 with `bubblewrap` and `socat`): ESSPI refuses to start work until it is ready. See *Setup* below.
+`0.1.0-beta.1` · Private Beta · GitHub
 
-## Known limitations of this Beta (read first)
-- **Actual GitHub PR publishing has not been tested** against a real repository. The `publish` path is tested only against a fake provider and a stub `gh`. Try it first on a throwaway private repo.
-- **Authenticated Storyblok operations have not been tested.** The sandbox allow-list includes the Storyblok hosts, but no signed-in Storyblok call has been run under ESSPI.
-- **Native Windows and macOS compatibility has not been validated.** Everything was verified on Ubuntu 24.04 under WSL2 (Claude Code 2.1.335, bubblewrap 0.9.0).
-- **Excluded commands execute outside the sandbox.** The setup below excludes `esspi *` so ESSPI can reach its state and GitHub login. That is a deliberate hole; its review and the controls around it are in [docs/EXCLUDED-COMMANDS.md](docs/EXCLUDED-COMMANDS.md). A local `preview` you authorize also runs outside the sandbox.
-- No real benchmark has been run, so there are no measured savings figures. The skill/agent behaviour under a live model is covered by [docs/PUBLISHING.md](docs/PUBLISHING.md)'s "not yet verified live" list.
-- Hooks and the shell guard are guardrails, not a security boundary. GitHub branch protection, required reviews and a least-privilege token remain the real boundary for publishing.
+ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). It manages the development process, from feature planning and developer approval to implementation, verification, local preview and pull request creation.
 
-The release-readiness findings and open blockers are in [docs/RELEASE-READINESS.md](docs/RELEASE-READINESS.md).
+It automates the **workflow**, not the decision to develop or publish unapproved code.
 
-## Install
+> AI Blueprint defines how a feature is developed. ESSPI AI-Dev coordinates who performs the work, when it runs and which approvals are required. ESSPI does not automatically merge pull requests.
 
-The marketplace is this repository (`warren-equinan/esspi-ai-dev`). Its `.claude-plugin/marketplace.json` points at `./plugins/esspi-ai-dev` by a
-*relative* path, so the same files install identically from a local clone or from GitHub. The plugin folder is self-contained (everything it
-needs at runtime is inside `plugins/esspi-ai-dev/`; nothing refers to a path on any particular machine).
+## Contents
 
-### From the private GitHub repository (after it has been published)
-First make sure your own GitHub login works for private repositories (`gh auth login`, an SSH key, or a git credential helper): Claude Code uses your git credentials to clone.
-```sh
-claude plugin marketplace add warren-equinan/esspi-ai-dev          # owner/repo; the owner is confirmed before publishing
-claude plugin install esspi-ai-dev@esspi-marketplace
-claude plugin list                                                 # esspi-ai-dev should show Version: 0.1.0-beta.1, enabled
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Installation and setup](#installation-and-setup)
+- [Quick start](#quick-start)
+- [Command reference](#command-reference)
+- [Security and sandbox setup](#security-and-sandbox-setup)
+- [Update and uninstall](#update-and-uninstall)
+- [Beta limitations](#beta-limitations)
+- [Development and documentation](#development-and-documentation)
+
+## Features
+
+| Feature | What it means for developers |
+| --- | --- |
+| Spec-driven development | Plan and approve the feature before implementation. Reuse AI Blueprint specifications and development practices. |
+| Parallel teams | Run independent features in separate Claude sessions, branches and Git worktrees. |
+| Developer approval gates | Approve plans, substantive revisions, conflict resolutions and PR creation. Merge manually in GitHub. |
+| Independent verification | Review implementation against the approved specification and run validation before publishing. |
+| GitHub integration | Track pull requests, detect merges and synchronize eligible branches safely. |
+| Local preview | Inspect verified features on separate local ports without switching branches. |
+| VS Code workspace | Optionally view the main project and team worktrees in one multi-root workspace. |
+| Recovery | Inspect worktree health, recover committed work and restore archived runtime files. |
+| Metrics | Inspect actual task time, revision cycles, agent calls and available token totals. |
+
+### Optimization benefits
+
+ESSPI is designed to reduce manual workflow management, repeated context, unnecessary model calls and branch-switching overhead. Predictable operations such as status tracking, approval validation, Git synchronization and workspace management use deterministic code rather than model reasoning.
+
+Parallel development may reduce elapsed time, but can increase total model usage. No real benchmark has been run yet; token, cost and time savings are **not measured claims**. See the [benchmark harness](bench/README.md).
+
+## How it works
+
+```mermaid
+flowchart TD
+    A[Assign feature to a team] --> B[Create isolated branch and worktree]
+    B --> C[AI Blueprint feature specification and plan]
+    C --> D{Developer Plan Approval}
+    D -->|Revise| C
+    D -->|Approve| E[Implement using TDD]
+    E --> F[Independent verification]
+    F --> G{Substantive revisions needed?}
+    G -->|Yes| H[Developer Revision Approval]
+    H -->|Approved fixes| E
+    G -->|No| I[Sync target branch and reverify if changed]
+    I --> J[Optional local preview and developer QA]
+    J --> K{PR Creation Approval}
+    K -->|Request changes| H
+    K -->|Approve| L[Push approved branch and open GitHub PR]
+    L --> M[GitHub CI and human review]
+    M --> N[Human approval and manual merge]
+    N --> O[Monitor merge and synchronize eligible teams]
+    D -->|Reject| P[Stop safely]
+    K -->|Reject| P
 ```
-The same two commands work inside Claude Code as `/plugin marketplace add ...` and `/plugin install ...`. A **private** repository uses your own Git
-credentials (`gh auth login`, an SSH key, or a credential helper); background auto-update of a private marketplace additionally needs `GITHUB_TOKEN`
-(or `GH_TOKEN`) in your environment, otherwise update manually (below).
 
-### From a local clone (development, or before publishing; this is what was verified in a clean environment)
-```sh
-git clone <this repository> esspi-ai-dev && cd esspi-ai-dev
-claude plugin marketplace add "$PWD"                  # a local path works exactly like the GitHub source
+**PR Creation Approval is not Merge Approval.** The `approve pr` command only authorizes publishing the approved branch and opening a pull request. A human reviews and merges the PR in GitHub.
+
+### Parallel development example
+
+```text
+                    Shared Main Coordinator
+                   /                       \
+          Team 1 /                         \ Team 2
+         Claude session 1               Claude session 2
+         Header worktree                Footer worktree
+         Own spec and approvals         Own spec and approvals
+         Own preview port               Own preview port
+                   \                       /
+                    Human-merged GitHub PRs
+```
+
+Each team has its own checked-out source files and runtime directory. The coordinator manages shared state and team ownership. Git worktrees separate development changes; operating-system sandboxing is a separate security layer.
+
+## Installation and setup
+
+### 1. Prerequisites
+
+- Access to this private GitHub repository and your own GitHub credentials.
+- Claude Code **2.1.335+**.
+- Node.js **22.18+** and Git **2.38+**.
+- GitHub CLI (`gh`). GitHub is the only supported remote publishing provider in this Beta.
+- Linux or WSL2 with the [required Beta sandbox](#security-and-sandbox-setup) ready before starting teams, publishing or previewing. Ubuntu 24.04 on WSL2 is the tested environment.
+
+The plugin runs TypeScript directly. No plugin build step or npm runtime dependencies are required.
+
+### 2. Install the plugin
+
+Make sure your own Git credentials can clone the private repository (GitHub CLI authentication, SSH or a Git credential helper).
+
+Inside Claude Code, run:
+
+```text
+/plugin marketplace add warren-equinan/esspi-ai-dev
+```
+
+```text
+/plugin install esspi-ai-dev@esspi-marketplace
+```
+
+Alternatively, from a normal terminal:
+
+```bash
+claude plugin marketplace add warren-equinan/esspi-ai-dev
 claude plugin install esspi-ai-dev@esspi-marketplace
-# or, to try it for one session only, without installing anything:
+claude plugin list
+```
+
+Check that ESSPI AI-Dev is enabled and shows the expected version. Restart Claude Code if needed. These GitHub installation commands require the marketplace repository to have been published and your account to have access.
+
+### 3. Configure your development environment
+
+The private Beta requires a ready sandbox by default. This is a one-time environment configuration, not something to install for every team. Follow the [security setup](#security-and-sandbox-setup) before starting a feature. Project-specific policies may still need to be configured.
+
+### 4. Set up your project
+
+Open your existing project in VS Code or a terminal and start Claude Code there. Run the following yourself:
+
+```text
+/esspi-ai-dev:setup
+```
+
+Setup performs read-only discovery first, checks AI Blueprint and GitHub readiness, and applies only approved changes. Run it once per project; it is safe to run again when checking readiness.
+
+## Quick start
+
+### 1. Assign a feature
+
+In VS Code Terminal 1, inside Claude Code:
+
+```text
+/esspi-ai-dev:team 1 "Develop the header"
+```
+
+ESSPI claims the team, creates a branch and worktree, and prepares the feature plan.
+
+### 2. Approve the plan
+
+Review the specification and acceptance criteria. When satisfied:
+
+```text
+/esspi-ai-dev:coordinator team1 approve plan
+```
+
+Implementation and independent verification proceed through the team's workflow. Substantive revisions require developer approval when needed.
+
+### 3. Start another independent feature (optional)
+
+In VS Code Terminal 2, start a separate Claude session in the same project and assign:
+
+```text
+/esspi-ai-dev:team 2 "Develop the footer"
+```
+
+Team 2 has its own plan, branch, worktree and approvals. One team can continue while another waits for approval, provided there is no blocking dependency.
+
+### 4. Check progress and preview
+
+```text
+/esspi-ai-dev:coordinator all status
+/esspi-ai-dev:coordinator team1 report
+```
+
+When Team 1 has verified code, optionally start a local preview:
+
+```text
+/esspi-ai-dev:coordinator team1 preview
+```
+
+Open the localhost URL returned by ESSPI. Review the changes and request revisions if necessary.
+
+### 5. Approve PR creation
+
+```text
+/esspi-ai-dev:coordinator team1 approve pr
+```
+
+This authorizes the push and PR creation only. For this Beta, first exercise publishing on a disposable private repository; real GitHub publishing was not validated in the supplied release report.
+
+### 6. Review and merge in GitHub
+
+Review CI and required approvals, then manually merge the PR in GitHub. ESSPI monitors merge status and can synchronize remaining eligible teams.
+
+## Command reference
+
+Run slash commands **inside Claude Code**. Commands beginning with `esspi` or `claude` without a slash are terminal commands.
+
+Examples use `team1` and `team2`; substitute the team you intend to manage. Type one command at a time.
+
+### Project setup and team assignment
+
+```text
+/esspi-ai-dev:setup
+/esspi-ai-dev:team 1 "Develop the header"
+/esspi-ai-dev:team 2 "Develop the footer"
+```
+
+To queue a dependent feature, ask the orchestrator to use `--after team1`. The dependent worktree is created only after GitHub confirms the prerequisite merge.
+
+### Monitor teams
+
+```text
+/esspi-ai-dev:coordinator all status
+/esspi-ai-dev:coordinator all pending
+/esspi-ai-dev:coordinator team1 status
+/esspi-ai-dev:coordinator team1 logs
+/esspi-ai-dev:coordinator team1 report
+/esspi-ai-dev:coordinator team1 metrics
+/esspi-ai-dev:coordinator team1 pr status
+```
+
+| Action | Purpose |
+| --- | --- |
+| `status` | See current workflow stage and team health. |
+| `pending` | See decisions awaiting developer action. |
+| `logs` | Inspect recorded activity. |
+| `report` | Read the team's development and verification report. |
+| `metrics` | View recorded timing, agent calls, revision cycles and available de-duplicated token counts. Missing measurements are shown as `n/a`. |
+| `pr status` | Check the pull request's status. |
+
+### Approvals and revisions
+
+```text
+/esspi-ai-dev:coordinator team1 approve plan
+/esspi-ai-dev:coordinator team1 approve revisions
+/esspi-ai-dev:coordinator team1 approve conflicts
+/esspi-ai-dev:coordinator team1 approve pr
+/esspi-ai-dev:coordinator team1 reject pr
+```
+
+| Approval target | Meaning |
+| --- | --- |
+| `plan` | Authorize implementation of the approved specification. |
+| `revisions` | Authorize substantive proposed fixes, when required. |
+| `conflicts` | Authorize proposed substantive conflict resolutions, when required. |
+| `pr` | Authorize pushing the approved code and creating or updating its PR. |
+
+The coordinator also supports revision requests with feedback and rejection for these approval stages. Follow the pending decision's instructions for the exact revision syntax. Approval for one team does not authorize another team's work.
+
+### Pause, resume or cancel
+
+```text
+/esspi-ai-dev:coordinator team1 stop
+/esspi-ai-dev:coordinator team1 resume
+/esspi-ai-dev:coordinator team1 cancel
+```
+
+Cancel retains the branch and worktree. It does not discard edits.
+
+### Git synchronization and conflicts
+
+```text
+/esspi-ai-dev:coordinator all conflicts
+/esspi-ai-dev:coordinator all sync
+/esspi-ai-dev:coordinator team1 sync
+```
+
+- `all conflicts` checks for potential merge conflicts without merging the team branches.
+- `all sync` requests safe synchronization for eligible active teams.
+- `team1 sync` requests synchronization for one team.
+
+Git synchronization is different from workspace synchronization. Work should be preserved at safe checkpoints, and changed code must be reverified as required.
+
+### Local preview
+
+```text
+/esspi-ai-dev:coordinator team1 preview
+/esspi-ai-dev:coordinator team1 preview status
+/esspi-ai-dev:coordinator team1 preview stop
+```
+
+Supported preview frameworks: Next.js and Vite. ESSPI allocates a free localhost port for each preview. Preview is optional and is not an additional approval gate. The developer authorizes starting the preview, which runs outside the sandbox.
+
+### VS Code multi-root workspace (optional)
+
+```text
+/esspi-ai-dev:coordinator workspace enable
+/esspi-ai-dev:coordinator workspace open
+/esspi-ai-dev:coordinator workspace status
+/esspi-ai-dev:coordinator workspace sync
+/esspi-ai-dev:coordinator workspace remove team2
+/esspi-ai-dev:coordinator workspace add team2
+/esspi-ai-dev:coordinator workspace disable
+```
+
+Workspace management is off by default. It generates a `.code-workspace` file for the original checkout and selected team worktrees. Removing a folder from the workspace does not delete its branch, worktree or task. Workspace sync updates the editor's folder list, not Git branches.
+
+### Independent review
+
+```text
+/esspi-ai-dev:review
+```
+
+Runs a read-only independent review. Fixes go through the team workflow.
+
+### Health and recovery (terminal)
+
+```bash
+esspi doctor all
+esspi doctor team1
+esspi spec-check team1
+esspi paths
+```
+
+If a worktree was manually removed, inspect the proposed recovery from the main checkout:
+
+```bash
+esspi recover team1 --dry-run
+```
+
+Then, if appropriate:
+
+```bash
+esspi recover team1
+```
+
+Recovery uses the existing branch and archived run files, never forces or overwrites, reports missing data and leaves the task paused. Deleted uncommitted changes and unarchived files may be unrecoverable.
+
+## Security and sandbox setup
+
+The sandbox is not a separate AI agent or development framework. It is an OS-level security layer used to restrict shell commands and subprocesses that run during development. Git worktrees alone do not prevent cross-team filesystem access or credential exposure.
+
+**Current Beta policy:** sandbox required by default. ESSPI refuses to start teams, publish or preview when the required sandbox is not ready. Installation itself does not require running a team. ESSPI does not automatically install system packages or change Claude settings.
+
+<details>
+<summary>Configure the sandbox on Linux / WSL2 (required by default)</summary>
+
+### 1. Check and install prerequisites
+
+From a terminal, once the ESSPI CLI is available:
+
+```bash
+esspi sandbox-check
+```
+
+On Ubuntu/Debian or WSL2, if approved by your organization and the packages are missing:
+
+```bash
+sudo apt-get install bubblewrap socat
+```
+
+### 2. Review the settings for your environment
+
+```bash
+esspi sandbox-check --settings
+esspi permissions
+```
+
+Review the generated policy and merge it into the applicable Claude Code settings file (`~/.claude/settings.json` or the project's `.claude/settings.json`). Preserve existing settings and company policy.
+
+The tested configuration uses `failIfUnavailable: true` and `allowUnsandboxedCommands: false`, restricts filesystem and network access, allows local dev-server binding, and excludes `esspi *` so trusted coordinator operations can reach shared state and GitHub. The excluded commands and authorized preview server run outside the sandbox; this is an important limitation, not full isolation.
+
+Use a writable temporary npm cache in the sandbox, with `TMPDIR` set:
+
+```bash
+export npm_config_cache="$TMPDIR/npm-cache"
+```
+
+### 3. Verify readiness
+
+```bash
+esspi sandbox-check
+```
+
+Expected result: `RESULT: READY`. If it is not ready, resolve the reported prerequisites before starting a team. Do not silently run without the required sandbox.
+
+</details>
+
+<details>
+<summary>Additional security controls and policy details</summary>
+
+The developer can explicitly change the project sandbox policy using `sandbox require` or `sandbox optional` via the coordinator. Optional mode is an opt-out from the Beta's OS-level protection, not an equivalent secure configuration. It is not the recommended mode for company repositories or projects containing credentials. Agents cannot opt out on their own.
+
+An additional Claude Code setting, `permissions.blockWritesOutsideWorkingDirectories`, can restrict Write, Edit and NotebookEdit tools. It does not cover Bash writes. ESSPI does not enable this setting automatically. Team run files live at `<worktree>/.esspi/run`, so this setting does not require granting access to an additional runtime directory.
+
+Privileged operations such as starting previews, opening/enabling/disabling the workspace, changing sandbox policy and applying setup require a developer-typed request on the first line of a message. The signed request is single-use and limited to the requested action, team and flags; it expires after 10 minutes (60 minutes for setup).
+
+ESSPI guards and hooks are not complete security boundaries. Use GitHub branch protection, required reviews and least-privilege credentials. Review the trusted coordinator and preview execution boundary before wider deployment.
+
+- [Security review](docs/SECURITY-REVIEW.md)
+- [Sandbox test results](docs/SANDBOX-TEST.md)
+- [Excluded command review](docs/EXCLUDED-COMMANDS.md)
+
+</details>
+
+## Update and uninstall
+
+### Update the plugin
+
+Inside Claude Code:
+
+```text
+/plugin marketplace update esspi-marketplace
+/plugin update esspi-ai-dev@esspi-marketplace
+```
+
+Restart Claude Code to apply the update. Releases require a version bump in the plugin manifest. Task state, approvals and logs are stored outside the plugin in `~/.esspi-ai-dev/`. For private marketplaces, use your own credentials; the supplied release README notes that background auto-update may require `GITHUB_TOKEN` or `GH_TOKEN`. Manual updates avoid that additional requirement.
+
+### Uninstall
+
+First finish or cancel active teams and stop previews. If you want to remove local worktrees or state, follow the cleanup steps below **before** uninstalling.
+
+Inside Claude Code:
+
+```text
+/plugin uninstall esspi-ai-dev@esspi-marketplace
+```
+
+To remove the marketplace registration as well:
+
+```text
+/plugin marketplace remove esspi-marketplace
+```
+
+If installed at project or local scope, uninstall at the corresponding scope. Uninstalling does not undo source changes or remove branches, PRs, worktrees or local ESSPI records.
+
+<details>
+<summary>Clean up local worktrees and records (optional)</summary>
+
+1. Check `all status`; finish or cancel unfinished tasks using the coordinator.
+2. Stop team previews with `team1 preview stop`, substituting each active team.
+3. From the project, run `esspi cleanup team1` for a completed or cancelled team. Cleanup removes only clean worktrees and never forces removal. Delete retained branches yourself only when safe.
+4. Disable the workspace with `/esspi-ai-dev:coordinator workspace disable` if enabled.
+5. Run `esspi paths` to locate local state, worktrees and run folders. Back up anything needed before removing records. Deleting state removes local tasks, signed approvals and logs.
+6. Remove only empty ESSPI-created worktree/run directories if appropriate, and run `git worktree prune`. Review any ESSPI-specific entries in `.git/info/exclude` before removing them.
+
+These steps do not delete remote repositories or merged code.
+
+</details>
+
+## Beta limitations
+
+The supplied release report records the following limits:
+
+- Actual PR publishing against GitHub has not yet been tested; the publishing path was tested with a fake provider and stub `gh`.
+- Authenticated Storyblok operations have not been tested.
+- Native Windows and macOS have not been validated. Ubuntu 24.04 on WSL2 is the tested environment.
+- Excluded ESSPI commands and authorized preview processes run outside the sandbox.
+- Live agent/skill behavior is not fully verified, and there are no real cost or token benchmark results.
+- GitHub is the only supported remote publishing host; unsupported hosts may still perform local work but cannot publish remotely through ESSPI.
+
+See [release readiness](docs/RELEASE-READINESS.md) and [publishing notes](docs/PUBLISHING.md) for blockers. Use a disposable private test project first and follow organization security policies. This is a Beta, not a production security certification.
+
+## Development and documentation
+
+<details>
+<summary>Install from a local checkout</summary>
+
+```bash
+git clone https://github.com/warren-equinan/esspi-ai-dev.git
+cd esspi-ai-dev
+claude plugin marketplace add "$PWD"
+claude plugin install esspi-ai-dev@esspi-marketplace
+```
+
+For a one-session test without permanent installation:
+
+```bash
 claude --plugin-dir plugins/esspi-ai-dev
 ```
 
-### Share it with a team (optional)
-Commit this to a project's `.claude/settings.json` so teammates are prompted to install it:
+The marketplace manifest uses the relative plugin path `./plugins/esspi-ai-dev`, so local and GitHub distribution use the same self-contained plugin directory.
+
+</details>
+
+<details>
+<summary>Share the marketplace through project settings</summary>
+
+With repository and administrator approval, merge the following into the project's `.claude/settings.json` to make the marketplace and plugin available to teammates. Preserve existing keys and policies. Each developer still needs repository access.
+
 ```json
 {
-  "extraKnownMarketplaces": { "esspi-marketplace": { "source": { "source": "github", "repo": "warren-equinan/esspi-ai-dev" } } },
-  "enabledPlugins": { "esspi-ai-dev@esspi-marketplace": true },
-  "permissions": { "allow": ["Bash(esspi *)"] }
+  "extraKnownMarketplaces": {
+    "esspi-marketplace": {
+      "source": {
+        "source": "github",
+        "repo": "warren-equinan/esspi-ai-dev"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "esspi-ai-dev@esspi-marketplace": true
+  }
 }
 ```
-Then run `/esspi-ai-dev:setup` once in each project. (The `Bash(esspi *)` rule only avoids a prompt for the plugin's own deterministic command.)
 
-## Setup (once per developer, then once per project)
+The original configuration also suggested `Bash(esspi *)` as an allow rule. That is not needed in this distribution example; review any broad permission separately under your organization's security policy.
 
-**1. Install the sandbox tools (Ubuntu / Debian / WSL2).** ESSPI never installs anything itself; it prints what would happen:
-```sh
-esspi sandbox-check                  # read-only report: what is missing, simulated install, expected system changes
-sudo apt-get install bubblewrap socat
+</details>
+
+### Develop the plugin
+
+```bash
+npm install
+npm test
+npm run validate
+npm run check:types
 ```
-**2. Put the sandbox policy in YOUR Claude Code settings.** ESSPI never edits your global settings. Print the proposed JSON, review it, and merge it into `~/.claude/settings.json` (or the project's `.claude/settings.json`):
-```sh
-esspi sandbox-check --settings       # prints the "sandbox": {...} block
-esspi permissions                    # prints the recommended deny rules (credentials, ESSPI state, publishing commands)
-```
-The block turns the sandbox on with `failIfUnavailable: true` (Claude refuses to start rather than run unconfined) and `allowUnsandboxedCommands: false` (no retry outside the sandbox),
-excludes only `esspi *`, hides credential folders and ESSPI's state from agents, and allows network only to `registry.npmjs.org` and the three Storyblok hosts, with `allowLocalBinding: true` for dev servers.
-Also run npm with its cache in the writable temp folder: `export npm_config_cache="$TMPDIR/npm-cache"`.
 
-**3. Set the project up.** In each project, inside Claude Code: `/esspi-ai-dev:setup`. It is read-only discovery first and applies only the changes you approve. Typing the command yourself is what authorizes ESSPI to save its repository metadata (valid for 60 minutes, one use).
+Development dependencies are for tooling only. The supplied release report records 175 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
 
-**4. Confirm.** `esspi sandbox-check` should end with `RESULT: READY`. Until it does, `esspi start` refuses (that is the Beta's fail-closed default). To opt out for one project you must type the request yourself: `/esspi-ai-dev:coordinator sandbox optional`. Agents cannot do it.
+### Technical documentation
 
-## Optional hardening (Claude Code 2.1.314 or newer)
-Claude Code has a setting, `permissions.blockWritesOutsideWorkingDirectories`, that makes the Write, Edit and NotebookEdit tools refuse any path outside the
-session's working directories. ESSPI does not turn it on (it is your policy), but it is a useful second layer behind ESSPI's own guard hook. **Tested on 2.1.335:**
+| Document | Description |
+| --- | --- |
+| [Architecture](docs/ARCHITECTURE.md) | System design and responsibilities |
+| [Release readiness](docs/RELEASE-READINESS.md) | Release checks and open blockers |
+| [Publishing](docs/PUBLISHING.md) | Distribution and live-validation checklist |
+| [Security review](docs/SECURITY-REVIEW.md) | Security findings and controls |
+| [Sandbox tests](docs/SANDBOX-TEST.md) | OS-level isolation and compatibility results |
+| [Excluded commands](docs/EXCLUDED-COMMANDS.md) | Privileged execution boundary |
+| [Phase 0](docs/PHASE0.md) | Initial technical findings |
+| [Benchmarks](bench/README.md) | Measurement tooling and methodology |
+| [Changelog](CHANGELOG.md) | Release history |
 
-| What was tried | Result |
-|---|---|
-| Write outside the working directory, setting off | allowed |
-| Write outside, setting on (even with an explicit allow rule for that path) | **blocked** |
-| Write inside the working directory, setting on | allowed |
-| Same write made by a sub-agent, setting on | **blocked** |
-| `touch` outside the working directory through Bash, setting on | **allowed: the setting does not cover shell writes** (ESSPI's guard hook and, optionally, Claude Code's sandbox cover those) |
-| Setting on, session inside a team worktree: write its own run folder (`<worktree>/.esspi/run`) | **allowed, no extra configuration** |
-| Setting on, session inside a team worktree: write the original checkout (plugin off, so the setting alone) | blocked |
-
-Each team's runtime folder lives **inside its own worktree** (`<worktree>/.esspi/run`), so it is already within the session's working directory and the
-setting works with ESSPI as is: no `additionalDirectories` needed. Put the setting in your user settings (`~/.claude/settings.json`) or the project's
-`.claude/settings.json`:
-```json
-{ "permissions": { "blockWritesOutsideWorkingDirectories": true } }
-```
-Shell commands remain covered by ESSPI's guard hook (best-effort), not by this setting; Claude Code's sandbox is the other optional layer for those.
-
-## Safety and recovery commands
-| Command | What it does |
-|---|---|
-| `esspi doctor [all\|teamN]` | Worktree health for every team (also shown by `status`). |
-| `esspi recover teamN [--dry-run]` | Rebuild a worktree that was removed by hand: from its branch, restoring archived run files, never forcing or overwriting, listing what cannot be recovered; the team is left PAUSED. Run it from the main checkout. |
-| `esspi spec-check teamN` | Compares Blueprint's spec with the contract you approved; progress edits are fine, scope/acceptance changes need a fresh Plan Approval (enforced automatically). |
-| `esspi permissions` | Prints recommended Claude Code deny rules (credentials, ESSPI state, publishing commands) for you to place in your own settings; tested live. |
-| `esspi sandbox-check [--settings]` | Read-only OS-sandbox readiness and the exact install text. The sandbox is **required by default** in the Beta; ESSPI refuses to start teams, publish or preview while it is not ready. Changing the policy (`/esspi-ai-dev:coordinator sandbox require\|optional`) needs a request typed by you. |
-
-**Typed-request gate.** A few verbs run outside the sandbox or change its policy: `preview` start, `workspace open|enable|disable`, `sandbox require|optional`, `setup --apply`. ESSPI runs them only after
-*you* type the request as the first line of a message (for example `/esspi-ai-dev:coordinator team1 preview --live`). The hook signs it; it is valid for 10 minutes (60 for setup), works **once**, and covers only the team and flags you typed.
-An agent cannot create one, so it cannot widen its own freedom or approve its own publishing.
-
-Findings, tests and honest limits: [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md); review of the sandbox exclusion: [docs/EXCLUDED-COMMANDS.md](docs/EXCLUDED-COMMANDS.md). OS sandbox results (what works with Next.js, worktrees, previews, npm; fail-closed behavior): [docs/SANDBOX-TEST.md](docs/SANDBOX-TEST.md).
-
-## Update
-For the private Beta, a new build only reaches you when `version` in `plugins/esspi-ai-dev/.claude-plugin/plugin.json` changes (see [CHANGELOG.md](CHANGELOG.md)).
-```sh
-claude plugin marketplace update esspi-marketplace     # refresh the catalog from its source
-claude plugin update esspi-ai-dev@esspi-marketplace    # then restart Claude Code to apply
-```
-Updates only arrive when `version` in `plugins/esspi-ai-dev/.claude-plugin/plugin.json` is bumped. Your tasks, approvals and logs live outside the plugin
-(`~/.esspi-ai-dev/`), so updating never touches them.
-
-## Uninstall
-```sh
-claude plugin uninstall esspi-ai-dev@esspi-marketplace          # remove the plugin   (add --scope project|local if you installed it there)
-claude plugin marketplace remove esspi-marketplace              # optional: also forget the marketplace
-```
-This leaves your work and ESSPI's records in place on purpose. To remove those too, follow Cleanup.
-
-## Cleanup (only if you want ESSPI's local traces gone)
-Do these *before* uninstalling, in each project where you used ESSPI. Nothing here touches your remote repositories or merged work.
-1. **Finish or cancel active teams**: `/esspi-ai-dev:coordinator all status`, then `team<N> cancel` for unfinished ones (cancel keeps the worktree and branch; it never discards edits).
-2. **Stop previews**: `/esspi-ai-dev:coordinator team<N> preview stop` (cancel/cleanup also stop the preview they own).
-3. **Remove finished worktrees safely**: `esspi cleanup team<N>` removes a completed/cancelled task's worktree only if it has no uncommitted changes (never forced). Branches `feature/team<N>-...` are left for you to delete when you are sure: `git branch -d <branch>`.
-4. **Hide the editor view** (if you enabled it): `/esspi-ai-dev:coordinator workspace disable`.
-5. **See where everything lives**: `esspi paths` prints the state folder, worktrees folder and run folders for the current repository (read-only).
-6. **Delete ESSPI's records** when you are certain: remove the state folder `esspi paths` printed (`~/.esspi-ai-dev/<id>/`: tasks, signed approvals, logs, preview logs, workspace file). Remove `.claude/worktrees/` and `.claude/esspi-runs/` from the project if empty, then `git worktree prune`.
-   ESSPI also added two lines to the project's `.git/info/exclude` (local only; not tracked): you may delete them.
-
-## Use
-
-| Command | What it does |
-|---|---|
-| `/esspi-ai-dev:setup` | Read-only discovery, Blueprint/GitHub readiness, then only the changes you approve. Idempotent. |
-| `/esspi-ai-dev:team 1 "Develop the header"` | Claims team 1, creates its branch + worktree, runs plan → approval → TDD → independent verification → PR approval. Add `--after team1` (via the orchestrator) to queue behind another team: no worktree is made until GitHub confirms that merge. |
-| `/esspi-ai-dev:coordinator all status` | Status, `pending`, `logs`, `report`, `stop`, `resume`, `cancel`, `sync`, `conflicts`, `pr status`. |
-| `/esspi-ai-dev:coordinator team1 preview` | Optional local QA: runs team 1's **verified** code on `127.0.0.1:<free port>` (Next.js, Vite) in its own worktree. Also `preview status`, `preview stop`. Not an approval, not a gate. |
-| `/esspi-ai-dev:coordinator team1 approve plan` | Your decisions: `approve` / `revise "<feedback>"` / `reject` for `plan`, `revisions`, `pr`, `conflicts`. |
-| `/esspi-ai-dev:coordinator workspace enable` | Optional (off by default): one VS Code multi-root workspace file showing the original checkout + every active team worktree, so you can read any team's code without switching branches. Then `workspace open` (new window, only when you ask), `status`, `sync`, `remove team2`, `add team2`. |
-| `/esspi-ai-dev:coordinator team1 metrics` | Real measurements for a task: active vs approval/CI wait time, revision cycles, agent calls, de-duplicated token totals from the session transcripts. `n/a` where not measured; cost is never estimated. |
-| `/esspi-ai-dev:review` | Read-only independent review. Fixes go through a team. |
-
-`approve pr` authorizes **pushing the branch and opening a PR only**. A human merges in GitHub; ESSPI never merges.
-Benchmark: the harness in [bench/](bench/README.md) is built and tested (simulated, no spend). **No real benchmark has been run yet, so there are no results.**
-
-## Develop this repo
-```sh
-npm install            # dev tooling only (typescript, @types/node); the plugin itself has no dependencies
-npm test               # 175 tests (none skipped or todo): real git repos, a local bare "origin", a fake provider, a stub gh; no network, no model calls
-npm run validate       # strict manifest/skill/agent validation + portability and packaging checks (run before every release)
-npm run check:types    # tsc --noEmit
-```
-Status: **release candidate `0.1.0-beta.1`, not published anywhere** (no remote repository has been created and nothing has been pushed). The release checklist is in
-[docs/PUBLISHING.md](docs/PUBLISHING.md); the readiness report and blockers in [docs/RELEASE-READINESS.md](docs/RELEASE-READINESS.md); design and limits are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SECURITY-REVIEW.md](docs/SECURITY-REVIEW.md) (open findings and proposals) and [docs/PHASE0.md](docs/PHASE0.md).
-The benchmark harness in [bench/](bench/README.md) is dev tooling, not part of the installed plugin.
+The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.1`. Confirm the current repository publication status and manifest version before distribution.
