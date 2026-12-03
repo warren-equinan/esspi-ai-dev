@@ -115,9 +115,9 @@ export interface RepoMeta {
   account?: string;
 }
 
-/** A developer-typed request to run an action that executes outside the OS sandbox or changes its policy (see authorize.ts). */
+/** A developer-typed request for an action that starts project code or changes the developer's environment (see authorize.ts). */
 export interface Authorization {
-  id: string; action: "preview" | "workspace" | "sandbox-policy" | "setup-apply"; scope: string; flags: string[];
+  id: string; action: "preview" | "workspace" | "setup-apply"; scope: string; flags: string[];
   at: string; expiresAt: string; consumedAt?: string; sig: string;
 }
 
@@ -144,7 +144,6 @@ export interface Config {
   previewReadyTimeoutSeconds: number;
   specProgressSections: string[]; // extra Blueprint spec sections treated as progress bookkeeping (everything unknown counts as contract)
   protectedPaths: string[]; // extra credential locations agents may not read/search (relative to $HOME or absolute)
-  sandbox: { required: boolean }; // when true, ESSPI refuses to proceed as if sandboxed if the OS sandbox is unavailable or bypassed
   previewEnvFiles: string[]; // developer-approved local env files copied (never read or logged) into a worktree for preview
 }
 
@@ -161,7 +160,6 @@ export const DEFAULT_CONFIG: Config = {
   previewEnvFiles: [],
   specProgressSections: [],
   protectedPaths: [],
-  sandbox: { required: true },                       // secure by default for the beta: ESSPI refuses to start work until the OS sandbox is ready. ESSPI_SANDBOX_REQUIRED=0 (developer/CI env only) changes just this default.
 };
 
 export const teamKey = (n: string | number): string => String(n).replace(/^team/i, "");

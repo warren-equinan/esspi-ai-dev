@@ -9,7 +9,6 @@ import { resolveRepo } from "./paths.ts";
 import { Store } from "./state.ts";
 import { tick } from "./monitor.ts";
 import { isTerminal } from "./workflow.ts";
-import { sandboxStatus } from "./sandbox.ts";
 import type { ApprovalType, Decision } from "./types.ts";
 import { existsSync } from "node:fs";
 
@@ -19,18 +18,16 @@ export interface PromptHookResult { additionalContext?: string }
 
 const AUTH_PREVIEW = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(\d+)\s+preview(?!\s+(?:status|stop|logs)\b)\b(.*)$/i;
 const AUTH_WORKSPACE = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+workspace\s+(open|enable|disable)\b(.*)$/i;
-const AUTH_SANDBOX = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+sandbox\s+(require|optional)\b(.*)$/i;
 const AUTH_SETUP = /^\s*\/?(?:esspi-ai-dev:)?setup\b(.*)$/i;
 const flagsOf = (rest: string): string[] => [...new Set((rest.match(/--[a-z-]+/gi) ?? []).map((f) => f.toLowerCase()))];
 
 export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: string; agent_type?: string }): PromptHookResult {
   if (input.agent_id || input.agent_type) return {};                                   // never from inside a sub-agent; only the developer's own message counts
   const first = (input.prompt ?? "").split("\n")[0] ?? "";
-  const typed = ((): { action: "preview" | "workspace" | "sandbox-policy" | "setup-apply"; scope: string; flags: string[] } | null => {
+  const typed = ((): { action: "preview" | "workspace" | "setup-apply"; scope: string; flags: string[] } | null => {
     let a: RegExpExecArray | null;
     if ((a = AUTH_PREVIEW.exec(first))) return { action: "preview", scope: a[1]!, flags: flagsOf(a[2] ?? "") };
     if ((a = AUTH_WORKSPACE.exec(first))) return { action: "workspace", scope: a[1]!.toLowerCase(), flags: [] };
-    if ((a = AUTH_SANDBOX.exec(first))) return { action: "sandbox-policy", scope: a[1]!.toLowerCase(), flags: [] };
     if (AUTH_SETUP.test(first)) return { action: "setup-apply", scope: "*", flags: [] };
     return null;
   })();
@@ -89,7 +86,6 @@ export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
     const t = tick(store);
     if (t.changes.length) lines.push(...t.changes.map((c) => `changed: ${c}`));
     if (t.offline) lines.push(`GitHub unreachable: ${t.reason}`);
-    if (store.config().sandbox.required) { const sb = sandboxStatus(store.ctx, true); if (!sb.ready) lines.push(`SANDBOX REQUIRED BUT NOT READY: ${sb.missing.join("; ")}. Run: esspi sandbox-check`); }
     for (const task of Object.values(store.read().tasks)) {
       if (isTerminal(task.state)) continue;
       const p = describePending(task);

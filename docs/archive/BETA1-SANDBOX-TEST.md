@@ -1,5 +1,8 @@
 # OS sandbox test (Claude Code 2.1.335, Ubuntu 24.04 on WSL2, bubblewrap 0.9.0 + socat 1.8.0)
 
+> **HISTORICAL (0.1.0-beta.1). Not current.** This describes the ESSPI-managed OS sandbox that was **removed in 0.1.0-beta.2**. Its results do **not** apply to Beta.2 and give no protection there. It is kept so the security findings (agent shells could read credentials and write outside the project without OS confinement, cross-worktree access, unconfined `esspi` and preview processes) stay on record. Current posture: [../SECURITY-REVIEW.md](../SECURITY-REVIEW.md).
+
+
 Run 2026-12-03 in an **isolated sample project** (real Next.js 15 app, git repo with a local bare remote, two ESSPI teams, fake secrets), not in any real project. Every claim below is checked
 against what actually happened **on disk**, not against what the model said. All test files and folders were removed afterwards. Claude Code settings were passed per run (`--settings`); no global setting was changed.
 

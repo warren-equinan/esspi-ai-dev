@@ -42,8 +42,9 @@ export class Store {
   }
 
   config(): Config {
-    const c = readJson<Partial<Config>>(this.configFile, {});
-    return { ...DEFAULT_CONFIG, ...c, workspaceManager: { ...DEFAULT_CONFIG.workspaceManager, ...(c.workspaceManager ?? {}) }, sandbox: { required: process.env.ESSPI_SANDBOX_REQUIRED === "0" ? false : DEFAULT_CONFIG.sandbox.required, ...(c.sandbox ?? {}) } };
+    const c = readJson<Partial<Config> & { sandbox?: unknown }>(this.configFile, {});
+    delete c.sandbox;                                                                 // legacy Beta.1 key: ESSPI no longer manages a sandbox; ignored
+    return { ...DEFAULT_CONFIG, ...c, workspaceManager: { ...DEFAULT_CONFIG.workspaceManager, ...(c.workspaceManager ?? {}) } };
   }
 
   event(kind: string, data: Record<string, unknown> = {}): void {

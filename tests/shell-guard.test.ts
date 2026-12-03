@@ -100,15 +100,6 @@ test("before plan approval, shell writes are blocked except into the team's own 
   assert.equal(d.v("git push"), "deny", "...but publishing stays forbidden in every state");
 });
 
-test("sandbox.required: a command may not ask to run with the sandbox disabled; otherwise the normal flow is unchanged", () => {
-  const { v, store } = setup();
-  assert.equal(v("npm test", { input: { dangerouslyDisableSandbox: true } }), "allow", "not required: unchanged behavior");
-  writeFileSync(store.configFile, JSON.stringify({ sandbox: { required: true } }));
-  assert.equal(v("npm test", { input: { dangerouslyDisableSandbox: true } }), "deny");
-  assert.equal(v("npm test", { input: { dangerouslyDisableSandbox: false } }), "allow");
-  assert.equal(v("npm test"), "allow");
-});
-
 test("speed: analysing a long command line stays far below any noticeable delay", () => {
   const { v } = setup("developing");
   const long = Array.from({ length: 60 }, (_, i) => `echo "step ${i}: git commit -m 'x'" && ls src/${i}`).join(" ; ");
@@ -123,5 +114,5 @@ test("HONEST LIMITS (asserted so nobody believes otherwise): what command-text a
   assert.equal(v("node ./scripts/anything.js"), "allow", "a script file's contents are not inspected");
   assert.equal(v("make deploy"), "allow", "make targets, npm scripts and shell scripts run arbitrary commands");
   assert.equal(v("npm run release"), "allow");
-  // => the real boundaries are OS-level confinement (sandbox / separate user) for local effects and GitHub's protections for publishing.
+  // => ESSPI does not confine shells; the real boundaries are the developer's own OS-level controls (their own sandbox or a separate user, if any) and GitHub's protections for publishing.
 });

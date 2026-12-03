@@ -39,8 +39,8 @@ export function run(cmd: string, args: string[], opts: { cwd?: string; timeoutMs
     maxBuffer: 64 * 1024 * 1024,
     env: {
       ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1", ...opts.env,
-      // ESSPI runs OUTSIDE the OS sandbox (excludedCommands). A project's git hooks live in files an agent can edit, so every git process ESSPI spawns runs with hooks
-      // disabled: a hook must never execute unconfined. (Applies only to git processes started by ESSPI, not to the developer's own git use.)
+      // A project's git hooks live in files an agent can edit, so every git process ESSPI spawns runs with hooks
+      // disabled: agent-authored hook code must never run during ESSPI's merge, push or sync. (Applies only to git processes started by ESSPI, not to the developer's own git use.)
       GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/dev/null",
     },
   });

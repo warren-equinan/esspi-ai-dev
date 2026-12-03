@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
@@ -65,8 +65,8 @@ test("verified preview: ready URL on localhost, no branch switch, no approval, n
   const again = startPreview(store, "1");
   assert.equal(again.reused, true); assert.equal(again.preview.pid, r.preview.pid);                                         // no duplicate server
   assert.equal(previewStatus(store, "1")[0]!.preview.state, "READY");
-  stopPreview(store, "1");
-  assert.equal(store.task(t.id).preview?.state, "STOPPED"); assert.equal(store.task(t.id).state, "PREPARING_FINAL_REPORT");
+  const stopped = stopPreview(store, "1");
+  assert.equal(store.task(t.id).preview?.state, "STOPPED", `stop was refused: ${stopped.detail} (recorded start: ${JSON.stringify(store.task(t.id).preview?.pidStart)})`); assert.equal(store.task(t.id).state, "PREPARING_FINAL_REPORT");
   assert.equal(probe(P), null); assert.ok(portFree(P));
 });
 
@@ -200,7 +200,7 @@ test("cancel and cleanup stop the owned server before touching the worktree; the
   assert.equal(store.task(t1.id).preview?.state, "STOPPED"); assert.equal(probe(P), null);
   assert.ok(existsSync(t1.worktree));
   assert.equal(cleanup(store, t1.id).removed, true);
-  writeFileSync(join(store.ctx.stateDir, "config.json"), JSON.stringify({ maxPreviews: 1 }));
+  writeFileSync(join(store.ctx.stateDir, "config.json"), JSON.stringify({ maxPreviews: 1, previewPortStart: P }));
   verifiedTeam(store, "2", "Footer"); verifiedTeam(store, "3", "Hero");
   startPreview(store, "2");
   assert.throws(() => startPreview(store, "3"), /limit 1/);
@@ -220,4 +220,21 @@ test("regression: a dev server orphaned when its launcher dies is still stopped 
   const k = killPreview(rec);
   assert.equal(k.stopped, true);
   assert.equal(groupMembers(root.pid!).length, 0);
+});
+
+test("regression: a process is recognised by its kernel start time, not the wall clock, so ESSPI can always stop its own preview (older ps-format records still work; a different process never matches)", () => {
+  const proc = spawn("sh", ["-c", "sleep 120"], { detached: true, stdio: "ignore" });
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    const a = procInfo(proc.pid!);
+    assert.ok(a.alive && a.start);
+    if (process.platform === "linux") assert.match(a.start!, /^ticks:\d+$/, "Linux identity comes from /proc, which a clock adjustment cannot change");
+    for (let i = 0; i < 20; i++) assert.equal(procInfo(proc.pid!).start, a.start, "the identity is stable");
+    // An older record (made with `ps -o lstart`) is still understood...
+    const legacy = spawnSync("ps", ["-o", "lstart=", "-p", String(proc.pid)], { encoding: "utf8" }).stdout.trim();
+    const wrong = killPreview({ state: "READY", mode: "verified", pid: proc.pid, pidStart: "Thu Jan  1 00:00:00 1970" } as never);
+    assert.equal(wrong.stopped, false, "a start time that does not match is never trusted"); assert.ok(procInfo(proc.pid!).alive, "and the process is left alone");
+    const k = killPreview({ state: "READY", mode: "verified", pid: proc.pid, pidStart: legacy } as never);
+    assert.equal(k.stopped, true, k.detail); assert.equal(groupMembers(proc.pid!).length, 0);
+  } finally { try { process.kill(-proc.pid!, "SIGKILL"); } catch { /* gone */ } }
 });

@@ -8,8 +8,8 @@ allowed-tools: Bash(esspi *)
 
 Arguments: `$ARGUMENTS`
 
-**Requests that need the developer's own typed message.** `preview` (start), `workspace open|enable|disable`, `sandbox require|optional` run outside the OS sandbox or change
-its policy, so `esspi` refuses them unless the developer typed that exact request (the hook records it: one use, 10 minutes, only the flags typed). If `esspi` answers
+**Requests that need the developer's own typed message.** `preview` (start), `workspace open|enable|disable` and `setup` start project code or change the developer's environment,
+so `esspi` refuses them unless the developer typed that exact request (the hook records it: one use, 10 minutes, only the flags typed). If `esspi` answers
 "needs YOUR explicit request", relay the exact command to the developer and stop. Never add `--install`, `--live` or `--allow-shared-services` on your own, and never look for another way.
 
 **Decisions (approve / revise / reject).** If the arguments contain `approve`, `revise` or `reject`, do NOT run any command.

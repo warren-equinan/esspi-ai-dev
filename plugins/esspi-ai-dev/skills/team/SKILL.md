@@ -57,7 +57,7 @@ gate: if a tool call is denied by a `[esspi]` message, tell the developer what i
 14. Write the PR description to `<runDir>/body.md`, then `esspi report-prepare team<N> --title "<PR title>" --body-file <runDir>/body.md`.
     Present the report it names (changed files, diff, evidence, limitations, actual time/tokens if known).
 15. Tell the developer they can inspect the verified feature in their browser first, without any branch switching:
-    `/esspi-ai-dev:coordinator team<N> preview` (and `preview status` / `preview stop`). A preview runs the project's own dev script outside the OS sandbox, so `esspi` starts one only after the
+    `/esspi-ai-dev:coordinator team<N> preview` (and `preview status` / `preview stop`). A preview runs the project's own dev script with the developer's own access, so `esspi` starts one only after the
     developer typed that request themselves; never start one on your own. The preview is optional QA: it is not an
     approval and not a new gate. If they ask for changes, go back through the revision loop; any code change makes the preview
     STALE and invalidates the PR approval. Then: `/esspi-ai-dev:coordinator team<N> approve pr` authorizes **pushing the branch and opening a PR only**. It is

@@ -2,7 +2,7 @@
 
 **Spec-driven development with Claude Code and AI Blueprint.**
 
-`0.1.0-beta.1` · Private Beta · GitHub
+`0.1.0-beta.2` · Private Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). It manages the development process, from feature planning and developer approval to implementation, verification, local preview and pull request creation.
 
@@ -17,7 +17,7 @@ It automates the **workflow**, not the decision to develop or publish unapproved
 - [Installation and setup](#installation-and-setup)
 - [Quick start](#quick-start)
 - [Command reference](#command-reference)
-- [Security and sandbox setup](#security-and-sandbox-setup)
+- [Isolation and security](#isolation-and-security)
 - [Update and uninstall](#update-and-uninstall)
 - [Beta limitations](#beta-limitations)
 - [Development and documentation](#development-and-documentation)
@@ -83,17 +83,17 @@ flowchart TD
                     Human-merged GitHub PRs
 ```
 
-Each team has its own checked-out source files and runtime directory. The coordinator manages shared state and team ownership. Git worktrees separate development changes; operating-system sandboxing is a separate security layer.
+Each team has its own checked-out source files and runtime directory. The coordinator manages shared state and team ownership. Git worktrees separate development changes. That is development isolation, not filesystem security: see [Isolation and security](#isolation-and-security).
 
 ## Installation and setup
 
 ### 1. Prerequisites
 
 - Access to this private GitHub repository and your own GitHub credentials.
-- Claude Code **2.1.335+**.
+- Claude Code. Tested on **2.1.335**; the minimum supported version has not been established.
 - Node.js **22.18+** and Git **2.38+**.
 - GitHub CLI (`gh`). GitHub is the only supported remote publishing provider in this Beta.
-- Linux or WSL2 with the [required Beta sandbox](#security-and-sandbox-setup) ready before starting teams, publishing or previewing. Ubuntu 24.04 on WSL2 is the tested environment.
+- Linux or WSL2. Ubuntu 24.04 on WSL2 is the tested environment; native Windows and macOS are not validated. No extra system packages are needed.
 
 The plugin runs TypeScript directly. No plugin build step or npm runtime dependencies are required.
 
@@ -121,9 +121,9 @@ claude plugin list
 
 Check that ESSPI AI-Dev is enabled and shows the expected version. Restart Claude Code if needed. These GitHub installation commands require the marketplace repository to have been published and your account to have access.
 
-### 3. Configure your development environment
+### 3. Review your security policy (recommended)
 
-The private Beta requires a ready sandbox by default. This is a one-time environment configuration, not something to install for every team. Follow the [security setup](#security-and-sandbox-setup) before starting a feature. Project-specific policies may still need to be configured.
+ESSPI needs no system configuration, but it does not confine what agents or project scripts can do on your machine. Read [Isolation and security](#isolation-and-security) and decide which protections your organization requires before you start a feature. Project-specific policies may still need to be configured.
 
 ### 4. Set up your project
 
@@ -282,7 +282,7 @@ Git synchronization is different from workspace synchronization. Work should be 
 /esspi-ai-dev:coordinator team1 preview stop
 ```
 
-Supported preview frameworks: Next.js and Vite. ESSPI allocates a free localhost port for each preview. Preview is optional and is not an additional approval gate. The developer authorizes starting the preview, which runs outside the sandbox.
+Supported preview frameworks: Next.js and Vite. ESSPI allocates a free localhost port for each preview. Preview is optional and is not an additional approval gate. The developer authorizes starting the preview, which runs the project's own dev command with your own access.
 
 ### VS Code multi-root workspace (optional)
 
@@ -329,72 +329,30 @@ esspi recover team1
 
 Recovery uses the existing branch and archived run files, never forces or overwrites, reports missing data and leaves the task paused. Deleted uncommitted changes and unarchived files may be unrecoverable.
 
-## Security and sandbox setup
+## Isolation and security
 
-The sandbox is not a separate AI agent or development framework. It is an OS-level security layer used to restrict shell commands and subprocesses that run during development. Git worktrees alone do not prevent cross-team filesystem access or credential exposure.
+Git worktrees give every team its own branch, files and runtime folder. That is **development isolation, not complete filesystem security isolation**. ESSPI does not run or require an operating-system sandbox, and its guard hooks are **best-effort safeguards**, not a security boundary.
 
-**Current Beta policy:** sandbox required by default. ESSPI refuses to start teams, publish or preview when the required sandbox is not ready. Installation itself does not require running a team. ESSPI does not automatically install system packages or change Claude settings.
+**What ESSPI does**
 
-<details>
-<summary>Configure the sandbox on Linux / WSL2 (required by default)</summary>
+- Guard hooks refuse direct tool and shell actions that touch another team's worktree, the original checkout, ESSPI's private state or common credential folders, and refuse publishing commands outside the approval flow.
+- Approvals (plan, revisions, PR creation, conflicts) are recorded only from messages you type yourself, bound to the exact content, and invalidated when it changes. Agents cannot approve for you, and ESSPI never merges.
+- Starting a preview, opening or changing the workspace view, and applying setup need a request you typed. The signed request is single-use and limited to the action, team and flags you typed; it expires after 10 minutes (60 for setup).
+- ESSPI's own Git calls run with Git hooks disabled, files that agents name to `esspi` are read only from that team's folders, and `esspi doctor` warns if `esspi` does not come from a trusted location.
+- `esspi permissions` prints recommended Claude Code deny rules (credentials, ESSPI state, publishing commands). It prints only; you decide what to adopt.
 
-### 1. Check and install prerequisites
+**What ESSPI does not do**
 
-From a terminal, once the ESSPI CLI is available:
+- Shells, Node and Python scripts, project scripts and dev servers run with your own operating-system access. They can read or write outside a worktree, reach the network and use credentials your account can use. The guard cannot see commands that a script builds at runtime.
+- A preview runs the project's own dev command, which may be code an agent wrote. Read the diff before you authorize it.
+- Same-user signed files and hooks are best-effort protection, not a guarantee against a process that can tamper with local files.
 
-```bash
-esspi sandbox-check
-```
+**Claude Code's own sandbox is your choice.** ESSPI never reads, enables, disables or changes it. If you use it, your policy applies to ESSPI's sessions too; allow `esspi *` to reach its state folder (otherwise ESSPI stops with a "state missing" error rather than starting from an empty state) and allow localhost binding for previews.
 
-On Ubuntu/Debian or WSL2, if approved by your organization and the packages are missing:
-
-```bash
-sudo apt-get install bubblewrap socat
-```
-
-### 2. Review the settings for your environment
-
-```bash
-esspi sandbox-check --settings
-esspi permissions
-```
-
-Review the generated policy and merge it into the applicable Claude Code settings file (`~/.claude/settings.json` or the project's `.claude/settings.json`). Preserve existing settings and company policy.
-
-The tested configuration uses `failIfUnavailable: true` and `allowUnsandboxedCommands: false`, restricts filesystem and network access, allows local dev-server binding, and excludes `esspi *` so trusted coordinator operations can reach shared state and GitHub. The excluded commands and authorized preview server run outside the sandbox; this is an important limitation, not full isolation.
-
-Use a writable temporary npm cache in the sandbox, with `TMPDIR` set:
-
-```bash
-export npm_config_cache="$TMPDIR/npm-cache"
-```
-
-### 3. Verify readiness
-
-```bash
-esspi sandbox-check
-```
-
-Expected result: `RESULT: READY`. If it is not ready, resolve the reported prerequisites before starting a team. Do not silently run without the required sandbox.
-
-</details>
-
-<details>
-<summary>Additional security controls and policy details</summary>
-
-The developer can explicitly change the project sandbox policy using `sandbox require` or `sandbox optional` via the coordinator. Optional mode is an opt-out from the Beta's OS-level protection, not an equivalent secure configuration. It is not the recommended mode for company repositories or projects containing credentials. Agents cannot opt out on their own.
-
-An additional Claude Code setting, `permissions.blockWritesOutsideWorkingDirectories`, can restrict Write, Edit and NotebookEdit tools. It does not cover Bash writes. ESSPI does not enable this setting automatically. Team run files live at `<worktree>/.esspi/run`, so this setting does not require granting access to an additional runtime directory.
-
-Privileged operations such as starting previews, opening/enabling/disabling the workspace, changing sandbox policy and applying setup require a developer-typed request on the first line of a message. The signed request is single-use and limited to the requested action, team and flags; it expires after 10 minutes (60 minutes for setup).
-
-ESSPI guards and hooks are not complete security boundaries. Use GitHub branch protection, required reviews and least-privilege credentials. Review the trusted coordinator and preview execution boundary before wider deployment.
+**Recommended for company use:** GitHub branch protection, required reviews and CI, least-privilege credentials, a disposable test repository for first trials, no production secrets in the project, and your security team's approval before wider rollout. An optional Claude Code setting, `permissions.blockWritesOutsideWorkingDirectories`, restricts the Write, Edit and NotebookEdit tools (not Bash); ESSPI does not enable it, and because run files live in `<worktree>/.esspi/run` it needs no extra directory.
 
 - [Security review](docs/SECURITY-REVIEW.md)
-- [Sandbox test results](docs/SANDBOX-TEST.md)
-- [Excluded command review](docs/EXCLUDED-COMMANDS.md)
-
-</details>
+- [Beta.1 sandbox documents](docs/archive/) (historical: the removed Beta.1 sandbox and its findings)
 
 ## Update and uninstall
 
@@ -443,16 +401,16 @@ These steps do not delete remote repositories or merged code.
 
 ## Beta limitations
 
-The supplied release report records the following limits:
+Known limits of this release:
 
 - Actual PR publishing against GitHub has not yet been tested; the publishing path was tested with a fake provider and stub `gh`.
 - Authenticated Storyblok operations have not been tested.
 - Native Windows and macOS have not been validated. Ubuntu 24.04 on WSL2 is the tested environment.
-- Excluded ESSPI commands and authorized preview processes run outside the sandbox.
+- ESSPI does not manage an OS sandbox: shells, scripts and authorized previews run with your own access. See [Isolation and security](#isolation-and-security).
 - Live agent/skill behavior is not fully verified, and there are no real cost or token benchmark results.
 - GitHub is the only supported remote publishing host; unsupported hosts may still perform local work but cannot publish remotely through ESSPI.
 
-See [release readiness](docs/RELEASE-READINESS.md) and [publishing notes](docs/PUBLISHING.md) for blockers. Use a disposable private test project first and follow organization security policies. This is a Beta, not a production security certification.
+See [release readiness](docs/RELEASE-READINESS.md) and [publishing notes](docs/PUBLISHING.md). Use a disposable private test project first and follow organization security policies. This is a Beta, not a production security certification.
 
 ## Development and documentation
 
@@ -510,7 +468,7 @@ npm run validate
 npm run check:types
 ```
 
-Development dependencies are for tooling only. The supplied release report records 175 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
+Development dependencies are for tooling only. The supplied release report records 168 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
 
 ### Technical documentation
 
@@ -520,10 +478,9 @@ Development dependencies are for tooling only. The supplied release report recor
 | [Release readiness](docs/RELEASE-READINESS.md) | Release checks and open blockers |
 | [Publishing](docs/PUBLISHING.md) | Distribution and live-validation checklist |
 | [Security review](docs/SECURITY-REVIEW.md) | Security findings and controls |
-| [Sandbox tests](docs/SANDBOX-TEST.md) | OS-level isolation and compatibility results |
-| [Excluded commands](docs/EXCLUDED-COMMANDS.md) | Privileged execution boundary |
+| [Archive](docs/archive/) | Historical Beta.1 sandbox documents (removed feature) |
 | [Phase 0](docs/PHASE0.md) | Initial technical findings |
 | [Benchmarks](bench/README.md) | Measurement tooling and methodology |
 | [Changelog](CHANGELOG.md) | Release history |
 
-The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.1`. Confirm the current repository publication status and manifest version before distribution.
+The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.2`. Confirm the current repository publication status and manifest version before distribution.

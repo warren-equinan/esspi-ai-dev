@@ -16,7 +16,6 @@ import { isTerminal, markState, transition, WRITE_STATES } from "./workflow.ts";
 import { stopOwnedPreview } from "./preview.ts";
 import { archiveRunDir, checkpointRunDir, prepareRunDir } from "./rundir.ts";
 import { needWorktree } from "./recover.ts";
-import { assertSandboxIfRequired } from "./sandbox.ts";
 import { contractDiff, parseContract, readActiveSpec, specStatus, DEFAULT_PROGRESS_SECTIONS } from "./spec.ts";
 import { safeReconcile } from "./workspace.ts";
 
@@ -94,7 +93,6 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
   const team = teamKey(args.team);
   if (!/^\d+$/.test(team)) throw new EsspiError("BAD_TEAM", "Team must be a number, for example 1 or team1.");
   if (!args.title.trim()) throw new EsspiError("BAD_TITLE", "A task title is required.");
-  assertSandboxIfRequired(store);                                       // never starts unconfined work when the sandbox is required but not ready
   const meta = connectRepo(store, { remote: args.remote, target: args.target });
   const waitingFor = resolveDependencies(store.read(), team, args.after ?? []).filter((d) => d.state !== "COMPLETED");
   const fetched = fetchRemote(store.ctx.repoRoot, meta.remote); // refresh the target ref (fails soft when offline)
@@ -165,7 +163,7 @@ export function activateQueued(store: Store): ActivationResult[] {
     else if (deps.every((d) => d.state === "COMPLETED")) ready.push(t);
     else out.push({ team: t.team, result: "WAITING", detail: `waiting for ${deps.filter((d) => d.state !== "COMPLETED").map((d) => `team ${d.team} (${d.state})`).join(", ")}` });
   }
-  if (ready.length) { assertSandboxIfRequired(store); fetchRemote(store.ctx.repoRoot, s0.repo.remote); } // so the new worktree contains the merged dependency
+  if (ready.length) { fetchRemote(store.ctx.repoRoot, s0.repo.remote); } // so the new worktree contains the merged dependency
   store.mutate((s) => {
     for (const { t, why } of blocked) {
       const x = s.tasks[t.id]!;
@@ -204,7 +202,7 @@ function mustBeIn(task: Task, states: TaskState[], what: string): void {
   if (!states.includes(task.state)) throw new EsspiError("WRONG_STATE", `${what} is not allowed while the task is ${task.state} (needs: ${states.join(" or ")}).`);
 }
 
-/** Read a file an agent named on the command line, confined to that team's run folder and worktree (this code runs outside the sandbox, so the agent must not be able to read anything else through it). */
+/** Read a file an agent named on the command line, confined to that team's run folder and worktree (`esspi` runs with the developer's full access, so the agent must not be able to read anything else through it). */
 export function readTaskFile(store: Store, teamArg: string, file: string): string {
   return readSubmitted(lookup(store, store.read(), teamArg), file);
 }
@@ -417,7 +415,6 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
 export interface PublishResult { pr: { number: number; url: string }; created: boolean }
 
 export function publish(store: Store, teamArg: string): PublishResult {
-  assertSandboxIfRequired(store);
   const s0 = store.read();
   const t0 = lookup(store, s0, teamArg);
   const meta = s0.repo;

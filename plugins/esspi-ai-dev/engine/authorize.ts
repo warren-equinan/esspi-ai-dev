@@ -1,11 +1,9 @@
-// Human authorization for the few ESSPI verbs that run OUTSIDE the OS sandbox or change its policy.
+// Human authorization for the few ESSPI verbs that start project code or change the developer's environment.
 //
-// `excludedCommands: ["esspi *"]` makes `esspi` unconfined, so anything an agent can ask `esspi` to do is a way out of the sandbox. Verified by live test: extra commands cannot ride
-// along (chains, pipes, redirects, substitutions all stay sandboxed). What remains is what `esspi` itself can be told to do. Most verbs are bounded (git/gh with hooks disabled,
+// `esspi` runs with the developer's own access, so anything an agent can ask it to do happens with that access. Most verbs are bounded (git/gh with hooks disabled,
 // approvals required for publishing). These are not, so they need a request the developer TYPED:
-//   preview start     runs the project's own `dev` script (and, with --install, dependency install scripts): agent-authored code, unconfined
+//   preview start     runs the project's own `dev` script (and, with --install, dependency install scripts): agent-authored code
 //   workspace open/enable/disable   launches VS Code / changes ESSPI configuration
-//   sandbox require|optional        changes the sandbox policy itself
 //   setup --apply     saves repository metadata (remote/target) and may enable the workspace view
 // Mechanism = the same as plan/PR approvals: the UserPromptSubmit hook records the typed request (signed with the coordinator's key, 10 minutes, single use) and
 // the CLI consumes it. An agent cannot type a prompt, cannot read the key, and the CLI has no verb to create one.
@@ -17,7 +15,7 @@ import type { Authorization } from "./types.ts";
 
 export type AuthAction = Authorization["action"];
 /** How long a typed request stays usable. Setup is a conversation, so its request lasts longer; everything else is "do it now". */
-const TTL_MIN: Record<AuthAction, number> = { preview: 10, workspace: 10, "sandbox-policy": 10, "setup-apply": 60 };
+const TTL_MIN: Record<AuthAction, number> = { preview: 10, workspace: 10, "setup-apply": 60 };
 
 const payload = (a: Omit<Authorization, "sig" | "consumedAt">): string => JSON.stringify([a.id, a.action, a.scope, [...a.flags].sort(), a.at, a.expiresAt]);
 
@@ -39,7 +37,6 @@ export function recordAuthorization(store: Store, args: { action: AuthAction; sc
 const HOW: Record<AuthAction, (scope: string) => string> = {
   preview: (t) => `/esspi-ai-dev:coordinator team${t} preview [--live] [--install]`,
   workspace: (sc) => `/esspi-ai-dev:coordinator workspace ${sc}`,
-  "sandbox-policy": (sc) => `/esspi-ai-dev:coordinator sandbox ${sc}`,
   "setup-apply": () => "/esspi-ai-dev:setup",
 };
 
@@ -48,7 +45,7 @@ const HOW: Record<AuthAction, (scope: string) => string> = {
  * wider-than-asked all refuse.
  */
 export function consumeAuthorization(store: Store, action: AuthAction, scope: string, flags: string[]): void {
-  const need = new EsspiError("NEEDS_YOUR_REQUEST", `This action runs outside the OS sandbox or changes its policy, so it needs YOUR explicit request, typed by you (agents cannot create one): ${HOW[action](scope)}`);
+  const need = new EsspiError("NEEDS_YOUR_REQUEST", `This action starts project code or changes your environment, so it needs YOUR explicit request, typed by you (agents cannot create one): ${HOW[action](scope)}`);
   store.mutate((s) => {
     const now2 = Date.now();
     const cands = (s.authorizations ?? []).filter((a) => a.action === action && a.scope === scope && !a.consumedAt && Date.parse(a.expiresAt) > now2 && verifyText(store, payload(a), a.sig));

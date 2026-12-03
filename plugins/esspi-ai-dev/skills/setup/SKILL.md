@@ -5,8 +5,7 @@ disable-model-invocation: true
 allowed-tools: Bash(esspi *)
 ---
 
-1. Run `esspi setup-check` (read-only). The beta REQUIRES a fail-closed OS sandbox (`esspi sandbox-check` shows readiness and the exact settings): if it is not ready, tell the developer
-   what is missing and how to fix it; ESSPI will refuse to start teams until it is. Never edit their Claude Code settings or install packages for them. Show the developer the report, what it proposes to change, which files are affected and the risks.
+1. Run `esspi setup-check` (read-only). ESSPI does not manage an OS sandbox and never reads or changes the developer's Claude Code settings; do not propose sandbox settings. Never install packages for them without approval. Show the developer the report, what it proposes to change, which files are affected and the risks.
 2. **Ask for approval only for what needs it:** installing or upgrading AI Blueprint, new dependencies, significant project or CI
    changes, installing the GitHub CLI, anything destructive. If nothing needs approval, skip the question.
    - Blueprint missing: propose the official method (`npx create-ai-blueprint@latest`) at a compatible version.

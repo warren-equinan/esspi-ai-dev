@@ -11,7 +11,7 @@ import { disable as wsDisable, enable as wsEnable, openText, setHidden, statusTe
 import { computeMetrics, formatMetrics } from "./metrics.ts";
 import { consumeAuthorization } from "./authorize.ts";
 import { PERMISSIONS_NOTES, recommendedPermissions } from "./permissions.ts";
-import { formatSandbox, proposedSandboxSettings, sandboxStatus, setSandboxRequired } from "./sandbox.ts";
+import { executableWarnings } from "./integrity.ts";
 import { formatRecover, recoverTask, worktreeHealth } from "./recover.ts";
 import { previewStatus, startPreview, stopPreview, tailLog } from "./preview.ts";
 import { teamKey, TERMINAL_STATES, type Task, type TaskState } from "./types.ts";
@@ -82,17 +82,17 @@ function reportText(store: Store, scope: string): string {
 }
 
 /**
- * Fail closed when ESSPI's state looks MISSING while team worktrees exist. Found by sandbox testing: inside the OS sandbox a denied folder is replaced by an EMPTY
- * mount, so an `esspi` that was not excluded from the sandbox silently saw "no tasks" instead of an error. Starting from an empty state could create duplicate teams.
+ * Fail closed when ESSPI's state looks MISSING while team worktrees exist (deleted or hidden state, for example by a restricted environment that shows an EMPTY folder).
+ * Starting from an empty state could create duplicate teams or lose approvals.
  */
 export function assertStatePresent(store: Store): void {
   if (process.env.ESSPI_ALLOW_EMPTY_STATE === "1" || existsSync(store.stateFile)) return;
   const names = existsSync(store.ctx.worktreesDir) ? readdirSync(store.ctx.worktreesDir).filter((n) => /^team\d+-/.test(n)) : [];
   if (!names.length) return;
-  throw new EsspiError("STATE_MISSING", `ESSPI's state for this repository is missing or hidden, but team worktrees exist (${names.join(", ")}). Most likely 'esspi' is running inside the OS sandbox without being excluded from it (add "esspi *" to sandbox.excludedCommands), or the state folder was deleted (${store.ctx.stateDir}). Refusing to continue: working from an empty state could create duplicate teams or lose approvals.`);
+  throw new EsspiError("STATE_MISSING", `ESSPI's state for this repository is missing or hidden, but team worktrees exist (${names.join(", ")}). Most likely the state folder was deleted or moved, or 'esspi' is running inside a restricted environment that hides it (for example, your own Claude Code sandbox: exclude 'esspi *' there) (${store.ctx.stateDir}). Refusing to continue: working from an empty state could create duplicate teams or lose approvals.`);
 }
 
-const STATE_FREE_VERBS = new Set(["help", "setup-check", "paths", "permissions", "sandbox-check", "sandbox"]);
+const STATE_FREE_VERBS = new Set(["help", "setup-check", "paths", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
 
 export function main(argv: string[]): number {
   const args = [...argv];
@@ -178,23 +178,14 @@ export function main(argv: string[]): number {
         print(json ? JSON.stringify(rec, null, 2) : [JSON.stringify(rec, null, 2), "", ...PERMISSIONS_NOTES.map((n) => `- ${n}`)].join("\n"));
         return 0;
       }
-      case "sandbox-check": {
-        const st = sandboxStatus(store.ctx, store.config().sandbox.required);
-        print(json ? JSON.stringify(st, null, 2) : formatSandbox(st));
-        if (has(args, "--settings")) print("\nSandbox settings verified on Claude Code 2.1.335 (Ubuntu 24.04 / WSL2) in an isolated Next.js sample project, see docs/SANDBOX-TEST.md. Review before adopting; ESSPI does not apply them for you:\n" + JSON.stringify(proposedSandboxSettings(), null, 2) + "\nAlso: run npm with its cache in the writable temp folder, e.g. export npm_config_cache=\"$TMPDIR/npm-cache\" (the default ~/.npm is read-only inside the sandbox).");
-        return st.required && !st.ready ? 5 : 0;
-      }
-      case "sandbox": {
-        const mode = args[0];
-        if (mode === "require" || mode === "optional") consumeAuthorization(store, "sandbox-policy", mode, []);
-        if (mode !== "require" && mode !== "optional") { print("usage: esspi sandbox require | optional   (this changes only ESSPI's own configuration, never Claude Code settings)"); return 64; }
-        setSandboxRequired(store, mode === "require");
-        print(mode === "require" ? "Sandbox is now REQUIRED for this repository: ESSPI will refuse to start teams until 'esspi sandbox-check' reports READY, and the guard refuses any command that asks to run with the sandbox disabled." : "Sandbox is now optional for this repository.");
-        return 0;
+      case "sandbox-check": case "sandbox": {
+        print(`'esspi ${verb}' no longer exists: ESSPI stopped managing an OS sandbox in 0.1.0-beta.2. Claude Code's own sandbox settings are yours and ESSPI never reads or changes them. See README, "Isolation and security".`);
+        return 64;
       }
       case "doctor": {
         const tasks = scopeTasks(store, args[0] ?? "all");
         print(tasks.map((t) => { const h = worktreeHealth(store, t); return h.ok ? `team${t.team} (${t.id}): healthy` : `team${t.team} (${t.id}): PROBLEM\n${h.problems.map((p) => `  - ${p.code}: ${p.detail}`).join("\n")}\n  next: ${h.problems.some((p) => p.code === "WORKTREE_MISSING") ? `esspi recover team${t.team} --dry-run   (then without --dry-run; run it from the main checkout)` : "see above; ESSPI will not change anything that holds your work"}`; }).join("\n") || "No active tasks.");
+        const warn = executableWarnings(store.ctx); if (warn.length) print(["", "Environment warnings (advisory; nothing was changed):", ...warn.map((w) => `  - ${w}`)].join("\n"));
         return 0;
       }
       case "recover": { const r = recoverTask(store, args.find((a) => !a.startsWith("--")) ?? "", { dryRun: args.includes("--dry-run") }); print(formatRecover(r)); return r.action === "refused" || r.action === "blocked" ? 4 : 0; }

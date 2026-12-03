@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { git, gitVersion, remotes, supportsMergeTree } from "../engine/git.ts";
 import { parseRemote, providerFor, providerIdFor } from "../engine/provider.ts";
 import type { RepoCtx } from "../engine/paths.ts";
-import { run } from "../engine/util.ts";
+import { redact, run } from "../engine/util.ts";
 
 // Assumption (to be confirmed against Blueprint's own compatibility notes): the major version we tested.
 export const BLUEPRINT_COMPATIBLE = { min: [1, 9, 0], maxMajor: 1 } as const;
@@ -14,7 +14,7 @@ const BLUEPRINT_SKILLS = ["onboard", "adopt", "feature", "implement", "tests", "
 export interface SetupReport {
   git: { version: string; mergeTree: boolean; branch: string | null; clean: boolean };
   remote: { remotes: Array<{ name: string; url: string }>; provider: string; host?: string; ownerRepo?: string; note?: string };
-  github?: { cli: string; auth: string; repo?: string };
+  github?: { cli: string; auth: string; repo?: string; transport?: string };
   blueprint: { state: "missing" | "installed-not-configured" | "working" | "incompatible" | "unknown"; version?: string; skillsFound: string[]; skillsMissing: string[]; note: string };
   project: { kind: "new" | "existing"; packageManager?: string; framework?: string; scripts: Record<string, string>; hasTests: boolean; hasCI: boolean; verifyCommand?: string };
   environment: { claudeCode?: string; writeConfinementSetting: boolean; wsl: boolean; vscodeCli?: string; node: string };
@@ -59,6 +59,12 @@ export function discover(ctx: RepoCtx, opts: { network?: boolean; blueprintCli?:
         const v = p.validateRepo(ref);
         github.repo = v.detail;
         if (!v.ok) blockers.push(v.detail);
+        else if (origin) {
+          // Git transport is separate from the gh login: a read-only look at the remote (no write, no auth configuration change).
+          const lr = run("git", ["-C", root, "ls-remote", "--exit-code", origin.name, "HEAD"], { timeoutMs: 30_000 });
+          github.transport = lr.code === 0 ? `git can read ${origin.name} (read-only ls-remote)` : `git cannot read ${origin.name}`;
+          if (lr.code !== 0) blockers.push(`Git transport check failed for ${origin.name} (read-only 'git ls-remote'): ${redact((lr.err || lr.out || "no output").trim().split("\n")[0] ?? "")}. Fix your SSH key or credential helper yourself; ESSPI does not change Git authentication.`);
+        }
       }
     }
   }
@@ -131,7 +137,7 @@ export function discover(ctx: RepoCtx, opts: { network?: boolean; blueprintCli?:
   notes.push(environment.vscodeCli ? `VS Code CLI ${environment.vscodeCli} found. The optional Workspace Manager (one multi-root view of all team worktrees) is OFF; opt in with: esspi workspace enable (or setup-check --apply --enable-workspace).` : "VS Code CLI not found: the optional Workspace Manager would show manual open instructions only.");
   if (environment.writeConfinementSetting) {
     notes.push(`Claude Code ${claudeV} supports the optional hardening setting permissions.blockWritesOutsideWorkingDirectories (ESSPI does not enable it; it is your policy choice). Tested on 2.1.335: it blocks Write/Edit outside the working directory, also inside sub-agents, but NOT shell (Bash) writes, which ESSPI's guard hook covers. Team sessions need no extra configuration with it: each team's runtime folder is inside its own worktree (.esspi/run). See README "Optional hardening".`);
-  } else notes.push(`Claude Code ${claudeV ?? "?"} lacks permissions.blockWritesOutsideWorkingDirectories (needs >= 2.1.314). Upgrade recommended; until then write confinement relies on hooks + sandbox, which do not cover the Edit/Write tools fully.`);
+  } else notes.push(`Claude Code ${claudeV ?? "?"} lacks permissions.blockWritesOutsideWorkingDirectories (needs >= 2.1.314). Upgrade recommended; until then write confinement relies on ESSPI\'s guard hooks, which are best-effort.`);
   if (!supportsMergeTree()) blockers.push(`git ${gitVersion()} lacks 'merge-tree --write-tree' (needs >= 2.38); conflict simulation unavailable`);
   if (!clean) notes.push("The main checkout has uncommitted changes; ESSPI never touches it, but start from a clean target if possible.");
 
@@ -147,7 +153,7 @@ export function formatReport(r: SetupReport): string {
   L.push(`Git ${r.git.version} | merge-tree: ${r.git.mergeTree ? "supported" : "NOT supported"} | branch ${r.git.branch ?? "?"} | ${r.git.clean ? "clean" : "dirty"}`);
   L.push(`Remote: ${r.remote.remotes.map((x) => `${x.name}=${x.url}`).join(", ") || "none"} | provider: ${r.remote.provider}${r.remote.ownerRepo ? ` (${r.remote.host}/${r.remote.ownerRepo})` : ""}`);
   if (r.remote.note) L.push(`  ${r.remote.note}`);
-  if (r.github) L.push(`GitHub: ${r.github.cli}; ${r.github.auth}${r.github.repo ? `; ${r.github.repo}` : ""}`);
+  if (r.github) L.push(`GitHub: ${r.github.cli}; ${r.github.auth}${r.github.repo ? `; ${r.github.repo}` : ""}${r.github.transport ? `; ${r.github.transport}` : ""}`);
   L.push(`Blueprint: ${r.blueprint.state}${r.blueprint.version ? ` v${r.blueprint.version}` : ""}. ${r.blueprint.note}`);
   if (r.blueprint.skillsMissing.length) L.push(`  missing skills: ${r.blueprint.skillsMissing.join(", ")}`);
   L.push(`Project: ${r.project.kind}${r.project.framework ? `, ${r.project.framework}` : ""}${r.project.packageManager ? `, ${r.project.packageManager}` : ""} | tests: ${r.project.hasTests ? "yes" : "no"} | CI: ${r.project.hasCI ? "yes" : "no"} | Verify: ${r.project.verifyCommand ?? "none"}`);

@@ -120,7 +120,8 @@ stage, no approval, no Git or worktree operation, no model calls. **Off by defau
 ## Limits (be honest)
 - Hooks and string checks are **guardrails, not a security boundary**: a determined agent could disguise a shell command. Use GitHub branch protection,
   required reviews/CI and a least-privilege token as the real boundary. Claude Code >= 2.1.314 adds `blockWritesOutsideWorkingDirectories` (tested: blocks Write/Edit incl. sub-agents; does
-  not block Bash writes; works with ESSPI as is because each team's run folder is inside its worktree); the sandbox covers Bash only, not Edit/Write.
+  not block Bash writes; works with ESSPI as is because each team's run folder is inside its worktree). ESSPI manages no OS sandbox (removed in 0.1.0-beta.2); Claude Code's own sandbox is the developer's separate choice.
+- **Isolation:** Git worktrees give each team its own branch, files and run folder. That is development isolation, not filesystem security: shells, scripts and previews run with the developer's own access.
 - Merge simulation cannot see uncommitted edits, future conflicts or semantic regressions: a clean merge still requires re-verification (enforced).
 - Monitoring happens only when `esspi`/a session runs (no daemon); after downtime the next poll reconciles.
 - **Not built / not done:** a real benchmark run (needs a project, tasks and a spend decision), detached "snapshot" previews of in-progress work, Storyblok sandbox provisioning (only a warning), providers other than GitHub (excluded for now; the `Provider` interface is the extension point),

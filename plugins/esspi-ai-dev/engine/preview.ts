@@ -12,15 +12,20 @@ import { join } from "node:path";
 import { codeIdentity, git, headSha } from "./git.ts";
 import { ensureDir, sleepSync } from "./fsx.ts";
 import { isInside } from "./paths.ts";
-import { assertSandboxIfRequired } from "./sandbox.ts";
 import type { Store } from "./state.ts";
 import { isTerminal } from "./workflow.ts";
 import { teamKey, type PreviewRecord, type Task } from "./types.ts";
 import { EsspiError, now, redact, run, shortHash } from "./util.ts";
 
 // ---- process helpers ---------------------------------------------------------------------------------
-/** Start-time + state of a pid via `ps` (works on Linux and macOS). Zombies count as dead. */
-export function procInfo(pid: number): { alive: boolean; start?: string; unknown?: boolean } {
+/**
+ * Start-time + state of a pid. Zombies count as dead.
+ * On Linux the identity is the kernel's own start time from /proc (`ticks:<n>`, ticks since boot): it does not move when the wall clock is adjusted (WSL2 does that).
+ * `ps -o lstart` converts the same value to wall-clock time, so the SAME process could report a different start a few seconds later; ESSPI then refused to stop its own
+ * preview as "not the one we started". `ps` stays as the fallback where there is no /proc (macOS).
+ */
+const HAS_PROC = existsSync("/proc/self/stat");
+function psInfo(pid: number): { alive: boolean; start?: string; unknown?: boolean } {
   const r = spawnSync("ps", ["-o", "stat=", "-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 });
   // ps itself failing (fork pressure, timeout) is NOT the same as "no such process": report it as unknown so callers retry.
   if (r.error || r.status === null) return { alive: false, unknown: true };
@@ -30,9 +35,20 @@ export function procInfo(pid: number): { alive: boolean; start?: string; unknown
   if (stat.startsWith("Z")) return { alive: false };
   return { alive: true, start: line.slice(stat.length).trim() };
 }
-
-/** Live (non-zombie) members of a process group. A pgid cannot be reused by the kernel while any member exists. */
-/** procInfo with retries when `ps` itself failed (so a busy machine cannot make a live process look dead or unidentifiable). */
+export function procInfo(pid: number): { alive: boolean; start?: string; unknown?: boolean } {
+  if (!HAS_PROC) return psInfo(pid);
+  let text: string;
+  try { text = readFileSync(`/proc/${pid}/stat`, "utf8"); } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? { alive: false } : psInfo(pid); }
+  const rest = text.slice(text.lastIndexOf(")") + 2).split(" ");                       // after "(comm)": state is field 3, starttime is field 22
+  if ((rest[0] ?? "").startsWith("Z")) return { alive: false };
+  return rest[19] ? { alive: true, start: `ticks:${rest[19]}` } : psInfo(pid);
+}
+/** Same process as recorded? Records made by older versions hold a `ps` wall-clock string; compare those the old way. */
+function sameStart(pid: number, p: { start?: string }, recorded: string | undefined): boolean {
+  if (!recorded || !p.start) return false;
+  if (recorded.startsWith("ticks:") || !p.start.startsWith("ticks:")) return p.start === recorded;
+  return psInfo(pid).start === recorded;
+}
 export function procInfoRetry(pid: number, tries = 5): { alive: boolean; start?: string } {
   let r = procInfo(pid);
   for (let i = 1; i < tries && r.unknown; i++) { sleepSync(100 * i); r = procInfo(pid); }
@@ -57,7 +73,7 @@ export function groupMembers(pgid: number): number[] {
 const ownsProcess = (rec: PreviewRecord): boolean => {
   if (!rec.pid || !rec.pidStart) return false;
   const p = procInfoRetry(rec.pid);
-  if (p.alive) return p.start === rec.pidStart;
+  if (p.alive) return sameStart(rec.pid, p, rec.pidStart);
   return groupMembers(rec.pid).length > 0;
 };
 
@@ -66,7 +82,7 @@ export function killPreview(rec: PreviewRecord, opts: { trusted?: boolean } = {}
   if (!rec.pid) return { stopped: true, detail: "no process recorded" };
   const p = procInfoRetry(rec.pid);
   // `trusted` = the caller spawned this process itself moments ago and holds its pid, so no start-time proof is needed.
-  if (!opts.trusted && p.alive && p.start !== rec.pidStart) return { stopped: false, detail: `pid ${rec.pid} is no longer the preview we started (reused by another process); not touching it` };
+  if (!opts.trusted && p.alive && !sameStart(rec.pid, p, rec.pidStart)) return { stopped: false, detail: `pid ${rec.pid} is no longer the preview we started (reused by another process); not touching it` };
   if (!p.alive && groupMembers(rec.pid).length === 0) return { stopped: true, detail: "process already exited" };
   for (const sig of ["SIGTERM", "SIGKILL"] as const) {
     // Re-signal every round: a child forked while the previous signal was in flight would otherwise survive as an orphan.
@@ -181,7 +197,6 @@ function persist(store: Store, taskId: string, rec: PreviewRecord): void {
 }
 
 export function startPreview(store: Store, teamArg: string, opts: StartOptions = {}): StartResult {
-  assertSandboxIfRequired(store);
   const cfg = store.config();
   const team = teamKey(teamArg);
   const s0 = store.read();

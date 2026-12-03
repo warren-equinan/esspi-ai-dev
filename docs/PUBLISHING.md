@@ -12,12 +12,12 @@ repository name appears in the install commands, the `plugin.json` homepage/repo
 - [ ] Every phase you care about is implemented and `npm test` passes, and `npm run validate` passes (strict manifest/skill/agent validation + portability, packaging and hygiene checks).
 - [ ] A **paid pilot** has confirmed the parts that need a live model (see "Not yet verified live" below).
 - [ ] You have reviewed `docs/ARCHITECTURE.md` limits and accept them.
-- [x] Version is `0.1.0-beta.1` in `plugins/esspi-ai-dev/.claude-plugin/plugin.json` (users only get updates when the version changes); `CHANGELOG.md` written.
+- [x] Version is `0.1.0-beta.2` in `plugins/esspi-ai-dev/.claude-plugin/plugin.json` (users only get updates when the version changes); `CHANGELOG.md` written. The `v0.1.0-beta.1` tag is kept as history; tag `v0.1.0-beta.2` only after you approve the release.
 - [ ] Blockers in `docs/RELEASE-READINESS.md` resolved or accepted by you.
 
 ## Local development and testing (what you can do now, touching nothing real)
 ```sh
-npm test                                              # 175 tests, no network, no model calls
+npm test                                              # 168 tests, no network, no model calls
 claude --plugin-dir plugins/esspi-ai-dev              # try the plugin in one session without installing
 # Try the real marketplace install flow in a THROWAWAY config directory (your ~/.claude is not touched):
 export CLAUDE_CONFIG_DIR=$(mktemp -d)
@@ -27,7 +27,7 @@ Verified on this machine: that flow adds the marketplace, installs, enables, and
 
 ## Publishing steps (each needs your approval when we get there)
 1. Create a **private** repository in the company GitHub organization (you choose owner/name). ESSPI will not create it.
-2. `git init`, review `git status` (a clean-clone rehearsal at tag `v0.1.0-beta.1` showed 86 files and none sensitive) (the `.gitignore` already excludes secrets, local state, worktrees and benchmark output; `npm run validate` checks that), commit, add the remote, push. (Not done: this folder is not a git repo yet.)
+2. `git init`, review `git status` (the `.gitignore` already excludes secrets, local state, worktrees and benchmark output; `npm run validate` checks that), commit, add the remote, push. (Not done: this folder is not a git repo yet.)
 3. Each developer, once: `claude plugin marketplace add <org>/<repo>` then `claude plugin install esspi-ai-dev@esspi-marketplace`. Private repos use the developer's own
    GitHub credentials (`gh auth login` or a git credential helper); Claude Code's background auto-update needs a token in the environment
    (`GITHUB_TOKEN`/`GH_TOKEN`) for private marketplaces; otherwise update manually with `claude plugin update`.
@@ -44,4 +44,4 @@ Verified on this machine: that flow adds the marketplace, installs, enables, and
 
 ## Security review items before wider rollout
 - Hooks are guardrails, not a boundary: confirm GitHub branch protection, required reviews/CI and least-privilege tokens on target repos.
-- Decide the sandbox / permission policy for sessions (see docs/CLAUDE-CODE-VERSION.md).
+- Decide your permission policy for sessions (`esspi permissions` prints recommended deny rules). ESSPI manages no OS sandbox; Claude Code's own sandbox is a separate choice (see README, "Isolation and security").

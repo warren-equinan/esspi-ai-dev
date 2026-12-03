@@ -1,5 +1,8 @@
 # Security review: `sandbox.excludedCommands: ["esspi *"]`
 
+> **HISTORICAL (0.1.0-beta.1). Not current.** This describes the ESSPI-managed OS sandbox that was **removed in 0.1.0-beta.2**. Its results do **not** apply to Beta.2 and give no protection there. It is kept so the security findings (agent shells could read credentials and write outside the project without OS confinement, cross-worktree access, unconfined `esspi` and preview processes) stay on record. Current posture: [../SECURITY-REVIEW.md](../SECURITY-REVIEW.md).
+
+
 **Why the exclusion exists.** `esspi` has to read and write its own state (`~/.esspi-ai-dev/`, which the sandbox hides from agents), talk to GitHub through your `gh`
 login, and run `git merge`/`push`. Inside the sandbox it would see an empty state folder and no credentials. Claude Code's `excludedCommands` runs a matching
 command outside the sandbox, so `esspi *` is the one deliberate hole. Everything below is about making that hole small.

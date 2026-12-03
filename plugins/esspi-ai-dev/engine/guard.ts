@@ -167,9 +167,6 @@ export function decide(input: HookInput): Verdict {
   if (tool === "Bash") {
     const cmd = String(ti.command ?? "");
     const cfg = store.config();
-    if (ti.dangerouslyDisableSandbox === true && cfg.sandbox.required) {
-      return deny("This repository requires the OS sandbox (config sandbox.required), so a command may not be run with the sandbox disabled. Fix the sandbox setup instead of bypassing it (esspi sandbox-check).");
-    }
     const why = analyzeShell(cmd, {
       cwd, role, session, state, ctx, extraProtected: cfg.protectedPaths,
       writable: Boolean(session && (WRITE_STATES.includes(session.state) || session.sync.state === "SYNCING")),

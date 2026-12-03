@@ -1,7 +1,13 @@
 # Security and integrity review: findings, what was fixed, what remains
 
-Status (2026-12-03, release candidate 0.1.0-beta.1): findings 1 to 5 below are **implemented and tested**; the OS sandbox (item 6) was **installed by you and tested** (docs/SANDBOX-TEST.md), is required by default in the Beta, and the `esspi *` exclusion has its own review (docs/EXCLUDED-COMMANDS.md). Evidence comes from real runs on Claude Code
-2.1.335 plus the test suites named below. ESSPI does **not** claim complete isolation: see "Remaining limitations".
+Status (release candidate 0.1.0-beta.2): findings 1 to 5 and 7 below are **implemented and tested**. **The ESSPI-managed OS sandbox (item 6) was removed in 0.1.0-beta.2**; its findings are kept
+below as history. ESSPI does **not** claim filesystem security isolation: Git worktrees isolate development, and the guard hooks are best-effort. See "Current posture" and "Remaining limitations".
+
+## Current posture (Beta.2)
+- **Without an ESSPI sandbox, shells, scripts, project code and dev servers run with the developer's own access.** The hooks, `esspi permissions` deny rules and the shell parser reduce accidents and obvious misuse; they cannot see a command that a script builds at runtime, and same-user signed files are best-effort.
+- The controls that do not depend on a sandbox are kept and tested: approvals recorded only from the developer's typed message; typed requests for privileged verbs; code identity; spec contract; ownership and state locking; Git hooks disabled for ESSPI's own Git calls; confined reads of agent-named files; the missing-state check; `esspi doctor` warnings about the `esspi` binary location.
+- Real boundaries for publishing: GitHub branch protection, required reviews and CI, and least-privilege credentials. Claude Code's own sandbox, if a developer or organization uses it, is a separate choice that ESSPI never reads or changes.
+- Beta.1's sandbox test results are **not** evidence for Beta.2. They are archived in `docs/archive/` and labelled historical.
 
 ## 1. Code identity (tests/identity.test.ts, tests/security-review.test.ts)
 - The temporary index never touches the developer's real staging area (index hash, `diff --cached` and `status` are identical before/after; no temp files remain).
@@ -29,17 +35,19 @@ The regex list was replaced by a quote-aware parser that judges *what is run*: t
 The original 42-attempt catalogue: **27 not stopped before, 0 now**; the new suite adds ~200 further attempts and legitimate commands.
 **Permission rules:** `esspi permissions` prints Claude Code deny rules (never written for you). Tested live: `Read(...)` incl. the `~/` form, `Bash(git push *)` family, `gh pr merge/create`; the rules do not block `esspi publish`.
 
-## 6. OS sandbox (installed by you; tested: see docs/SANDBOX-TEST.md)
-`esspi sandbox-check` (read-only) reports readiness and the exact install text. `esspi sandbox require` makes it mandatory: ESSPI then refuses to start teams until ready, the SessionStart hook warns, and the guard refuses any command that asks to run with the sandbox disabled; Claude Code's own `sandbox.failIfUnavailable: true` makes it refuse to run unsandboxed (default is to warn and run unconfined). **Tested in an isolated sample project on 2.1.335:** OS-level write confinement (project + `$TMPDIR` only), cross-team and credential protection (including the Python runtime-built path that nothing else could stop), network allow-list (GitHub unreachable from agent shells), Next.js dev/build/test inside the sandbox, git commits in worktrees, fail-closed behavior and the no-bypass controls. The test also found and fixed one ESSPI problem (hidden state looked like "no tasks").
+## 6. OS sandbox: HISTORICAL (0.1.0-beta.1 only; removed in 0.1.0-beta.2)
+Beta.1 offered a required, fail-closed OS sandbox (bubblewrap and socat, with `esspi *` excluded from it). What it showed is kept on record in `docs/archive/BETA1-SANDBOX-TEST.md` and `docs/archive/BETA1-EXCLUDED-COMMANDS.md`:
+with OS confinement, shell commands could not write outside the project, could not read credential folders (including through a Python runtime-built path that nothing else stopped), and could not reach GitHub, and
+**the excluded `esspi` and any authorized preview ran outside it**. **Beta.2 has none of that confinement.** The risks it addressed (agent shells reading credentials, writing outside the worktree, reaching remote services) are
+present again in Beta.2 and are reduced only by the best-effort controls above. The test also found one ESSPI problem that still matters and is kept: hidden state looked like "no tasks" (now the missing-state check).
 
-## 7. Beta release review (docs/EXCLUDED-COMMANDS.md)
-- New: **typed-request gate** (`engine/authorize.ts`) for verbs that run unconfined or change policy; **secure-by-default** sandbox requirement; **git hooks disabled** for every ESSPI git call; `verify-record` can read only from the team's own folders. Each has a test in `tests/excluded-commands.test.ts`.
-- Credential audit of the unconfined code: no environment printing, no reads of credential files; output is redacted.
+## 7. Beta release review (kept in Beta.2; historical analysis in docs/archive/BETA1-EXCLUDED-COMMANDS.md)
+- **Typed-request gate** (`engine/authorize.ts`) for `preview` start, `workspace open|enable|disable` and `setup --apply`; **Git hooks disabled** for every ESSPI Git call; `verify-record` and the other submit verbs read only from the team's own folders. Tests: `tests/privileged-requests.test.ts`.
+- Credential audit of the code that runs with the developer's access: no environment printing, no reads of credential files; output is redacted.
 
 ## Remaining limitations (honest)
-- **Excluded commands run outside the sandbox**, and a preview you authorize runs agent-written project code with your file access (docs/EXCLUDED-COMMANDS.md, "Known gaps").
+- **No OS-level confinement.** Agents, scripts, project code and dev servers run as the developer and can read anything the developer can, write outside the project, reach the network and use credentials the account can use. A preview you authorize runs the project's own dev command, which may be agent-written code.
 - **Command-text analysis cannot see runtime assembly.** A base64-decoded command, a script file's contents, `make`/`npm run` targets: all allowed by design (asserted in the tests). The built-in deny rules have the same blind spot; they additionally miss `sh -c '...'` wrappers, which our parser catches.
-- **Same OS user.** Agents run as you and can read anything you can unless the OS sandbox (or a separate user/container) confines them. With the sandbox configured as tested, shell commands cannot write outside the project, read denied folders, or reach GitHub; without it, ESSPI's protection is only as strong as the Read/Write/Glob/Grep checks, the shell parser and Claude Code's deny rules. `esspi`, hooks and anything in `excludedCommands` run unconfined by design.
-- Hooks themselves run outside Claude Code's sandbox (by design), so the guard stays effective even when the sandbox is on.
+- **Signed approvals and typed requests are same-user, best-effort.** The key lives in the developer's account; a process running as the developer that reads it can forge records.
 - Glob/Grep checks apply to task-bound sessions; an unbound developer-level session may search the project (never credentials/state).
 - GitHub branch protection, required reviews/CI and a least-privilege token remain the real boundary for publishing.

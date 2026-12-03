@@ -6,8 +6,6 @@ import { join } from "node:path";
 import type { Provider } from "../plugins/esspi-ai-dev/engine/provider.ts";
 import type { PrRecord } from "../plugins/esspi-ai-dev/engine/types.ts";
 
-// The beta defaults to "sandbox required" (ESSPI refuses to start work until the OS sandbox is ready). Test fixtures opt out of that DEFAULT; tests of the requirement turn it on explicitly.
-process.env.ESSPI_SANDBOX_REQUIRED = "0";
 // A clean machine / CI runner has no global git identity; ESSPI itself runs `git merge`, so give the tests one (environment only; nothing is written to any git config).
 Object.assign(process.env, { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" });
 
@@ -71,7 +69,7 @@ export function fakeProvider(): FakeProvider {
   return p;
 }
 
-/** Guard verdict for a shell command, optionally with extra tool input (e.g. dangerouslyDisableSandbox) and extra environment for the guard process's config. */
+/** Guard verdict for a shell command, optionally with extra tool input  and extra environment for the guard process's config. */
 import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
 export function guardDecision(cwd: string, command: string, input: Record<string, unknown> = {}, env: Record<string, string> = {}): string {
   const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
