@@ -68,7 +68,7 @@ test("three teams start at once from three terminals and work independently: own
   for (const key of ["id", "branch", "worktree", "runDir"] as const) assert.equal(new Set(tasks.map((t) => t[key])).size, 3, `${key} is unique per team`);
   const mainBranch = sh(f.work, "rev-parse", "--abbrev-ref", "HEAD");
   for (const t of tasks) {
-    assert.match(t.branch, new RegExp(`^feature/team${t.team}-`));
+    assert.match(t.branch, /^feature\/[a-z0-9-]+$/);                       // Blueprint's own naming: prefix + kebab-case feature title (the team binding lives in ESSPI's state)
     assert.equal(sh(t.worktree, "rev-parse", "--abbrev-ref", "HEAD"), t.branch, "each worktree is checked out on its own branch");
     assert.equal(t.runDir, join(t.worktree, ".esspi", "run"), "the runtime folder lives inside the team's own worktree");
     assert.ok(existsSync(t.runDir));

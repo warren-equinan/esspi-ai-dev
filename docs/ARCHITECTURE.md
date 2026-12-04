@@ -1,4 +1,4 @@
-# ESSPI AI-Dev: architecture (as built, 0.1.0-beta.3)
+# ESSPI AI-Dev: architecture (as built, 0.1.0-beta.4)
 
 ## Ownership
 - **Main Coordinator** = the `esspi` CLI (`engine/*.ts`) + hooks. Deterministic TypeScript, **no model calls**. One logical authority
@@ -51,7 +51,7 @@ stateDiagram-v2
   and refuses (and invalidates the approval) on any difference, on lost auth, or when the remote can't be reached. Never force-pushes; never merges.
 - `COMPLETED` is reachable only when the provider reports `MERGED` with `mergedAt`.
 
-## The simplified human-in-the-loop lifecycle (0.1.0-beta.3)
+## The simplified human-in-the-loop lifecycle (0.1.0-beta.3; ordering revised in 0.1.0-beta.4, see the next section)
 The developer decides at four points only: **Plan Approval**, **Revision Approval** (only for substantive changes and conflict resolutions), **PR Creation Approval** and the
 manual merge. Between them the Team Orchestrator runs development, TDD, tests, independent verification, conditional advanced review, safe sync, the preview, the report
 and, after `approve pr`, the push and PR creation. There is no QA or preview gate.
@@ -99,13 +99,24 @@ On a merge or target move, `monitor.tick` records notifications (`state.notifica
   worktree only if it is clean (ignored run files do not block removal).
 Coordinator state (tasks, signed approvals, events, locks, previews, workspace file) stays centralised under `~/.esspi-ai-dev/<repoId>/`; no state lives in a worktree.
 
+## Blueprint landing and parallel teams (0.1.0-beta.4)
+`engine/blueprint.ts` and `engine/setup-landing.ts`. AI Blueprint is the workflow for the product work; ESSPI adds orchestration around it and never duplicates it.
+
+**Policy and readiness.** `judge(files)` reads `blueprint/config.json`, `blueprint/.state/manifest.json` and the build plan from a Git ref (`git show ref:path`, never the working tree) and fails closed. The policy is `git.landing: "pull-request"` with Blueprint >= `MIN_BLUEPRINT` 1.12.0 (`PINNED_BLUEPRINT` 1.17.0 is the tested version used for upgrades). `checkBaseline` fetches and checks the target ref and the remote default branch when they differ; `assertBaselineReady` throws `BASELINE_NOT_READY` and is called by `startTeam` (non-queued), `activateQueued` (a failing queued task is *held* with the reason, not failed) and `publish`. A failed fetch means "cannot verify" and refuses. Recovery, cancel, backup, status and `setup-check` are never gated. `esspi status` prints "Blueprint landing: READY/NOT READY" from local refs only.
+
+**Setup flow (reuses the setup approval mechanism).** `esspi setup-landing plan` is read-only and yields an 8-hex proposal id (a hash of the baseline sha, the versions and the steps). The developer types `/esspi-ai-dev:setup approve <id>`; `engine/hooks.ts` records the typed `setup-apply` authorization with flag `hash:<id>`. `applyLanding` consumes it, creates the worktree `esspi/setup-blueprint-landing` from the fetched target, runs the pinned updater when the version is below 1.12.0, merges only `git.landing` (`mergeLanding`: text-level, keys, order and indentation preserved), checks the changed paths against an allowlist, commits, pushes that branch only (never the target, never forced), opens one pull request through the provider and records `state.setup`. The developer merges it; teams can start once the merged baseline passes `judge`.
+
+**Parallel teams.** `start N "Title" [--feature <number|title>]`: `planFeature` picks one build-plan item (or a new title) and derives Blueprint's branch `<featureBranchPrefix><kebab-title>`; the reservation (`task.feature`) is claimed with the team slot under the state lock and `assertFeatureFree` refuses a second non-terminal task for the same item. In-flight tasks keep their stored branch names. `alignLocalDefault` (under the `align-default` lock) fast-forwards the local default branch only when it is merely behind, because Blueprint accepts a pre-created worktree only if HEAD equals the local default branch. `plan-submit` refuses a spec whose `**Branch:**` is not the task branch. Planning runs `/feature <number>` (or the exact reserved title), which finds the pre-created worktree; the build plan stays the single canonical copy and each worktree holds its own `current-feature.md`.
+
+**Completion order.** develop (plain local commits) -> sync -> verify and revisions -> sync -> Blueprint `/complete` once (archives the spec, checks off the build-plan item, commits the work; stops before landing) -> required preview -> `report-prepare` -> one message (URL, report, PR request) -> `approve pr` -> ESSPI pushes and opens the PR (Blueprint's landing questions are not asked again) -> manual merge -> monitor notifies and synchronizes -> Blueprint's post-merge `/complete` (verification and cleanup) if the session is alive. The guard's `blueprintWritable` window allows `blueprint/` writes and commits in PREPARING_FINAL_REPORT; code edits, push, `gh pr create` and merge stay denied. Feedback cycles after the archive do not run `/complete` again. Honest limit: Blueprint's own commit and landing questions are skill text the model follows; the guard denies the publishing commands regardless.
+
 ## Dependency queuing
 `esspi start N "<title>" --after <team|taskId>[,...]`: the task claims its team slot but is `QUEUED` with **no** branch, worktree or run folder. When the provider
 reports every dependency MERGED (`COMPLETED`), the next poll (`monitor`/`status`/`activate`) fetches the target and creates the worktree from it, so it already contains
 the merged work. A cancelled dependency BLOCKS the waiting task (never silently starts it); unknown, self and cancelled dependencies are refused; a dependency that
 already merged starts normally. Shared-file overlap between teams is surfaced as warnings at plan time; queuing is the developer's choice.
 
-## Local preview (Phase 5, automatic since 0.1.0-beta.3)
+## Local preview (Phase 5, automatic since 0.1.0-beta.3, required and bounded since 0.1.0-beta.4)
 `esspi preview start|status|stop teamN` (`engine/preview.ts`). Deterministic, one server per task, in the task's own worktree. A typed request still starts a preview manually; since Beta.3 the orchestrator also starts it by itself after verification.
 - **Task-scoped authorization.** `plan-submit` computes a `PlanPreview` (command, framework, install policy, env files) and appends a "Local preview" block to the plan (`<!-- esspi:preview:begin/end -->`), so it is part of the plan hash the developer approves. When the hook records `approve plan`, `recordTaskPreviewAuth` stores a signed authorization bound to the task and plan hash (reusable, 90-day expiry; flag `install` only if the plan showed a lockfile install). `preview start teamN --auto` (`startAutoPreview`) requires it for the *current approved* plan hash, refuses if the dev command, the manifests (outside `plan.files`) or the env files differ from the plan (`autoPreviewProblems`), and then calls the normal verified-mode `startPreview`. `--auto` cannot be combined with `--live`, `--install`, `--allow-shared-services` or `--port`; the one-shot typed-request authorization is untouched and ignores task authorizations. Config `autoPreview: false` turns it off.
 - **Port retention.** `startPreview` prefers the team's previous port when free, so a refresh after feedback keeps the URL; each team still gets its own port.
@@ -121,6 +132,7 @@ already merged starts normally. Shared-file overlap between teams is surfaced as
 - **Readiness:** a URL is reported only after the server answers HTTP (< 500); early exit or timeout => `FAILED` with the log tail.
 - **Frameworks:** Next.js and Vite via the project's own `dev` script. Anything else gets manual instructions, not a guess.
 - Preview state (`NOT_STARTED/STARTING/READY/STALE/STOPPED/FAILED`) is independent of workflow state and approvals.
+- **Required (Beta.4).** `plan.preview.required` is true when a dev command is detected, `autoPreview` is on and the plan carries no opt-out (`plan-submit --no-preview "<reason>"`, shown in the plan block and covered by the plan hash). `report-prepare` calls `previewGate` and refuses (`PREVIEW_REQUIRED`) unless the preview is READY for the current code identity. Automatic starts are bounded per code version (`config.previewRetries`, default 2, then `PREVIEW_RETRIES_EXHAUSTED`). `preview stop` records `stoppedBy: "user"`; automatic starts then refuse (`STOPPED_BY_YOU`) until a typed `preview` request or team `resume`. `releaseSlot` revokes the task's unconsumed authorizations on cancel, completion and failure.
 
 ## Optional VS Code Workspace Manager (Phase 6)
 `esspi workspace enable|status|sync|open|remove teamN|add teamN|disable` (`engine/workspace.ts`). An editor VIEW only: no agent, no workflow

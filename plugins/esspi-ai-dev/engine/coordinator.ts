@@ -14,7 +14,8 @@ import { Store } from "./state.ts";
 import { teamKey, type Check, type Finding, type RepoMeta, type RevisionEntry, type State, type Task, type TaskState } from "./types.ts";
 import { EsspiError, newId, now, redact, sha256, shortHash, slugify } from "./util.ts";
 import { canTransition, isTerminal, markState, transition, WRITE_STATES } from "./workflow.ts";
-import { planPreview, PREVIEW_BEGIN, PREVIEW_END, previewBlock, stopOwnedPreview } from "./preview.ts";
+import { planPreview, PREVIEW_BEGIN, PREVIEW_END, previewBlock, previewGate, stopOwnedPreview } from "./preview.ts";
+import { alignLocalDefault, assertBaselineReady, assertFeatureFree, checkBaseline, filesAtRef, planFeature, specBranch } from "./blueprint.ts";
 import { archiveRunDir, checkpointRunDir, prepareRunDir } from "./rundir.ts";
 import { needWorktree } from "./recover.ts";
 import { contractDiff, parseContract, readActiveSpec, specStatus, DEFAULT_PROGRESS_SECTIONS } from "./spec.ts";
@@ -90,13 +91,22 @@ function resolveDependencies(s: State, team: string, tokens: string[]): Task[] {
   return out;
 }
 
-export function startTeam(store: Store, args: { team: string; title: string; remote?: string; target?: string; after?: string[] }): Task {
+export function startTeam(store: Store, args: { team: string; title: string; remote?: string; target?: string; after?: string[]; feature?: string }): Task {
   const team = teamKey(args.team);
   if (!/^\d+$/.test(team)) throw new EsspiError("BAD_TEAM", "Team must be a number, for example 1 or team1.");
   if (!args.title.trim()) throw new EsspiError("BAD_TITLE", "A task title is required.");
   const meta = connectRepo(store, { remote: args.remote, target: args.target });
   const waitingFor = resolveDependencies(store.read(), team, args.after ?? []).filter((d) => d.state !== "COMPLETED");
-  const fetched = fetchRemote(store.ctx.repoRoot, meta.remote); // refresh the target ref (fails soft when offline)
+  // A queued team creates nothing on disk now; its baseline is verified when it activates. Everything else must start from a baseline that has the required Blueprint policy,
+  // verified against the freshly fetched remote (a failed fetch is "cannot verify", never "assume fine").
+  let fetched: { ok: boolean; err: string } = { ok: true, err: "" };
+  if (!waitingFor.length) {
+    assertBaselineReady(store, `start team ${team}`);
+    const al = alignLocalDefault(store, meta);
+    if (!al.ok) throw new EsspiError("DEFAULT_BRANCH_NOT_ALIGNED", al.detail);
+  } else fetched = fetchRemote(store.ctx.repoRoot, meta.remote);
+  // One Blueprint work item per team, reserved atomically below with the claim of the team slot. The branch name is the one Blueprint's /feature will plan.
+  const reservation = planFeature(filesAtRef(store.ctx.repoRoot, meta.targetRef), args.feature, args.title);
   excludeLocally(store.ctx.repoRoot, [".claude/worktrees/", ".claude/esspi-runs/", ".esspi/"]);
 
   const created = store.mutate((s): Task => {
@@ -109,14 +119,15 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
     let id = newId("T");
     while (s.tasks[id]) id = newId("T");
     const slug = slugify(args.title);
-    const branch = `feature/team${team}-${slug}-${id.slice(-4)}`;
+    assertFeatureFree(s.tasks, reservation);
+    const branch = reservation.branch;
     const worktree = join(store.ctx.worktreesDir, `team${team}-${id.slice(-8)}`);
     const runDir = join(worktree, ".esspi", "run");
     if (waitingFor.length) {
       // Queued: claim the team slot but create nothing on disk; the worktree is made when every dependency is merged.
       const q: Task = {
         id, team, title: args.title.trim(), slug, state: "QUEUED", history: [{ state: "QUEUED", at: now() }], dependsOn: waitingFor.map((d) => d.id), branch, worktree: realish(worktree), runDir: realish(runDir),
-        remote: meta.remote, targetRef: meta.targetRef, baseSha: "", createdAt: now(), updatedAt: now(), retries: 0,
+        remote: meta.remote, targetRef: meta.targetRef, baseSha: "", createdAt: now(), updatedAt: now(), retries: 0, feature: reservation,
         sync: { state: "UNKNOWN", note: `queued behind ${waitingFor.map((d) => `team ${d.team}`).join(", ")}` },
       };
       s.tasks[id] = q;
@@ -131,7 +142,7 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
     prepareRunDir(runDir);
     const t: Task = {
       id, team, title: args.title.trim(), slug, state: "INITIALIZING", history: [{ state: "INITIALIZING", at: now() }], branch, worktree: realish(worktree), runDir: realish(runDir),
-      remote: meta.remote, targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0,
+      remote: meta.remote, targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0, feature: reservation,
       sync: { state: fetched.ok ? "UP_TO_DATE" : "UNKNOWN", targetSha: baseSha, headSha: baseSha, checkedAt: now(), note: fetched.ok ? undefined : `fetch failed: ${fetched.err}` },
     };
     s.tasks[id] = t;
@@ -164,7 +175,13 @@ export function activateQueued(store: Store): ActivationResult[] {
     else if (deps.every((d) => d.state === "COMPLETED")) ready.push(t);
     else out.push({ team: t.team, result: "WAITING", detail: `waiting for ${deps.filter((d) => d.state !== "COMPLETED").map((d) => `team ${d.team} (${d.state})`).join(", ")}` });
   }
-  if (ready.length) { fetchRemote(store.ctx.repoRoot, s0.repo.remote); } // so the new worktree contains the merged dependency
+  // A queued team gets its worktree only from a baseline that is verified (freshly fetched, so it contains the merged dependency) to carry the required Blueprint policy.
+  let held: string | null = null;
+  if (ready.length) {
+    const base = checkBaseline(store, { fetch: true });
+    if (!base.ok) held = `the required AI Blueprint policy is not verified on ${base.ref}: ${base.problems.join("; ")}`;
+    else { const al = alignLocalDefault(store, s0.repo); if (!al.ok) held = al.detail; }
+  }
   store.mutate((s) => {
     for (const { t, why } of blocked) {
       const x = s.tasks[t.id]!;
@@ -174,6 +191,7 @@ export function activateQueued(store: Store): ActivationResult[] {
     }
     for (const t of ready) {
       const x = s.tasks[t.id]!;
+      if (held) { out.push({ team: x.team, result: "WAITING", detail: `ready to start but held: ${held}` }); continue; }
       try {
         const baseSha = revParse(store.ctx.repoRoot, x.targetRef);
         if (!baseSha) throw new EsspiError("NO_TARGET", `Target ref ${x.targetRef} does not resolve.`);
@@ -227,7 +245,7 @@ function archive(store: Store, task: Task, name: string, content: string): strin
 }
 
 // ---- planning gate ------------------------------------------------------------------------------------
-export function planSubmit(store: Store, teamArg: string, file: string, files: string[] = []): { version: number; hash: string; warnings: string[] } {
+export function planSubmit(store: Store, teamArg: string, file: string, files: string[] = [], opts: { noPreview?: string } = {}): { version: number; hash: string; warnings: string[] } {
   return store.mutate((s) => {
     const task = lookup(store, s, teamArg);
     mustBeIn(task, ["INITIALIZING", "ANALYZING", "PLANNING", "DEVELOPING", "REVISING"], "Submitting a plan");
@@ -235,9 +253,12 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
     const submitted = readSubmitted(task, file);
     if (submitted.trim().length < 20) throw new EsspiError("EMPTY_PLAN", "The plan is empty or too short.");
     // ESSPI itself describes the preview the plan would authorize (the planning agent does not), and it becomes part of the text the developer approves.
-    const preview = planPreview(store, task);
+    const preview = planPreview(store, task, opts.noPreview?.trim() || undefined);
+    // Blueprint records the branch it planned in the spec; it must be the branch this worktree is on, or /feature and /complete would disagree with ESSPI about it.
+    const planned = specBranch(task.worktree);
+    if (planned && planned !== task.branch) throw new EsspiError("BRANCH_MISMATCH", `Blueprint's spec plans branch "${planned}" but this team's reserved branch is "${task.branch}". Re-run /feature with the exact reserved feature title "${task.feature?.title ?? task.title}" so Blueprint derives the same branch. Nothing was submitted.`);
     const stripped = submitted.replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").trimEnd();
-    const text = `${stripped}\n\n${previewBlock(preview, store.config().autoPreview)}\n`;
+    const text = `${stripped}\n\n${previewBlock(preview, store.config().autoPreview, store.config().previewRetries)}\n`;
     if (isInside(realish(file), task.runDir)) atomicWrite(realish(file), text);                 // the developer reads this file: show the block there too
     const version = (task.plan?.version ?? 0) + 1;
     // The approval covers the plan AND Blueprint's feature specification: change either and the hash changes, so the old approval no longer matches.
@@ -464,7 +485,9 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
     mustBeIn(task, ["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL"], "Preparing the final report");
     needWorktree(task);
     if (!task.verification?.passed) throw new EsspiError("NOT_VERIFIED", "Required verification has not passed for this task.");
-    if (!isClean(task.worktree)) throw new EsspiError("DIRTY", "The worktree has uncommitted changes. Make the work commit first so the exact code version can be approved.");
+    if (!isClean(task.worktree)) throw new EsspiError("DIRTY", "The worktree has uncommitted changes. Make the work commit first (Blueprint's /complete, through its work commit) so the exact code version can be approved.");
+    const noPreview = previewGate(store, task);
+    if (noPreview) throw new EsspiError("PREVIEW_REQUIRED", `PR readiness is blocked: ${noPreview}`);
     const codeId = codeIdentity(task.worktree);
     if (codeId !== task.verification.codeId) throw new EsspiError("STALE_VERIFICATION", "The code changed after verification. Re-run verification.");
     const targetSha = revParse(store.ctx.repoRoot, task.targetRef);
@@ -522,6 +545,7 @@ export function publish(store: Store, teamArg: string): PublishResult {
   if (!auth.ok) throw new EsspiError("AUTH", auth.detail);
   const fetched = fetchRemote(store.ctx.repoRoot, meta.remote);
   if (!fetched.ok) throw new EsspiError("OFFLINE", `Cannot verify the latest ${task.targetRef} (${fetched.err}). Publishing is blocked until it can be verified.`);
+  assertBaselineReady(store, `publish team ${task.team}`);        // remote publishing needs the verified Blueprint pull-request policy on the baseline (offline = cannot verify)
 
   const invalidate = (why: string): never => {
     store.mutate((s) => {
@@ -595,6 +619,7 @@ export function resume(store: Store, teamArg: string): Task {
     if (task.state !== "PAUSED" && task.state !== "BLOCKED") throw new EsspiError("NOT_PAUSED", `Task is ${task.state}; only PAUSED or BLOCKED tasks can be resumed.`);
     needWorktree(task);
     const to = task.resumeTo ?? "PLANNING";
+    if (task.preview?.stoppedBy) task.preview = { ...task.preview, stoppedBy: undefined };   // resuming the team lifts "I stopped the preview myself"
     transition(s, task, to, { store }); // approval gates are re-checked here
     store.event("resume", { task: task.id, to });
     return task;

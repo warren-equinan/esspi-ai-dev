@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, writeFileSync, mkdtempSync } from "node:fs";
+import { chmodSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -81,6 +81,7 @@ test("gh missing: reported with an install proposal, nothing is installed", () =
 
 test("setup discovery is read-only and idempotent: reports missing Blueprint/CI/tests/remote host honestly, writes nothing", () => {
   const f = makeFixture();
+  rmSync(join(f.work, "blueprint"), { recursive: true, force: true });          // a project with no AI Blueprint at all (the fixture's default baseline has one)
   const store = openStore(f.work);
   const before = sh(f.work, "status", "--porcelain");
   const a = discover(store.ctx, { network: false, blueprintCli: false });

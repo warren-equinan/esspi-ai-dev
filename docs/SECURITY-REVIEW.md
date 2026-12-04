@@ -1,9 +1,9 @@
 # Security and integrity review: findings, what was fixed, what remains
 
-Status (release candidate 0.1.0-beta.3; sections 1 to 7 are unchanged from Beta.2 except as noted in section 8): findings 1 to 5 and 7 below are **implemented and tested**. **The ESSPI-managed OS sandbox (item 6) was removed in 0.1.0-beta.2**; its findings are kept
+Status (release candidate 0.1.0-beta.4; sections 1 to 7 are unchanged from Beta.2 except as noted in sections 8 and 9): findings 1 to 5 and 7 below are **implemented and tested**. **The ESSPI-managed OS sandbox (item 6) was removed in 0.1.0-beta.2**; its findings are kept
 below as history. ESSPI does **not** claim filesystem security isolation: Git worktrees isolate development, and the guard hooks are best-effort. See "Current posture" and "Remaining limitations".
 
-## Current posture (Beta.2, still true in Beta.3)
+## Current posture (Beta.2, still true in Beta.3 and Beta.4)
 - **Without an ESSPI sandbox, shells, scripts, project code and dev servers run with the developer's own access.** The hooks, `esspi permissions` deny rules and the shell parser reduce accidents and obvious misuse; they cannot see a command that a script builds at runtime, and same-user signed files are best-effort.
 - The controls that do not depend on a sandbox are kept and tested: approvals recorded only from the developer's typed message; typed requests for privileged verbs; code identity; spec contract; ownership and state locking; Git hooks disabled for ESSPI's own Git calls; confined reads of agent-named files; the missing-state check; `esspi doctor` warnings about the `esspi` binary location.
 - Real boundaries for publishing: GitHub branch protection, required reviews and CI, and least-privilege credentials. Claude Code's own sandbox, if a developer or organization uses it, is a separate choice that ESSPI never reads or changes.
@@ -53,9 +53,20 @@ present again in Beta.2 and are reduced only by the best-effort controls above. 
 - **Conflict resolutions now go through Revision Approval**, with the same hash binding (proposal, target sha, head sha).
 - The PR hash binds the plan hash, so a changed plan invalidates a PR approval.
 
+## 9. Beta.4 changes: Blueprint landing setup and Blueprint-compatible parallel teams (tests/blueprint-landing.test.ts)
+- **A new privileged action: the setup pull request** (`esspi setup-landing apply`). It is read-only until you type `/esspi-ai-dev:setup approve <id>`. The typed-request gate records a single-use authorization whose flag is the proposal id (`hash:<id>`); `apply` consumes it, so it cannot be replayed, and a different proposal needs a new id. The proposal is recomputed from the fetched baseline, so a baseline that moved since the proposal invalidates it.
+- **It runs the pinned Blueprint updater with the developer's own access.** `npx --yes create-ai-blueprint@1.17.0 update --yes` downloads and runs a package from the npm registry, in a throwaway worktree, only when the installed Blueprint is older than 1.12.0. It is pinned to an exact version, never `@latest`. Supply-chain trust in that package is the same trust you already place in Blueprint; ESSPI does not verify its integrity beyond the exact version. After it runs, ESSPI refuses (`UNEXPECTED_CHANGES`) if any changed path is outside an allowlist (Blueprint's skills directories, `blueprint/workflow.md`, the manifest, `blueprint/config.json`, the build-plan file and the documented generated files), so an updater that touches anything else stops before commit.
+- **Only `git.landing` is changed in your configuration**; keys, order and indentation of everything else are preserved. A malformed config is reported (install-first or blocked) and never rewritten.
+- **Never to the target branch.** The only branch pushed is `esspi/setup-blueprint-landing` (never forced, upstream set), and a pull request is opened for you to merge. An existing setup branch or open setup PR is reused or refused, never overwritten.
+- **Readiness gate fails closed.** Without a verifiable remote baseline carrying the policy, no team worktree is created and nothing is published. Recovery is not gated, so existing work can always be backed up or restored.
+- **Local default branch.** ESSPI fast-forwards it only when merely behind (`merge --ff-only` in a clean checkout, or a compare-and-swap `update-ref` when it is not checked out), under a lock; dirty, ahead and diverged states are refused. Nothing is reset, deleted or overwritten.
+- **Blueprint and ESSPI approvals.** Blueprint's own commit and landing questions are skill text the model follows. They are **not enforceable in code**; the guard still denies push, `gh pr create` and merge for the team session, so even a model that asks and is answered cannot publish through Blueprint. The `blueprint/` write window in the final-report state exists only for `/complete`; code edits stay denied.
+- **Preview authorization** is revoked when a task is cancelled, completed or failed, and a manual stop is respected; automatic starts are bounded.
+
 ## Remaining limitations (honest)
 - **No OS-level confinement.** Agents, scripts, project code and dev servers run as the developer and can read anything the developer can, write outside the project, reach the network and use credentials the account can use. A preview you authorize runs the project's own dev command, which may be agent-written code.
 - **Command-text analysis cannot see runtime assembly.** A base64-decoded command, a script file's contents, `make`/`npm run` targets: all allowed by design (asserted in the tests). The built-in deny rules have the same blind spot; they additionally miss `sh -c '...'` wrappers, which our parser catches.
 - **Signed approvals and typed requests are same-user, best-effort.** The key lives in the developer's account; a process running as the developer that reads it can forge records.
 - Glob/Grep checks apply to task-bound sessions; an unbound developer-level session may search the project (never credentials/state).
 - GitHub branch protection, required reviews/CI and a least-privilege token remain the real boundary for publishing.
+- **Blueprint compatibility beyond 1.17.0 is unverified.** The policy check reads `blueprint/config.json` and the manifest; a later Blueprint that moves them is reported as not ready, not guessed at.

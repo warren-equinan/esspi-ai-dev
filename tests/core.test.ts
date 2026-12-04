@@ -40,7 +40,7 @@ test("Team 1 and Team 2 started at the same moment from two terminals both succe
   const s = openStore(f.work).read();
   const [t1, t2] = [Object.values(s.tasks).find((t) => t.team === "1")!, Object.values(s.tasks).find((t) => t.team === "2")!];
   assert.notEqual(t1.id, t2.id); assert.notEqual(t1.branch, t2.branch); assert.notEqual(t1.worktree, t2.worktree);
-  assert.match(t1.branch, /^feature\/team1-/); // Blueprint's feature/ prefix is honoured
+  assert.equal(t1.branch, "feature/develop-the-header"); // Blueprint's own naming: configured prefix + kebab-case feature title
 });
 
 test("state root is identical from the main checkout and from a linked worktree", () => {

@@ -2,7 +2,7 @@
 
 **Spec-driven development with Claude Code and AI Blueprint.**
 
-`0.1.0-beta.3` · Private Beta · GitHub
+`0.1.0-beta.4` · Private Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). It manages the development process, from feature planning and developer approval to implementation, verification, local preview and pull request creation.
 
@@ -27,7 +27,8 @@ It automates the **workflow**, not the decision to develop or publish unapproved
 | Feature | What it means for developers |
 | --- | --- |
 | Spec-driven development | Plan and approve the feature before implementation. Reuse AI Blueprint specifications and development practices. |
-| Parallel teams | Run independent features in separate Claude sessions, branches and Git worktrees. |
+| Parallel teams | Run independent features in separate Claude sessions, branches and Git worktrees, following AI Blueprint's multiple-developer workflow: one build plan, one reserved feature per team, Blueprint's branch names. |
+| Standard pull-request landing | Setup puts AI Blueprint's `git.landing: "pull-request"` on your baseline through one setup PR you approve and merge. Teams cannot start before it is landed. |
 | Few, meaningful approvals | You decide at four points only: Plan Approval, Revision Approval (only for substantive changes), PR Creation Approval and the manual merge in GitHub. Everything between is automatic. |
 | Independent verification | Review implementation against the approved specification and run validation before publishing. |
 | GitHub integration | Track pull requests, detect merges and synchronize eligible branches safely. |
@@ -70,6 +71,8 @@ flowchart TD
     D -->|Reject| P[Stop safely]
     I -->|Reject with no feedback| Q[Pause and ask what to change]
 ```
+
+**Order after verification.** AI Blueprint's `/complete` runs once, after verification and synchronization (it archives the spec, checks off the build-plan item and commits the work, and stops before landing). Then the required preview starts, and one message carries the URL, the report and the PR request. ESSPI alone pushes and opens the PR; AI Blueprint's own commit and landing questions are not asked a second time. Feedback cycles after that do not run `/complete` again.
 
 **The four human stops** are Plan Approval, Revision Approval (only when a substantive change is needed), PR Creation Approval and the manual merge. There is no separate preview or QA approval: the preview is simply there when you review the final report.
 
@@ -141,6 +144,26 @@ Open your existing project in VS Code or a terminal and start Claude Code there.
 
 Setup performs read-only discovery first, checks AI Blueprint and GitHub readiness, and applies only approved changes. Run it once per project; it is safe to run again when checking readiness.
 
+**AI Blueprint pull-request landing is the standard.** Team Mode needs AI Blueprint **1.12.0 or later** (tested and recommended: **1.17.0**) with `git.landing: "pull-request"` on the branch every team starts from. Setup detects what is missing and shows a proposal with an id, for example:
+
+```text
+Blueprint pull-request landing (Team Mode standard, needs AI Blueprint >= 1.12.0): NOT READY
+  baseline origin/main (9c009421): Blueprint 1.9.0, git.landing not set
+  Proposed change (needs your approval):
+    * Upgrade AI Blueprint 1.9.0 to the pinned 1.17.0 (never @latest) ...
+    * Set "git": { "landing": "pull-request" } in blueprint/config.json; every other key is preserved.
+    * Do it on a dedicated branch (esspi/setup-blueprint-landing) in its own worktree ... push only that branch and open ONE pull request. Nothing is pushed to origin/main. You merge the PR in GitHub.
+  To approve exactly this proposal, type:  /esspi-ai-dev:setup approve 3fa91c20
+```
+
+You approve exactly that proposal by typing it yourself:
+
+```text
+/esspi-ai-dev:setup approve 3fa91c20
+```
+
+ESSPI then makes the change in a separate worktree, pushes only the branch `esspi/setup-blueprint-landing` (never the target branch) and opens one pull request. **You review and merge it.** Teams can start once the merged baseline passes the check; until then `/esspi-ai-dev:team` refuses with `BASELINE_NOT_READY` and says what is missing. An already compatible version is never upgraded. `esspi status` shows "Blueprint landing: READY / NOT READY" (the upgrade step appears only when the installed Blueprint is older than 1.12.0). Existing teams, branches and recovery are never blocked by this check.
+
 ## Quick start
 
 ### 1. Assign a feature
@@ -151,7 +174,7 @@ In VS Code Terminal 1, inside Claude Code:
 /esspi-ai-dev:team 1 "Develop the header"
 ```
 
-ESSPI claims the team, creates a branch and worktree, and prepares the feature plan. The plan includes a **Local preview** block (the exact dev command, how dependencies would be installed and which env files would be copied).
+ESSPI claims the team, reserves one AI Blueprint build-plan item for it (a second team cannot take the same item; pick one with `--feature <number|title>`), creates Blueprint's own branch name (`feature/<kebab-title>`, no team number) and worktree, and prepares the feature plan. If your local default branch is merely behind the remote, ESSPI fast-forwards it first, because AI Blueprint needs them equal; it refuses, and never resets or overwrites, when that branch has uncommitted changes, unpushed commits or has diverged. The plan includes a **Local preview** block (the exact dev command, how dependencies would be installed and which env files would be copied).
 
 ### 2. Approve the plan
 
@@ -311,6 +334,7 @@ The preview starts **automatically** after verification; you do not type a comma
 
 - the plan shows the exact dev command, how dependencies would be installed and which env files would be copied;
 - `approve plan` records a task-scoped authorization for exactly that plan version. It does not authorize anything else;
+- the preview is **required** for a project that has a dev command: the final report is refused until it answers for the current code. Automatic starts retry a bounded number of times, then say why they stopped. If you stop it yourself it stays stopped until you type `preview` or resume the team. To skip it for a task, ask for "no preview" at plan time with a reason (shown in the plan). The authorization is revoked when the task is cancelled or completed;
 - ESSPI refuses to start it by itself if the dev command changed, dependency files changed outside the plan, or the env files differ from what the plan showed. It then explains why and prints the manual fallback; it never blocks the PR request;
 - each team has its own port (a team keeps its port across refreshes when it is free), and the URL is printed only after the server answers;
 - the authorization is used only for `preview start teamN --auto`. `--live`, `--install`, `--allow-shared-services` and `--port` still need a request you type.
@@ -446,7 +470,8 @@ Known limits of this release:
 - Actual PR publishing against GitHub has not yet been tested; the publishing path was tested with a fake provider and stub `gh`.
 - Authenticated Storyblok operations have not been tested.
 - Native Windows and macOS have not been validated. Ubuntu 24.04 on WSL2 is the tested environment.
-- Beta.3's feedback loop, automatic preview and background monitor are covered by automated tests (fake provider, stub `gh`, local Git); they have **not** yet been exercised in a live multi-session Claude run.
+- Beta.3's feedback loop, automatic preview and background monitor and Beta.4's Blueprint landing flow are covered by automated tests (fake provider, stub `gh`, local Git). The real pinned 1.17.0 updater and simultaneous starts were checked in scratch repositories without a model. **Not yet exercised in a live multi-session Claude run:** AI Blueprint 1.17's `/complete` in pull-request mode, whether the model skips Blueprint's commit and landing questions (skill text, not enforceable; ESSPI still denies push, PR creation and merge), a material change after the spec was archived, the post-merge `/complete`, and real GitHub publishing and merge detection.
+- Setup runs a pinned `npx create-ai-blueprint@1.17.0` with your access when an upgrade is needed. Review the setup PR before merging it. Other Blueprint versions are untested.
 - The monitor cannot wake an idle Claude session: idle teams are notified and (when safe) synchronized, and each orchestrator re-synchronizes at its next checkpoint. `status` says plainly when monitoring is inactive.
 - The minor-change classification is the model's, but its bounds (paths, 5 files / 150 lines per cycle, 10 files / 300 lines cumulative, no manifests, config, CI or security-sensitive files) are enforced by ESSPI. They are limits, not a proof that a change is minor.
 - ESSPI does not manage an OS sandbox: shells, scripts and authorized previews run with your own access. See [Isolation and security](#isolation-and-security).
@@ -511,7 +536,7 @@ npm run validate
 npm run check:types
 ```
 
-Development dependencies are for tooling only. The release report records 195 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
+Development dependencies are for tooling only. The release report records 217 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
 
 ### Technical documentation
 
@@ -527,4 +552,4 @@ Development dependencies are for tooling only. The release report records 195 te
 | [Benchmarks](bench/README.md) | Measurement tooling and methodology |
 | [Changelog](CHANGELOG.md) | Release history |
 
-The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.3`. Confirm the current repository publication status and manifest version before distribution.
+The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.4`. Confirm the current repository publication status and manifest version before distribution.

@@ -70,7 +70,7 @@ export function fetchRemote(repoRoot: string, remote: string): { ok: boolean; er
 }
 
 export function createWorktree(repoRoot: string, path: string, branch: string, baseRef: string): void {
-  if (revParse(repoRoot, `refs/heads/${branch}`)) throw new EsspiError("BRANCH_EXISTS", `Branch ${branch} already exists; choose another task title.`);
+  if (revParse(repoRoot, `refs/heads/${branch}`)) throw new EsspiError("BRANCH_EXISTS", `Branch ${branch} already exists (an earlier or cancelled attempt at this feature keeps its branch). ESSPI never reuses or deletes it: remove it yourself if it is no longer needed, or choose another feature.`);
   gitOk(repoRoot, ["worktree", "add", "--quiet", "-b", branch, path, baseRef], 120_000);
 }
 

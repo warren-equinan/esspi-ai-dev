@@ -16,7 +16,10 @@ independent verification, conditional advanced review, synchronization, the prev
 approval" or "QA approval".
 
 ## 1. Claim the team and root this session in its worktree
-1. Run `esspi start <team> "<title>"`. If it says the team is busy, report that and stop (never replace an active task).
+1. Run `esspi start <team> "<title>" [--feature <build-plan number|title>]`. Pass `--feature` when the developer names a Blueprint build-plan item ("feature 3"); otherwise the title is the feature title. ESSPI reserves that ONE
+   work item for the team (a second team cannot take it) and creates the branch the way Blueprint's `/feature` plans it (`feature/<kebab-case-title>`, no team number). If it says the team is busy, report that and stop (never replace an active task).
+   If it refuses with **BASELINE_NOT_READY** (the AI Blueprint `git.landing: "pull-request"` policy is not landed on the fetched baseline, or the remote cannot be verified) or **DEFAULT_BRANCH_NOT_ALIGNED** (the local default branch
+   is dirty, ahead or diverged), give the developer the message as is (`/esspi-ai-dev:setup` fixes the first) and STOP. Never work around it, and never start the work in another way.
    If the developer said this task depends on another team (for example "after team 1"), add `--after <team>`. The output may say the team is
    **QUEUED**: no worktree exists yet and it starts automatically when GitHub confirms the other team's merge. Tell the developer that and STOP;
    do nothing else until `esspi status` shows the team INITIALIZING (then continue from step 2). Never start work in a queued team.
@@ -28,8 +31,10 @@ approval" or "QA approval".
 
 ## 2. Analyze and plan (no code yet)
 4. Only if the task is unclear or touches unfamiliar code: start the `esspi-ai-dev:code-scout` agent; reuse its findings file.
-5. Start the `esspi-ai-dev:planning` agent. It writes Blueprint's spec and `<runDir>/plan.md`.
-6. Run `esspi plan-submit team<N> <runDir>/plan.md --files <comma-separated affected files>`. ESSPI appends a **Local preview** block to the plan (the exact dev command, how
+5. Start the `esspi-ai-dev:planning` agent. It writes Blueprint's spec with `/feature <number>` (the reserved build-plan item) or `/feature "<exact reserved title>"`, never a bare `/feature` (that would take the next unchecked item,
+   which may belong to another team), and `<runDir>/plan.md`. The spec's `**Branch:**` must equal this worktree's branch; `plan-submit` refuses otherwise. One canonical build plan (`blueprint/build-plan.md`) is shared: a new feature
+   the plan lacks is added through Blueprint's own `/feature` flow and shown in this plan for approval; never keep a second roadmap.
+6. Run `esspi plan-submit team<N> <runDir>/plan.md --files <comma-separated affected files>` (add `--no-preview "<reason>"` only when there is genuinely nothing to look at; the reason is shown to the developer in the plan). ESSPI appends a **Local preview** block to the plan (the exact dev command, how
    dependencies would be installed, which env files would be copied). Do not edit it. Heed any overlap warnings (other teams, shared files): tell the developer.
 7. Show the plan, the Local preview block and the plan version hash. Tell the developer that approving this plan **also authorizes that preview to start by itself after
    verification** (decline by asking for "no automatic preview"). They type: `/esspi-ai-dev:coordinator team<N> approve plan` (or `revise plan "..."`, `reject plan`).
@@ -42,8 +47,8 @@ approval" or "QA approval".
    Blueprint's own progress updates to the spec (Status, ticked steps, notes) are fine. ESSPI checks the spec's approved contract (goal, scope, *Done when*,
    files, data, testing) at verify-record, report-prepare and publish; if it changed, the task is returned to planning automatically and the developer's
    fresh Plan Approval is required (`esspi spec-check team<N>` shows the exact difference).
-9. Make the **local work commit** following `.claude/skills/complete/SKILL.md` **only up to and including the commit**. Stop before
-   any merge. Local commits are allowed; pushing is not yours.
+9. Commit your progress locally (plain commits are fine; Blueprint's `/complete` later makes the one work-level commit and the PR squash-merges). Local commits are allowed; pushing is not yours. Do NOT run `/complete` yet:
+   it runs after verification and synchronization (step 16).
 10. Run `esspi sync team<N>` (a safe checkpoint). A clean merge needs no decision; it just means verification covers the merged code. If it reports a conflict, go to step 14.
 
 ## 4. Verify independently, automatically
@@ -65,43 +70,50 @@ approval" or "QA approval".
 
 ## 5. Report, preview and PR Creation Approval: one message
 15. Run `esspi sync team<N>` once more. If it merged the target in, verify again (step 12).
-16. Write the PR description to `<runDir>/body.md`, then `esspi report-prepare team<N> --title "<PR title>" --body-file <runDir>/body.md`.
+16. **Blueprint's completion, once, after verification.** Read `.claude/skills/complete/SKILL.md` and follow it **only through** archiving the spec, checking the item off in the build plan and the single work-level commit. Plan Approval already
+    authorizes the local work commit: **do not ask the developer Blueprint's commit question again** and do not ask for any other approval. **Stop before the landing step**: in `pull-request` mode that step is Blueprint's own "push the
+    branch and open a PR" approval, which ESSPI replaces with PR Creation Approval. **ESSPI alone pushes and publishes**; never `git push`, `gh pr` or merge yourself. Blueprint's quality gates still apply: if `/complete` refuses (an open P0/P1 finding,
+    a failed `Verify` command, a missing required review) report that and route it through the normal revision loop; never bypass or waive a gate. The archive and roadmap updates travel in the same PR. Do this once per task: later feedback
+    cycles do NOT run `/complete` again.
 17. Start the preview of the verified code yourself: `esspi preview start team<N> --auto`. It runs only what the approved plan showed, on `127.0.0.1`, and prints the URL **only
-    after the server really answers**. If it fails or refuses (no dev command, dependency files changed outside the plan, limit of previews reached, the plan declined it),
-    say exactly why and give the manual fallback it prints; do not try other flags and never use `--live`, `--install` or `--allow-shared-services` on your own. A missing
-    preview never blocks the PR request.
-18. Present, in ONE message: the **working preview URL**, the final development report (changed files, diff summary, evidence, what is not covered, limitations, the revision history
+    after the server really answers**. If it fails, retry (ESSPI bounds the retries per code version). A preview the plan REQUIRES blocks the PR request: `report-prepare` refuses (PREVIEW_REQUIRED) until it is healthy. If it cannot be started,
+    say exactly why, give the developer the manual typed fallback it prints, or offer to revise the plan to say there is no preview; never use `--live`, `--install` or `--allow-shared-services` on your own, and do not restart a preview the developer
+    stopped (ESSPI refuses; they restore it themselves).
+18. Write the PR description to `<runDir>/body.md`, then `esspi report-prepare team<N> --title "<PR title>" --body-file <runDir>/body.md`.
+19. Present, in ONE message: the **working preview URL**, the final development report (changed files, diff summary, evidence, what is not covered, limitations, the revision history
     if there were earlier cycles), and the PR Creation Approval request. Tell the developer they can:
     `approve pr` (authorizes **pushing the branch and opening a PR only**, never a merge), or `revise pr "<what to change>"` after looking at the preview, or `reject pr`.
     The preview is not an approval and not a gate. **STOP and wait.**
 
 ## 6. When the developer answers about the PR
-19. `approve pr` → "DEVELOPER DECISION RECORDED ... pr": run `esspi publish team<N>`. Push and PR creation are automatic from here. Report the **actual PR URL**. If it says the approval
-    is stale (the code, plan or target changed), explain why and redo steps 15-18.
-20. `reject pr` with no feedback → the hook tells you nothing was approved and to ask. Ask the developer what to change, or whether to cancel the task, and wait. Do nothing else.
-21. `revise pr "..."` (or `reject pr "<reason>"`, which counts as feedback): the developer's own typed change request is in your context. **Forward it to the Development Agent
+20. `approve pr` → "DEVELOPER DECISION RECORDED ... pr": run `esspi publish team<N>`. Push and PR creation are automatic from here. Report the **actual PR URL**. If it says the approval
+    is stale (the code, plan or target changed), explain why and redo steps 15-19.
+21. `reject pr` with no feedback → the hook tells you nothing was approved and to ask. Ask the developer what to change, or whether to cancel the task, and wait. Do nothing else.
+22. `revise pr "..."` (or `reject pr "<reason>"`, which counts as feedback): the developer's own typed change request is in your context. **Forward it to the Development Agent
     yourself** (do not ask the developer to repeat it), after classifying it and routing it with `esspi feedback-route team<N> <class>`:
     - **minor**: the developer explicitly asked for it, it stays within the approved requirements and acceptance criteria, and it is small and inside the plan's files (a label,
       spacing, a bug in what was built, a copy change). It needs no Revision Approval: run `esspi feedback-route team<N> minor`, have the development agent change only what was
-      asked, commit locally, `esspi sync team<N>`, `esspi advance team<N> VERIFYING`, verify independently (step 12), `report-prepare`, refresh the preview with
-      `esspi preview start team<N> --auto` (the same port is kept), and present the **updated URL, a summary of the revisions completed, and a fresh PR Creation Approval request**.
+      asked, commit locally, `esspi sync team<N>`, `esspi advance team<N> VERIFYING`, verify independently (step 12), refresh the preview with
+      `esspi preview start team<N> --auto` (the same port is kept), then `report-prepare`. Blueprint's spec is already archived and `/complete` is NOT run again, and present the **updated URL, a summary of the revisions completed, and a fresh PR Creation Approval request**.
       ESSPI refuses a "minor" cycle that touches dependencies, config, CI or security-sensitive code, goes past the limits, or changes the spec. If `advance` is refused, run
       `esspi feedback-route team<N> substantive`; the exact code is then proposed for approval.
     - **substantive**: a bigger technical change that still meets the original requirements (new component structure, new data flow, anything not clearly small). Run
       `... substantive`, write ONE consolidated revision proposal, `esspi revisions-submit`, and **STOP** for `approve revisions`. Never break a substantive change into several
       "minor" requests to avoid approval: the cumulative limit exists to catch this, and splitting it is not allowed.
     - **material**: the request changes the original requirements or acceptance criteria. Run `... material`; start the Planning Agent to update the spec and write a new plan
-      version, `esspi plan-submit`, and **STOP** for a fresh `approve plan`.
+      version, `esspi plan-submit`, and **STOP** for a fresh `approve plan`. If `/complete` already archived the spec, the Planning Agent first restores the archived copy to `blueprint/context/current-feature.md` and edits that; if Blueprint then
+      refuses a second `/complete` for the same feature, stop and tell the developer (this path is not yet validated against a live Blueprint run).
     - When unsure, choose the stricter route. If the developer's words are unclear, ask one short question instead of guessing.
     Any change to the code, plan or spec makes the earlier PR approval invalid, so a new PR Creation Approval is always requested after verification. The developer can repeat this
     as often as they like until they `approve pr` or cancel the task. Other teams keep working independently while you do.
 
 ## 7. After the PR exists
-22. CI and human review happen in GitHub. ESSPI monitors them in the background without any command from the developer and shows them in `esspi status`, which also says plainly when
+23. CI and human review happen in GitHub. ESSPI monitors them in the background without any command from the developer and shows them in `esspi status`, which also says plainly when
     monitoring is INACTIVE (tell the developer when it is). For CI failures or review requests, run `esspi request-changes team<N> "<what>"`; that goes through the revision proposal
     and approval loop and needs a fresh PR approval before the same PR is updated. Never create a duplicate PR.
-23. A human merges in GitHub; ESSPI never merges. When `esspi status` shows the task COMPLETED (GitHub confirmed the merge), run `esspi cleanup team<N>` and tell the developer the team
-    is free. ESSPI itself notices the merge, tells the other teams ("Since you last looked: ..." appears in their sessions) and synchronizes the ones that are idle; yours and the
+24. A human merges in GitHub; ESSPI never merges. When `esspi status` shows the task COMPLETED (GitHub confirmed the merge): if this session is still alive, resume Blueprint's post-merge step by following `/complete`'s completion-recovery guidance in this worktree, which only verifies
+    the provider's squash merge and offers local branch cleanup; it must not archive, commit or publish again (if it wants to, stop). If the session is gone, ESSPI's provider evidence stands and you say that Blueprint's own post-merge check was not run.
+    Then run `esspi cleanup team<N>` and tell the developer the team is free. ESSPI itself notices the merge, tells the other teams ("Since you last looked: ..." appears in their sessions) and synchronizes the ones that are idle; yours and the
     others' orchestrators synchronize at their next checkpoint (steps 10 and 15).
 
 Never ask the developer to paste tokens, passwords or codes. Never run git push, gh pr, or branch/worktree commands yourself.

@@ -69,6 +69,7 @@ export interface PreviewRecord {
   stoppedAt?: string;
   note?: string;
   warnings?: string[];
+  stoppedBy?: "user"; // a deliberate stop: automatic start never restarts it against the developer's intent
 }
 
 export interface Task {
@@ -107,6 +108,8 @@ export interface Task {
   sync: { state: SyncState; targetSha?: string; headSha?: string; checkedAt?: string; note?: string; conflictFiles?: string[] };
   pr?: PrRecord;
   preview?: PreviewRecord;
+  feature?: FeatureReservation;
+  previewAttempts?: { codeId: string; n: number };
 }
 
 export interface PlanPreview {
@@ -115,6 +118,9 @@ export interface PlanPreview {
   install: "none" | "lockfile"; // what installing dependencies would run (never anything else)
   envFiles: string[];
   note?: string;
+  /** true = the plan requires a healthy preview before the PR request; false = the plan (or the project) has none. */
+  required?: boolean;
+  optOut?: string; // the reason the planning agent gave for having no preview
 }
 
 export interface PreviewFeedback { approvalId: string; text: string; reportHash: string; codeId: string; at: string; routed?: "minor" | "substantive" | "material" }
@@ -138,7 +144,15 @@ export interface RepoMeta {
   targetRef: string;
   validatedAt?: string;
   account?: string;
+  /** Non-secret evidence that the required Blueprint policy was verified on the baseline (never a substitute for re-checking). */
+  blueprint?: { checkedAt: string; ref: string; sha: string; landing: string; version?: string };
 }
+
+/** The one Blueprint work item a team owns (reserved atomically at start). */
+export interface FeatureReservation { key: string; id?: number; title: string; branch: string; planned: boolean }
+
+/** The setup branch/PR that lands the Blueprint landing policy (and a pinned Blueprint upgrade). Not a team. */
+export interface SetupLanding { hash: string; branch: string; worktree: string; baseSha: string; preparedAt: string; pr?: { number: number; url: string }; publishedAt?: string }
 
 /** A developer-typed request for an action that starts project code or changes the developer's environment (see authorize.ts). */
 export interface Authorization {
@@ -158,6 +172,7 @@ export interface State {
   authorizations?: Authorization[];
   monitor: { lastTickAt?: string; nextTickAfter?: string; failures: number; targets: Record<string, string>; watcher?: WatcherRecord };
   notifications?: Notification[];
+  setup?: SetupLanding;
 }
 
 export interface WatcherRecord { pid: number; pidStart?: string; startedAt: string; heartbeatAt: string; intervalSeconds: number; stoppedAt?: string; note?: string }
@@ -178,6 +193,8 @@ export interface Config {
   autoPreview: boolean; // Plan Approval also authorizes the planned preview to start automatically after verification
   monitorWatcher: boolean; // keep a background watcher running while teams are active
   autoSyncOnMerge: boolean; // after a confirmed merge, merge the new target into teams that are idle at a safe checkpoint
+  fastForwardDefault: boolean; // fast-forward the LOCAL default branch to the target when it is merely behind (Blueprint requires them equal); never resets
+  previewRetries: number; // automatic preview start attempts per verified code version before the PR request is blocked
   minorChange: { maxFiles: number; maxLines: number; totalFiles: number; totalLines: number; excludePatterns: string[] };
 }
 
@@ -197,6 +214,8 @@ export const DEFAULT_CONFIG: Config = {
   autoPreview: true,
   monitorWatcher: true,
   autoSyncOnMerge: true,
+  fastForwardDefault: true,
+  previewRetries: 2,
   // Per-cycle limits, plus cumulative limits since the last human-approved baseline so a substantive change cannot be split into many small ones.
   // These are only UPPER bounds: scope, security, dependency, spec and verification checks always apply as well.
   minorChange: { maxFiles: 5, maxLines: 150, totalFiles: 10, totalLines: 300, excludePatterns: [] },

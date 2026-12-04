@@ -179,17 +179,20 @@ export const PREVIEW_END = "<!-- esspi:preview:end -->";
 const autoDisplay = (dev: DevCommand): string => `${dev.pm} ${dev.argv(0).map((a) => (a === "0" ? "<auto>" : a)).join(" ")}`;
 
 /** Worked out by ESSPI itself (not by the planning agent) when a plan is submitted, so the developer approves exactly what would run. */
-export function planPreview(store: Store, task: Task): PlanPreview {
+export function planPreview(store: Store, task: Task, optOut?: string): PlanPreview {
   const envFiles = store.config().previewEnvFiles;
   const dev = detectDevCommand(task.worktree);
-  if (!dev.ok) return { command: null, install: "none", envFiles, note: dev.reason };
+  if (optOut) return { command: null, install: "none", envFiles, optOut, required: false, note: `the plan has no preview: ${optOut}` };
+  if (!dev.ok) return { command: null, install: "none", envFiles, note: dev.reason, required: false };
   const ic = installCommand(task.worktree);
-  return { command: autoDisplay(dev), framework: dev.framework, install: "lockfile", envFiles, note: `dependencies, if missing in the worktree: ${ic.cmd} ${ic.args.join(" ")}` };
+  return { command: autoDisplay(dev), framework: dev.framework, install: "lockfile", envFiles, required: store.config().autoPreview, note: `dependencies, if missing in the worktree: ${ic.cmd} ${ic.args.join(" ")}` };
 }
 
 /** The block appended to the plan the developer reads and approves. It is part of the plan hash. */
-export function previewBlock(p: PlanPreview, auto: boolean): string {
-  const body = !p.command
+export function previewBlock(p: PlanPreview, auto: boolean, retries = 2): string {
+  const body = p.optOut
+    ? [`No preview for this task: ${p.optOut.replace(/\.$/, "")}. Test and verification evidence is the QA evidence, and you can still ask for a preview yourself.`]
+    : !p.command
     ? [`No automatic preview: ${(p.note ?? "no dev command detected").replace(/\.$/, "")}. You can still ask for one yourself after verification.`]
     : !auto
       ? [`Automatic preview is switched off for this project (config autoPreview=false). A preview starts only when you type the request yourself.`]
@@ -200,6 +203,7 @@ export function previewBlock(p: PlanPreview, auto: boolean): string {
         `- env files copied from the main checkout (never read or logged): ${p.envFiles.length ? p.envFiles.join(", ") : "none"}`,
         `- it runs the project's own dev script with YOUR user access (ESSPI manages no sandbox), so it can run code this task wrote. Production-looking endpoints are refused.`,
         `- it never uses --live or --allow-shared-services. If the dev command or dependency files change outside this plan, ESSPI asks you instead of starting it.`,
+        `This preview is REQUIRED: if it cannot be started after ${retries} tries, ESSPI will not present the PR request until it is restored (or you revise the plan to say there is no preview).`,
         `To decline, revise the plan ("no automatic preview") or set autoPreview=false in the ESSPI config.`,
       ];
   return [PREVIEW_BEGIN, "## Local preview (authorized by approving this plan)", ...body, PREVIEW_END].join("\n");
@@ -224,12 +228,41 @@ export function autoPreviewProblems(store: Store, task: Task): string[] {
 export function startAutoPreview(store: Store, teamArg: string): StartResult {
   if (!store.config().autoPreview) throw new EsspiError("AUTO_PREVIEW_OFF", "Automatic preview is switched off for this project (autoPreview=false). Start one yourself: /esspi-ai-dev:coordinator team" + teamKey(teamArg) + " preview");
   const task = store.activeTask(store.read(), teamKey(teamArg));
+  if (task.preview?.state === "STOPPED" && task.preview.stoppedBy === "user")
+    throw new EsspiError("STOPPED_BY_YOU", `You stopped this preview yourself, so ESSPI will not restart it on its own. Restore it when you want it: /esspi-ai-dev:coordinator team${task.team} preview (or resume the team).`);
   const auth = taskPreviewAuth(store, task);                          // throws NEEDS_YOUR_REQUEST unless the plan was approved WITH a preview
   const problems = autoPreviewProblems(store, task);
   if (problems.length) throw new EsspiError("NEEDS_YOUR_REQUEST", `The automatic preview would not match what the plan showed (${problems.join("; ")}). Type the request yourself if you want it: /esspi-ai-dev:coordinator team${task.team} preview${auth.install ? " --install" : ""}`);
-  const r = startPreview(store, teamArg, { install: auth.install });  // verified mode only, localhost only, production-looking env refused
-  store.event("preview-auto", { task: task.id, port: r.preview.port, reused: r.reused });
-  return r;
+  // Bounded retries per verified code version. A healthy preview of the same code is reused and never counts as an attempt.
+  const codeId = codeIdentity(task.worktree);
+  const max = Math.max(1, store.config().previewRetries);
+  const used = task.previewAttempts?.codeId === codeId ? task.previewAttempts.n : 0;
+  const cur = task.preview ? assessPreview(task, task.preview) : undefined;
+  const healthy = cur?.state === "READY" && cur.codeId === codeId;
+  if (!healthy && used >= max) throw new EsspiError("PREVIEW_RETRIES_EXHAUSTED", `The automatic preview failed ${used} time(s) for this code version, so ESSPI stops retrying. The PR request stays blocked until a preview is READY. Look at the log (/esspi-ai-dev:coordinator team${task.team} preview status), fix the cause or start one yourself (/esspi-ai-dev:coordinator team${task.team} preview), or revise the plan to say there is no preview.`);
+  try {
+    const r = startPreview(store, teamArg, { install: auth.install });  // verified mode only, localhost only, production-looking env refused
+    store.mutate((s) => { const t = s.tasks[task.id]; if (t) t.previewAttempts = { codeId, n: 0 }; });
+    store.event("preview-auto", { task: task.id, port: r.preview.port, reused: r.reused });
+    return r;
+  } catch (e) {
+    store.mutate((s) => { const t = s.tasks[task.id]; if (t) t.previewAttempts = { codeId, n: used + 1 }; });
+    throw e;
+  }
+}
+
+/**
+ * Is the preview the plan REQUIRED actually healthy for the code about to be presented? null = yes (or the plan has none); otherwise the reason PR readiness is blocked.
+ * A preview the developer started by typing counts the same as an automatic one.
+ */
+export function previewGate(store: Store, task: Task): string | null {
+  const pv = task.plan?.preview;
+  if (!pv?.required || !store.config().autoPreview) return null;
+  const rec = task.preview ? assessPreview(task, task.preview) : undefined;
+  let cur = ""; try { cur = codeIdentity(task.worktree); } catch { /* fall through */ }
+  if (rec?.state === "READY" && rec.mode === "verified" && rec.codeId === cur && rec.url) return null;
+  const why = !rec ? "no preview has been started" : rec.state === "STOPPED" && rec.stoppedBy === "user" ? "you stopped it" : rec.state === "STALE" || (rec.codeId && rec.codeId !== cur) ? "it shows older code" : `it is ${rec.state}${rec.note ? ` (${rec.note.split("\n")[0]})` : ""}`;
+  return `the approved plan requires a healthy preview of the verified code and ${why}. Start it with: esspi preview start team${task.team} --auto (or type /esspi-ai-dev:coordinator team${task.team} preview). If it keeps failing, revise the plan to say there is no preview.`;
 }
 
 // ---- lifecycle ---------------------------------------------------------------------------------------
@@ -412,7 +445,7 @@ export function stopPreview(store: Store, teamArg: string): { detail: string } {
   const rec = task.preview;
   if (!rec || !["STARTING", "READY", "STALE"].includes(rec.state)) return { detail: `No running preview for team ${task.team}.` };
   const k = killPreview(rec);
-  persist(store, task.id, { ...rec, state: k.stopped ? "STOPPED" : rec.state, stoppedAt: k.stopped ? now() : undefined, note: k.detail });
+  persist(store, task.id, { ...rec, state: k.stopped ? "STOPPED" : rec.state, stoppedAt: k.stopped ? now() : undefined, note: k.detail, stoppedBy: k.stopped ? "user" : undefined });
   store.event("preview-stop", { task: task.id, detail: k.detail });
   return { detail: `Preview for team ${task.team}: ${k.detail}. The team itself keeps running.` };
 }

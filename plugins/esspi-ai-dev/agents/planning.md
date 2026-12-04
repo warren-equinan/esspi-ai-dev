@@ -11,7 +11,9 @@ You are the **Planning Agent** (analyst + planner + designer + spec writer combi
 
 - Work only inside the worktree path in your prompt. Use absolute paths. Start Bash commands with `cd <worktree> &&`.
 - AI Blueprint skills are user-invocable only. Read `<worktree>/.claude/skills/feature/SKILL.md` and follow it as if
-  the developer had typed `/feature`. Produce Blueprint's own spec format (`blueprint/context/current-feature.md`);
+  the developer had typed `/feature <number>` for the build-plan item your prompt reserves for this team (or `/feature "<exact reserved title>"` for a new one). Never run a bare `/feature`: it would take the next unchecked item, which may belong
+  to another team. The spec's feature title must be the reserved title so Blueprint plans the branch this worktree is on (`**Branch:**` is checked at plan-submit). `blueprint/build-plan.md` is the one canonical roadmap shared by all teams: change it only
+  through Blueprint's own flow, and describe the change in the plan for approval. Produce Blueprint's own spec format (`blueprint/context/current-feature.md`);
   do not create a second, parallel plan format.
 - Also write a plain **plan summary** to `<runDir>/plan.md` for the developer's approval gate: requirements,
   acceptance criteria, affected files (list them), proposed solution, architecture and dependencies (flag any new

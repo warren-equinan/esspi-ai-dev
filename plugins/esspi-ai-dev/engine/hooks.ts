@@ -31,7 +31,10 @@ export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: 
     let a: RegExpExecArray | null;
     if ((a = AUTH_PREVIEW.exec(first))) return { action: "preview", scope: a[1]!, flags: flagsOf(a[2] ?? "") };
     if ((a = AUTH_WORKSPACE.exec(first))) return { action: "workspace", scope: a[1]!.toLowerCase(), flags: [] };
-    if (AUTH_SETUP.test(first)) return { action: "setup-apply", scope: "*", flags: [] };
+    if ((a = AUTH_SETUP.exec(first))) {
+      const id = /\bapprove\s+@?([0-9a-f]{8})\b/i.exec(a[1] ?? "")?.[1];            // "/esspi-ai-dev:setup approve <id>" names one exact proposal (the setup pull request)
+      return { action: "setup-apply", scope: "*", flags: id ? [`hash:${id.toLowerCase()}`] : [] };
+    }
     return null;
   })();
   if (typed) {

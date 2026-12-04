@@ -151,6 +151,8 @@ function applyConsequence(s: State, store: Store, task: Task, type: ApprovalType
 }
 
 export function releaseSlot(s: State, task: Task): void {
+  // The task ended (cancelled, completed, failed): its plan-derived preview authorization ends with it.
+  for (const a of s.authorizations ?? []) if (a.taskId === task.id && !a.consumedAt) a.consumedAt = new Date().toISOString();
   const slot = s.teams[task.team];
   if (slot && slot.activeTaskId === task.id) {
     slot.activeTaskId = null;

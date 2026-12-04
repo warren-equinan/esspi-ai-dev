@@ -9,6 +9,8 @@ import { redact, run } from "../engine/util.ts";
 
 // Assumption (to be confirmed against Blueprint's own compatibility notes): the major version we tested.
 export const BLUEPRINT_COMPATIBLE = { min: [1, 9, 0], maxMajor: 1 } as const;
+/** Blueprint 1.17 renamed `doctor` to `blueprint-doctor`; either counts. */
+const SKILL_ALIASES: Record<string, string[]> = { doctor: ["doctor", "blueprint-doctor"] };
 const BLUEPRINT_SKILLS = ["onboard", "adopt", "feature", "implement", "tests", "check", "audit", "complete", "ci", "doctor"];
 
 export interface SetupReport {
@@ -74,12 +76,12 @@ export function discover(ctx: RepoCtx, opts: { network?: boolean; blueprintCli?:
 
   // Blueprint
   const skillsDir = join(root, ".claude", "skills");
-  const found = BLUEPRINT_SKILLS.filter((s) => existsSync(join(skillsDir, s, "SKILL.md")));
+  const found = BLUEPRINT_SKILLS.filter((s) => (SKILL_ALIASES[s] ?? [s]).some((n) => existsSync(join(skillsDir, n, "SKILL.md"))));
   const hasBlueprintDir = existsSync(join(root, "blueprint", "config.json"));
   const bp: SetupReport["blueprint"] = { state: "unknown", skillsFound: found, skillsMissing: BLUEPRINT_SKILLS.filter((s) => !found.includes(s)), note: "" };
   if (!hasBlueprintDir && found.length === 0) {
     bp.state = "missing"; bp.note = "AI Blueprint is not installed in this repository.";
-    needsApproval.push("Install AI Blueprint (official: npx create-ai-blueprint@latest) at an approved compatible version");
+    needsApproval.push("Install AI Blueprint (official: npx create-ai-blueprint@1.17.0, pinned to the version ESSPI is tested with; never @latest)");
   } else {
     if (opts.blueprintCli !== false) {
       const r = run("create-ai-blueprint", ["status", "--json"], { cwd: root, timeoutMs: 60_000 });

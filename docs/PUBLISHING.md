@@ -12,12 +12,12 @@ repository name appears in the install commands, the `plugin.json` homepage/repo
 - [ ] Every phase you care about is implemented and `npm test` passes, and `npm run validate` passes (strict manifest/skill/agent validation + portability, packaging and hygiene checks).
 - [ ] A **paid pilot** has confirmed the parts that need a live model (see "Not yet verified live" below).
 - [ ] You have reviewed `docs/ARCHITECTURE.md` limits and accept them.
-- [x] Version is `0.1.0-beta.3` in `plugins/esspi-ai-dev/.claude-plugin/plugin.json` (users only get updates when the version changes); `CHANGELOG.md` written. The `v0.1.0-beta.1` and `v0.1.0-beta.2` tags are kept as history; tag `v0.1.0-beta.3` only after you approve the release.
+- [x] Version is `0.1.0-beta.4` in `plugins/esspi-ai-dev/.claude-plugin/plugin.json` (users only get updates when the version changes); `CHANGELOG.md` written. The `v0.1.0-beta.1` to `v0.1.0-beta.3` tags are kept as history; tag `v0.1.0-beta.4` only after you approve the release.
 - [ ] Blockers in `docs/RELEASE-READINESS.md` resolved or accepted by you.
 
 ## Local development and testing (what you can do now, touching nothing real)
 ```sh
-npm test                                              # 195 tests, no network, no model calls
+npm test                                              # 217 tests, no network, no model calls
 claude --plugin-dir plugins/esspi-ai-dev              # try the plugin in one session without installing
 # Try the real marketplace install flow in a THROWAWAY config directory (your ~/.claude is not touched):
 export CLAUDE_CONFIG_DIR=$(mktemp -d)

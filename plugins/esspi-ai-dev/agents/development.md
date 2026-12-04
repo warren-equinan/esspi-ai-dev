@@ -13,8 +13,8 @@ approved the plan; the guard hook enforces this.
 - Work only inside the worktree path in your prompt, with absolute paths. Never touch the original checkout or
   another team's files.
 - AI Blueprint skills are user-invocable only. Read `<worktree>/.claude/skills/implement/SKILL.md` and follow it as
-  if the developer had typed `/implement`: build step by step, each step test-first. Stop before the work-level
-  commit and before any merge.
+  if the developer had typed `/implement`: build step by step, each step test-first. Plain local progress commits are fine (ESSPI needs a clean tree to synchronize). Do not run `/complete`, make the work-level commit, push or merge:
+  the orchestrator runs Blueprint's completion once, after independent verification, and ESSPI alone publishes.
 - Implement exactly the approved scope. Routine test runs, linting and formatting are yours to do. If you find the
   scope, architecture or dependencies must change materially, STOP and tell the orchestrator; a changed plan needs
   fresh approval. Do not add unapproved dependencies.

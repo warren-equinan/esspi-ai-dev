@@ -27,6 +27,11 @@ export function makeFixture(): Fixture {
   sh(origin, "init", "--bare", "-q", "-b", "main");
   sh(root, "clone", "-q", origin, work);
   sh(work, "checkout", "-q", "-b", "main");
+  // The standard Team Mode baseline: AI Blueprint >= 1.12 with pull-request landing already landed on the default branch, and a canonical build plan.
+  mkdirSync(join(work, "blueprint", ".state"), { recursive: true });
+  writeFileSync(join(work, "blueprint", "config.json"), `${JSON.stringify({ schemaVersion: 1, git: { landing: "pull-request", featureBranchPrefix: "feature/", fixBranchPrefix: "fix/" } }, null, 2)}\n`);
+  writeFileSync(join(work, "blueprint", ".state", "manifest.json"), `${JSON.stringify({ version: "1.17.0" }, null, 2)}\n`);
+  writeFileSync(join(work, "blueprint", "build-plan.md"), "# Build Plan\n\n- [ ] 1. **Header** - site header\n- [ ] 2. **Footer** - site footer\n- [ ] 3. **Hero banner** - hero\n- [x] 4. **Done thing** - already shipped\n");
   writeFileSync(join(work, "app.txt"), "line1\nline2\nline3\n");
   writeFileSync(join(work, "package.json"), '{"name":"t","scripts":{"test":"echo ok"}}\n');
   sh(work, "add", "-A");

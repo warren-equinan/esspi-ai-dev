@@ -17,6 +17,8 @@ function fixture(extraArms: Record<string, unknown> = {}, tasks?: unknown[]) {
   const root = mkdtempSync(join(tmpdir(), "bench-"));
   const proj = join(root, "project"); mkdirSync(proj);
   sh(proj, "init", "-q", "-b", "main"); writeFileSync(join(proj, "package.json"), '{"name":"p","scripts":{"test":"echo ok"}}\n'); writeFileSync(join(proj, "base.txt"), "base\n");
+  mkdirSync(join(proj, "blueprint", ".state"), { recursive: true });                                      // the standard Team Mode baseline (Blueprint >= 1.12, pull-request landing)
+  writeFileSync(join(proj, "blueprint", "config.json"), '{"schemaVersion":1,"git":{"landing":"pull-request"}}\n'); writeFileSync(join(proj, "blueprint", ".state", "manifest.json"), '{"version":"1.17.0"}\n');
   sh(proj, "add", "-A"); sh(proj, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
   const wrapper = join(root, "claude"); writeFileSync(wrapper, `#!/bin/sh\nexec node "${FAKE}" "$@"\n`); chmodSync(wrapper, 0o755);
   const suite = {

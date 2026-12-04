@@ -1,6 +1,32 @@
 # Changelog
 
-## 0.1.0-beta.3: private Beta (not yet committed, pushed or released)
+## 0.1.0-beta.4: private Beta (not yet committed, pushed or released)
+
+AI Blueprint's pull-request landing becomes the standard Team Mode setup, parallel teams follow Blueprint's multiple-developer workflow, and Blueprint's `/complete` moves to after verification. The four human stops are unchanged (Plan Approval, conditional Revision Approval, PR Creation Approval, manual merge). No agent was added.
+
+### Added
+- **Standard Blueprint landing policy.** Team Mode requires `git.landing: "pull-request"` and AI Blueprint **1.12.0 or later** (tested and recommended: **1.17.0**) on the baseline every team starts from. `esspi setup-landing plan` (read-only) detects what is missing and proposes the change with an 8-character proposal id; `esspi setup-check` and `esspi status` report it ("Blueprint landing: READY / NOT READY").
+- **Setup approval for the landing change.** You approve by typing `/esspi-ai-dev:setup approve <id>`. The authorization is single-use and bound to that exact proposal. `esspi setup-landing apply` then works in a dedicated worktree on the branch `esspi/setup-blueprint-landing` made from the fetched target, runs the **pinned** updater (`create-ai-blueprint@1.17.0 update --yes`, only when the installed version is below 1.12.0, never `@latest`), merges **only** `git.landing` into `blueprint/config.json` (other keys, their order and indentation are preserved), checks that every changed path is on an allowlist, pushes that one branch (never the target, never forced) and opens **one** pull request. You merge it.
+- **Readiness gate.** No team worktree is created (start or queued activation) and nothing is published unless the freshly fetched baseline (the target and the remote default branch) carries the policy. An unreachable remote means "cannot verify" and refuses. Recovery, cancel, backup and status are never gated.
+- **Parallel teams as Blueprint expects.** `esspi start N "Title" [--feature <number|title>]` reserves one build-plan item per team atomically (a second team for the same item is refused). The branch is Blueprint's own `<featureBranchPrefix><kebab-title>` with no team number; in-flight tasks keep their stored branch names. `plan-submit` refuses a spec whose `**Branch:**` differs from the task branch (`BRANCH_MISMATCH`). One canonical build plan; one feature spec per worktree.
+- **Safe local-default alignment.** Blueprint accepts a pre-created worktree only if its HEAD equals the local default branch. ESSPI fast-forwards the local default branch when it is merely behind (serialized, so simultaneous starts are safe) and refuses when it is dirty, ahead or diverged. It never resets or overwrites. Config `fastForwardDefault` (default true).
+- **Required preview, bounded.** The preview is required when a dev command is detected, `autoPreview` is on and the plan has no opt-out (`plan-submit --no-preview "<reason>"`, shown in the plan block). `report-prepare` refuses (`PREVIEW_REQUIRED`) until it is READY for the current code. Automatic starts retry a bounded number of times per code version (config `previewRetries`, default 2, then `PREVIEW_RETRIES_EXHAUSTED`). A manual `preview stop` is respected (`STOPPED_BY_YOU`) until you type `preview` or resume the team. The task's preview authorization is revoked on cancel, completion or failure.
+- `tests/blueprint-landing.test.ts` (22 tests).
+
+### Changed
+- **Workflow order.** develop (plain local commits) → sync → verify and revisions → sync → Blueprint `/complete` **once** (archives the spec, checks off the build-plan item, commits; it stops before landing; Plan Approval is the commit authorization) → required preview → `report-prepare` → one message with URL, report and PR request. Feedback cycles after the archive do not run `/complete` again. ESSPI alone pushes and opens the PR; Blueprint's own commit and landing questions are not asked a second time.
+- The guard allows `blueprint/` writes and commits in the final-report state (for `/complete`) while code edits, push, `gh pr create` and merge stay denied.
+- The setup install proposal is pinned to `@1.17.0`. Blueprint skill names `doctor` and `status` are also recognized as `blueprint-doctor` and `blueprint-status` (renamed in Blueprint 1.17).
+- Skills `team` and `setup` and the setup, planning and development agents describe the new flow. The test fixture now commits the standard baseline.
+
+### Kept
+- Everything from Beta.3: four human stops, automatic preview under the Plan Approval, the feedback loop and its bounds, monitoring and safe synchronization, signed single-use approvals, independent worktrees. ESSPI still never merges and never pushes to the target branch.
+
+### Not verified
+- Automated suite: 217 tests, with fake provider and stub `gh` and local Git repositories. The pinned real 1.17.0 updater was run (no model) on a scratch Blueprint 1.9.0 project, and three simultaneous starts, feature reservation and alignment were run with the real CLI against a scratch origin.
+- **Not tested live:** Blueprint 1.17's `/complete` in pull-request mode with pre-existing local commits; whether the model really skips Blueprint's commit and landing questions (skill text, not enforceable in code); a material change after the spec was archived (a second `/complete` may be refused); the post-merge `/complete` verification (only if the session is still alive); real GitHub publishing and merge detection; three simultaneous real Claude sessions. These need your approval of a cost limit first.
+
+## 0.1.0-beta.3: private Beta (released as tag v0.1.0-beta.3)
 
 A simplified human-in-the-loop workflow. The developer now decides at four points only: **Plan Approval**, **Revision Approval** (only for substantive changes), **PR Creation Approval** and the manual PR merge. Native Claude Code permissions and organizational controls are untouched.
 

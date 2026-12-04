@@ -14,6 +14,9 @@ import { Store } from "./state.ts";
 import type { State, Task } from "./types.ts";
 import { isTerminal, PLANNING_STATES, WRITE_STATES } from "./workflow.ts";
 
+/** Blueprint's own files (specs, plans, archive) are written while planning and by /complete, which runs after verification and sync, just before the final report. */
+const blueprintWritable = (st: string): boolean => (PLANNING_STATES as string[]).includes(st) || st === "PREPARING_FINAL_REPORT";
+
 export interface HookInput {
   tool_name?: string;
   tool_input?: Record<string, unknown>;
@@ -152,7 +155,7 @@ export function decide(input: HookInput): Verdict {
       if (!session) return deny(`This session is not running inside ${owner.id}'s worktree; start Claude from that worktree. (Never edit another team's files.)`);
       if (session.id !== owner.id) return deny(`Team ${session.team} may not edit team ${owner.team}'s worktree.`);
       const writable = WRITE_STATES.includes(owner.state) || owner.sync.state === "SYNCING";
-      const planning = isInside(target, resolve(owner.worktree, "blueprint")) && PLANNING_STATES.includes(owner.state);
+      const planning = isInside(target, resolve(owner.worktree, "blueprint")) && blueprintWritable(owner.state);
       if (!writable && !planning) {
         return deny(`Code edits are blocked while the task is ${owner.state}. Implementation requires an approved plan for the exact current plan version.`);
       }
@@ -176,7 +179,7 @@ export function decide(input: HookInput): Verdict {
     const why = analyzeShell(cmd, {
       cwd, role, session, state, ctx, extraProtected: cfg.protectedPaths,
       writable: Boolean(session && (WRITE_STATES.includes(session.state) || session.sync.state === "SYNCING")),
-      planning: Boolean(session && PLANNING_STATES.includes(session.state)),
+      planning: Boolean(session && blueprintWritable(session.state)),
       syncing: Boolean(session && session.sync.state === "SYNCING"),
     });
     return why ? deny(why) : allow;
