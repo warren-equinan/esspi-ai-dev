@@ -1,7 +1,7 @@
 // Git automation: all deterministic, no model calls. Everything uses argv arrays (no shell).
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { ensureDir } from "./fsx.ts";
+import { ensureDir, sleepSync } from "./fsx.ts";
 import { EsspiError, redact, run, sha256 } from "./util.ts";
 
 export function git(cwd: string, args: string[], timeoutMs = 60_000) {
@@ -65,7 +65,13 @@ export function excludeLocally(repoRoot: string, patterns: string[]): void {
 }
 
 export function fetchRemote(repoRoot: string, remote: string): { ok: boolean; err: string } {
-  const r = git(repoRoot, ["fetch", "--quiet", remote], 120_000);
+  // Teams start and poll at the same moment, and two `git fetch` calls may update the same remote-tracking ref. Git then refuses one of them with "cannot lock ref";
+  // that is contention, not a network failure, so it is retried a few times (a real failure keeps its error and is reported as "cannot verify").
+  let r = git(repoRoot, ["fetch", "--quiet", remote], 120_000);
+  for (let i = 1; i <= 5 && r.code !== 0 && /cannot lock ref|Unable to create '.*\.lock'/.test(r.err); i++) {
+    sleepSync(100 * i);
+    r = git(repoRoot, ["fetch", "--quiet", remote], 120_000);
+  }
   return { ok: r.code === 0, err: r.err.trim() };
 }
 

@@ -1,6 +1,20 @@
 # Changelog
 
-## 0.1.0-beta.4: private Beta (not yet committed, pushed or released)
+## 0.1.0-beta.5: private Beta
+
+A fix release for the Beta.4 workflow: Blueprint's `/complete` no longer sends a team back to planning, plus a recovery command and a start-up race fix. No new approval step, no new agent, Blueprint's workflow is not modified.
+
+### Fixed
+- **A spec archived by Blueprint's `/complete` could be reported as a changed requirement**, returning the team to `PLANNING` and asking for a second Plan Approval. Three causes, all reproduced with Blueprint 1.17's real spec and archive layout: (1) an archive that was `git add`ed but not yet committed (the pause for Blueprint's commit approval) was found by neither the committed-diff nor the untracked-files lookup; (2) Blueprint's `<!-- blueprint:completion {...} -->` annotation is appended right after the spec bytes, so it was counted as scope text whenever the spec's last `##` section was a contract section or the file had no trailing newline; (3) the failure message diffed against Blueprint's empty stub and reported a meaningless `(feature)` change.
+- Now: archives are found committed, staged, modified or untracked (an archive already on the target branch never counts); only the text before the annotation is the spec, and when the annotation records `specBytes`/`specSha256` they must match it (strict: an archive edited after `/complete` is rejected, independently of the contract comparison); the contract comparison itself is unchanged and still decides. A real work item in the active spec file that differs from the approved contract is drift even when an old archive matches (the archive is evidence only after Blueprint's reset). The failure message names where ESSPI looked. Fix specs (`# Fix:`) and `history/fixes` work the same way.
+- **New `esspi spec-recover teamN`** resumes a team the spec check returned to planning, in its own worktree: only when the spec or archive matches the approved contract exactly and the approval of that exact plan is valid; back to the state it was interrupted in (recorded as `task.specDrift`, or derived from the state history for teams stuck by an earlier build); the passed verification is restored only if its archived record's hash and the code identity (including uncommitted changes) match, otherwise `VERIFYING`; no approval is recorded and it can never reach `PUBLISHING`. Revising cycles resume only with the approval or authorization they already had. `status` and `spec-check` point to it.
+- **Simultaneous teams**: `git fetch` contention ("cannot lock ref") when several teams start or poll at the same moment is retried instead of being reported as "cannot verify" (this made one start in about six fail).
+- Tests: `tests/spec-complete.test.ts` (18).
+
+### Not verified
+- Automated suite only (235 tests, scratch Git repositories). Not run against a live `/complete`; the live multi-session test of the Beta.4/Beta.5 flow is still pending your approval of a scratch GitHub repository.
+
+## 0.1.0-beta.4: private Beta (commit 636e37d; superseded by beta.5)
 
 AI Blueprint's pull-request landing becomes the standard Team Mode setup, parallel teams follow Blueprint's multiple-developer workflow, and Blueprint's `/complete` moves to after verification. The four human stops are unchanged (Plan Approval, conditional Revision Approval, PR Creation Approval, manual merge). No agent was added.
 
@@ -23,7 +37,7 @@ AI Blueprint's pull-request landing becomes the standard Team Mode setup, parall
 - Everything from Beta.3: four human stops, automatic preview under the Plan Approval, the feedback loop and its bounds, monitoring and safe synchronization, signed single-use approvals, independent worktrees. ESSPI still never merges and never pushes to the target branch.
 
 ### Not verified
-- Automated suite: 217 tests, with fake provider and stub `gh` and local Git repositories. The pinned real 1.17.0 updater was run (no model) on a scratch Blueprint 1.9.0 project, and three simultaneous starts, feature reservation and alignment were run with the real CLI against a scratch origin.
+- Automated suite: 235 tests, with fake provider and stub `gh` and local Git repositories. The pinned real 1.17.0 updater was run (no model) on a scratch Blueprint 1.9.0 project, and three simultaneous starts, feature reservation and alignment were run with the real CLI against a scratch origin.
 - **Not tested live:** Blueprint 1.17's `/complete` in pull-request mode with pre-existing local commits; whether the model really skips Blueprint's commit and landing questions (skill text, not enforceable in code); a material change after the spec was archived (a second `/complete` may be refused); the post-merge `/complete` verification (only if the session is still alive); real GitHub publishing and merge detection; three simultaneous real Claude sessions. These need your approval of a cost limit first.
 
 ## 0.1.0-beta.3: private Beta (released as tag v0.1.0-beta.3)

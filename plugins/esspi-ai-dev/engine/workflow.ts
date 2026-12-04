@@ -54,7 +54,10 @@ export function canTransition(from: TaskState, to: TaskState): boolean {
  * Gates hold for every caller, so a buggy or malicious caller cannot skip them.
  * Passing `store` makes the gate also verify approval signatures (fail closed on tampering).
  */
-export function transition(s: State, task: Task, to: TaskState, opts: { store?: Store; reason?: "spec-drift" } = {}): void {
+/** Where `spec-recover` may put a task back. Every gate on the way in (plan approval for DEVELOPING, revision approval or authorization for REVISING) is still checked. Never PUBLISHING, never past the report. */
+export const SPEC_RECOVER_TARGETS: readonly TaskState[] = ["DEVELOPING", "VERIFYING", "ADVANCED_REVIEW", "PROPOSING_REVISIONS", "WAITING_REVISION_APPROVAL", "REVISING", "PREPARING_FINAL_REPORT", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"];
+
+export function transition(s: State, task: Task, to: TaskState, opts: { store?: Store; reason?: "spec-drift" | "spec-recover" } = {}): void {
   const from = task.state;
   if (isTerminal(from)) throw new EsspiError("BAD_TRANSITION", `Task ${task.id} is already ${from}.`);
   const stopping = to === "PAUSED" || to === "BLOCKED";
@@ -63,7 +66,7 @@ export function transition(s: State, task: Task, to: TaskState, opts: { store?: 
     if (to !== task.resumeTo && !ANY_ACTIVE.includes(to)) {
       throw new EsspiError("BAD_TRANSITION", `Task ${task.id} is ${from}; resume it first.`);
     }
-  } else if (!(opts.reason === "spec-drift" && to === "PLANNING") && !canTransition(from, to)) {
+  } else if (!(opts.reason === "spec-drift" && to === "PLANNING") && !(opts.reason === "spec-recover" && from === "PLANNING" && SPEC_RECOVER_TARGETS.includes(to)) && !canTransition(from, to)) {
     throw new EsspiError("BAD_TRANSITION", `Illegal transition ${from} -> ${to} for ${task.id}.`);
   }
 
@@ -75,8 +78,9 @@ export function transition(s: State, task: Task, to: TaskState, opts: { store?: 
   if (to === "REVISING" && from !== "REVISING") {
     // Two ways in, and nothing else: the developer approved THIS revision proposal, or an authorized-minor cycle was opened (a signed typed
     // feedback record or a bounded routine repair). A stale approval of an earlier proposal never counts (it must be the state we leave).
-    const byApproval = (from === "WAITING_REVISION_APPROVAL" || wasStopped) && !!task.revisions && isApproved(s, task, "revisions", task.revisions.hash, opts.store);
-    const byAuto = (from === "PROPOSING_REVISIONS" || from === "VERIFYING" || wasStopped) && !!task.autoRevision;
+    const resumed = opts.reason === "spec-recover";                                                  // resuming the cycle the spec check interrupted: the SAME approval or authorization must still hold
+    const byApproval = (from === "WAITING_REVISION_APPROVAL" || wasStopped || resumed) && !!task.revisions && isApproved(s, task, "revisions", task.revisions.hash, opts.store);
+    const byAuto = (from === "PROPOSING_REVISIONS" || from === "VERIFYING" || wasStopped || resumed) && !!task.autoRevision;
     if (!byApproval && !byAuto) {
       throw new EsspiError("GATE_REVISIONS", "Applying revisions requires approval of the exact current revision proposal (or a developer-typed minor change request / a bounded routine repair).");
     }

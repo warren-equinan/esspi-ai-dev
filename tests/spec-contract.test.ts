@@ -138,7 +138,7 @@ test("before AND after Blueprint's /complete: the archived spec (with its extra 
   writeFileSync(specFile(t.worktree), "# No active feature\n\nRun /feature to start one.\n");
   sh(t.worktree, "add", "-A"); sh(t.worktree, "commit", "-q", "-m", "complete");
   assert.equal(specCheck(store, store.task(t.id)).kind, "ok");
-  assert.deepEqual(specCheck(store, store.task(t.id)), { kind: "ok", via: "archive" });
+  assert.deepEqual(specCheck(store, store.task(t.id)), { kind: "ok", via: "archive", archive: "blueprint/history/features/03-header.md" });
   writeFileSync(join(t.runDir, "body.md"), "b");
   reportPrepare(store, "1", { title: "T", bodyFile: join(t.runDir, "body.md") });                                  // validated via the archive after /complete
   assert.equal(store.task(t.id).state, "WAITING_PR_CREATION_APPROVAL");

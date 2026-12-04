@@ -316,12 +316,76 @@ export function enforceSpecContract(store: Store, teamArg: string, where: string
   store.mutate((s) => {
     const t = s.tasks[t0.id]!;
     if (!POST_APPROVAL.includes(t.state)) return;
-    t.planFeedback = `Fresh Plan Approval needed: ${st.why}.\nChange to the approved contract:\n${st.diff}\nRe-submit the plan (esspi plan-submit) so the developer can approve the new scope.`;
+    t.planFeedback = `Fresh Plan Approval needed: ${st.why}.\nChange to the approved contract:\n${st.diff}\nRe-submit the plan (esspi plan-submit) so the developer can approve the new scope.\nIf the spec was NOT meant to change (for example Blueprint's /complete archived it), run: esspi spec-recover team${t.team}. It resumes this task only when the spec, or its archive, matches the approved contract exactly.`;
+    t.specDrift = { from: t.state, at: now(), where, via: st.via, why: st.why };
     t.verification = undefined; t.report = undefined;
     transition(s, t, "PLANNING", { store, reason: "spec-drift" });
     store.event("spec-drift", { task: t.id, where, via: st.via });
   });
   throw new EsspiError("SPEC_DRIFT", `The Blueprint feature spec's approved contract changed (${st.why}). The task was returned to planning: a fresh Plan Approval is required before more work.\n${st.diff}`);
+}
+
+// ---- spec-recover: resume a task the spec check returned to planning when the spec still matches ------------
+const VERIFY_PATH: TaskState[] = ["VERIFYING", "ADVANCED_REVIEW", "PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "PUBLISHING"];
+const SAME_STATE: TaskState[] = ["DEVELOPING", "PROPOSING_REVISIONS", "WAITING_REVISION_APPROVAL", "REVISING", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"];
+
+/** The state the spec check interrupted: recorded since Beta.4's fix; for a task stuck by an earlier build, the state in front of its last PLANNING entry. */
+function interruptedState(task: Task): TaskState | null {
+  if (task.specDrift) return task.specDrift.from;
+  if (!task.planFeedback?.startsWith("Fresh Plan Approval needed:")) return null;
+  const h = task.history ?? [];
+  for (let i = h.length - 1; i > 0; i--) if (h[i]!.state === "PLANNING") return h[i - 1]!.state;
+  return null;
+}
+
+/** The task's own latest PASSED verification, if (and only if) its archived record is intact and it is for exactly the code in the worktree now (uncommitted changes included). */
+function restorableVerification(store: Store, task: Task): { entry: NonNullable<Task["verification"]>; n: number } | null {
+  const last = task.verificationLog?.[task.verificationLog.length - 1];
+  if (!last || !last.passed) return null;
+  let rec: { at: string; codeId: string; passed: boolean; checks: Check[]; findings: Finding[] };
+  try { rec = JSON.parse(readFileSync(join(store.ctx.stateDir, "tasks", task.id, `verification.${last.n}.json`), "utf8")); } catch { return null; }
+  if (!rec || !Array.isArray(rec.checks) || !Array.isArray(rec.findings) || rec.codeId !== last.codeId || rec.passed !== true) return null;
+  if (sha256(JSON.stringify([rec.codeId, rec.checks, rec.findings])) !== last.hash) return null;            // the archived record is exactly what verify-record signed off
+  const required = rec.checks.filter((c) => c.required);
+  if (!required.every((c) => c.status === "passed") || rec.findings.some((f) => ["P0", "P1", "P2"].includes(f.severity))) return null;
+  if (codeIdentity(task.worktree) !== rec.codeId) return null;                                               // any code change, committed or not, means "verify again"
+  return { entry: { codeId: rec.codeId, headSha: headSha(task.worktree), passed: true, requiredCount: required.length, at: rec.at, checks: rec.checks, findings: rec.findings, hash: last.hash }, n: last.n };
+}
+
+export interface SpecRecoverResult { team: string; action: "recovered" | "not-needed" | "refused"; from: TaskState; to: TaskState; detail: string; restoredVerification: boolean; via?: string }
+
+/**
+ * Resume a task that the spec-contract check returned to PLANNING when the spec has since been shown to match the APPROVED contract (typically Blueprint's /complete archived
+ * it). It changes nothing the developer decides: it never records an approval, never moves a task to PUBLISHING, and re-checks every gate on the way back in. A spec that really
+ * changed, a plan approval that is no longer valid, or an unknown interruption is refused with the reason.
+ */
+export function specRecover(store: Store, teamArg: string): SpecRecoverResult {
+  const t0 = lookup(store, store.read(), teamArg);
+  const refuse = (detail: string): SpecRecoverResult => ({ team: t0.team, action: "refused", from: t0.state, to: t0.state, detail, restoredVerification: false });
+  if (POST_APPROVAL.includes(t0.state)) return { team: t0.team, action: "not-needed", from: t0.state, to: t0.state, detail: `Team ${t0.team} is ${t0.state}; the spec check has not returned it to planning.`, restoredVerification: false };
+  if (t0.state !== "PLANNING") return refuse(`Team ${t0.team} is ${t0.state}. spec-recover only resumes a task that the spec check returned to PLANNING.`);
+  const back = interruptedState(t0);
+  if (!back) return refuse("This task is in PLANNING for another reason (a plan revision, a material change or a new task), not because of the spec check. Nothing was changed.");
+  if (!POST_APPROVAL.includes(back)) return refuse(`It cannot be established which state the spec check interrupted (${back}). Nothing was changed.`);
+  if (!t0.plan) return refuse("The task has no plan.");
+  if (!existsSync(t0.worktree)) return refuse(`The worktree is missing (${t0.worktree}). Use 'esspi recover team${t0.team}' first.`);
+  const st = specCheck(store, t0);
+  if (st.kind === "not-protected") return refuse("No spec contract was approved with this plan, so there is nothing to validate against.");
+  if (st.kind === "drift") return refuse(`The spec still does not match the approved contract (${st.why}). A requirements change needs a fresh Plan Approval: re-submit the plan.\n${st.diff}`);
+  const restored = VERIFY_PATH.includes(back) ? restorableVerification(store, t0) : null;
+  const to: TaskState = SAME_STATE.includes(back) ? back : restored ? "PREPARING_FINAL_REPORT" : "VERIFYING";
+  return store.mutate((s): SpecRecoverResult => {
+    const t = s.tasks[t0.id]!;
+    if (t.state !== "PLANNING" || t.plan?.hash !== t0.plan!.hash) throw new EsspiError("RACE", "The task changed while it was being recovered; run spec-recover again.");
+    if (!isApproved(s, t, "plan", t.plan!.hash, store)) throw new EsspiError("GATE_PLAN", "The approval of this exact plan version is no longer valid. A fresh Plan Approval is required; nothing was changed.");
+    transition(s, t, to, { store, reason: "spec-recover" });             // DEVELOPING, REVISING etc. re-check plan / revision approval or the authorization inside
+    if (restored) t.verification = restored.entry;
+    t.planFeedback = undefined; t.specDrift = undefined;
+    store.event("spec-recovered", { task: t.id, from: back, to, via: st.via, archive: st.via === "archive" ? st.archive : undefined, restoredVerification: restored?.n ?? null });
+    const how = st.via === "archive" ? `validated against the archived spec ${st.archive}` : "validated against the active spec";
+    return { team: t.team, action: "recovered", from: "PLANNING", to, restoredVerification: !!restored, via: st.via,
+      detail: `Resumed ${t.id} at ${to} (it was interrupted at ${back}); the spec ${how}, matching the approved contract exactly. ${restored ? `Verification #${restored.n} was restored (same code, intact record).` : back === "VERIFYING" || VERIFY_PATH.includes(back) ? "Verification must be recorded again (the earlier record cannot be reused for this code)." : "No approval was recorded or changed."}` };
+  });
 }
 
 // ---- generic forward moves the orchestrator may make --------------------------------------------------
@@ -645,6 +709,7 @@ export function cancel(store: Store, teamArg: string): { task: Task; dirty: bool
 export function describePending(task: Task): { what: string; how: string[] } | null {
   const t = `team${task.team}`;
   const h = (x?: string): string => (x ? shortHash(x) : "?");
+  if (task.state === "PLANNING" && task.planFeedback?.startsWith("Fresh Plan Approval needed:")) return { what: `The spec check returned this task to planning (${task.specDrift?.why ?? "the Blueprint spec no longer matched the approved contract"}). If the spec was not meant to change (for example Blueprint's /complete archived it), it can resume without a new Plan Approval`, how: [`esspi spec-recover ${t}`, `esspi spec-check ${t}`] };
   if (task.state === "WAITING_PLAN_APPROVAL") return { what: `Plan v${task.plan?.version} (${h(task.plan?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve plan`, `/esspi-ai-dev:coordinator ${t} revise plan "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject plan`] };
   if (task.state === "WAITING_REVISION_APPROVAL") return { what: `${task.revisions?.kind === "conflict" ? "Conflict resolution" : "Revision"} proposal v${task.revisions?.version} (${h(task.revisions?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve revisions`, `/esspi-ai-dev:coordinator ${t} revise revisions "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject revisions`] };
   if (task.state === "WAITING_PR_CREATION_APPROVAL" && task.clarification) return { what: `${task.clarification.reason} Nothing was pushed. Tell me what to change, or approve, or cancel the task`, how: [`/esspi-ai-dev:coordinator ${t} revise pr "<what to change>"`, `/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} cancel`] };

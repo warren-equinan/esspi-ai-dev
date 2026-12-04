@@ -2,7 +2,7 @@
 
 **Spec-driven development with Claude Code and AI Blueprint.**
 
-`0.1.0-beta.4` · Private Beta · GitHub
+`0.1.0-beta.5` · Private Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). It manages the development process, from feature planning and developer approval to implementation, verification, local preview and pull request creation.
 
@@ -392,6 +392,15 @@ esspi recover team1
 
 Recovery uses the existing branch and archived run files, never forces or overwrites, reports missing data and leaves the task paused. Deleted uncommitted changes and unarchived files may be unrecoverable.
 
+**A team sent back to planning after AI Blueprint's `/complete`.** `/complete` archives the approved spec under `blueprint/history/` and resets `blueprint/context/current-feature.md`. ESSPI validates that archive against the contract you approved (committed, staged, modified or untracked; features and fixes; only the text before Blueprint's completion annotation counts, and that annotation's byte length and SHA-256 must match the archived spec). An earlier build could return such a team to `PLANNING` ("Fresh Plan Approval needed"). Resume it without a new Plan Approval, without losing work and without editing any state:
+
+```bash
+esspi spec-check team1      # shows whether the spec, or its archive, matches the approved contract
+esspi spec-recover team1    # resumes the task where it stopped
+```
+
+`spec-recover` works only when the spec or its archive matches the approved contract exactly and the approval of that exact plan is still valid. It puts the task back in the state it was interrupted in, restores the earlier passed verification only when its archived record is intact and the code (committed, staged or uncommitted) is unchanged (otherwise the task goes back to `VERIFYING`), records no approval and can never publish. If the requirements really changed it refuses and shows the difference; that needs a fresh Plan Approval. Each team is recovered separately, in its own worktree. `esspi status` shows the command for a team that needs it.
+
 ## Isolation and security
 
 Git worktrees give every team its own branch, files and runtime folder. That is **development isolation, not complete filesystem security isolation**. ESSPI does not run or require an operating-system sandbox, and its guard hooks are **best-effort safeguards**, not a security boundary.
@@ -536,7 +545,7 @@ npm run validate
 npm run check:types
 ```
 
-Development dependencies are for tooling only. The release report records 217 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
+Development dependencies are for tooling only. The release report records 235 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
 
 ### Technical documentation
 
@@ -552,4 +561,4 @@ Development dependencies are for tooling only. The release report records 217 te
 | [Benchmarks](bench/README.md) | Measurement tooling and methodology |
 | [Changelog](CHANGELOG.md) | Release history |
 
-The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.4`. Confirm the current repository publication status and manifest version before distribution.
+The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.5`. Confirm the current repository publication status and manifest version before distribution.

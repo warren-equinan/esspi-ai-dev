@@ -1,6 +1,6 @@
 # Security and integrity review: findings, what was fixed, what remains
 
-Status (release candidate 0.1.0-beta.4; sections 1 to 7 are unchanged from Beta.2 except as noted in sections 8 and 9): findings 1 to 5 and 7 below are **implemented and tested**. **The ESSPI-managed OS sandbox (item 6) was removed in 0.1.0-beta.2**; its findings are kept
+Status (release candidate 0.1.0-beta.5; sections 1 to 7 are unchanged from Beta.2 except as noted in sections 8 to 10): findings 1 to 5 and 7 below are **implemented and tested**. **The ESSPI-managed OS sandbox (item 6) was removed in 0.1.0-beta.2**; its findings are kept
 below as history. ESSPI does **not** claim filesystem security isolation: Git worktrees isolate development, and the guard hooks are best-effort. See "Current posture" and "Remaining limitations".
 
 ## Current posture (Beta.2, still true in Beta.3 and Beta.4)
@@ -62,6 +62,13 @@ present again in Beta.2 and are reduced only by the best-effort controls above. 
 - **Local default branch.** ESSPI fast-forwards it only when merely behind (`merge --ff-only` in a clean checkout, or a compare-and-swap `update-ref` when it is not checked out), under a lock; dirty, ahead and diverged states are refused. Nothing is reset, deleted or overwritten.
 - **Blueprint and ESSPI approvals.** Blueprint's own commit and landing questions are skill text the model follows. They are **not enforceable in code**; the guard still denies push, `gh pr create` and merge for the team session, so even a model that asks and is answered cannot publish through Blueprint. The `blueprint/` write window in the final-report state exists only for `/complete`; code edits stay denied.
 - **Preview authorization** is revoked when a task is cancelled, completed or failed, and a manual stop is respected; automatic starts are bounded.
+
+## 10. Beta.5:  the spec lifecycle across Blueprint's /complete (tests/spec-complete.test.ts)
+- **The requirements gate is not weakened.** Acceptance of an archive requires the archived spec to match the approved contract on its own (sections compared, not hashes of files), and, when Blueprint's annotation records them, its byte length and SHA-256 to match the archived bytes. Neither the annotation nor the history folder can substitute for the contract: a forged annotation with a widened spec still fails the contract comparison, and a consistent spec with an edited-after-the-fact body fails the SHA-256 check.
+- **Tightened:** a real work item in the active spec file that differs from the approved contract is now drift even if an archive that matches the old contract exists (previously the archive could mask it). Archives that were already on the target branch never count.
+- **`spec-recover` cannot bypass a gate.** It does not record, replay or consume any approval. It requires the very plan approval (signed, hash-bound) to be valid, repeats the contract check, and re-enters only states in `SPEC_RECOVER_TARGETS` (never PUBLISHING, COMPLETED, WAITING_PLAN_APPROVAL or PR approval); entering DEVELOPING re-checks the plan approval and entering REVISING re-checks the revision approval or the bounded authorization. A restored verification must match the logged hash and the current code identity, which includes staged, unstaged and untracked changes; anything else means verification is run again. PR Creation Approval is untouched: `report-prepare` is run again and a new request is made for the exact report.
+- **Same-user trust is unchanged:** the state, the archived verification records and the approvals are files the developer's account can edit; the hash checks make accidental and agent-made edits visible, not impossible.
+- **Known gap (pre-existing):** a `# Fix:` spec has no `##` sections, so its contract is only its title; the body of a fix (problem, repair, verify) is not protected from change the way a feature's sections are.
 
 ## Remaining limitations (honest)
 - **No OS-level confinement.** Agents, scripts, project code and dev servers run as the developer and can read anything the developer can, write outside the project, reach the network and use credentials the account can use. A preview you authorize runs the project's own dev command, which may be agent-written code.

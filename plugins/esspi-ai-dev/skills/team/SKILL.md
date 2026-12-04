@@ -46,7 +46,10 @@ approval" or "QA approval".
    must change materially, stop and run `esspi plan-submit` with a new plan version; that returns to the approval gate.
    Blueprint's own progress updates to the spec (Status, ticked steps, notes) are fine. ESSPI checks the spec's approved contract (goal, scope, *Done when*,
    files, data, testing) at verify-record, report-prepare and publish; if it changed, the task is returned to planning automatically and the developer's
-   fresh Plan Approval is required (`esspi spec-check team<N>` shows the exact difference).
+   fresh Plan Approval is required (`esspi spec-check team<N>` shows the exact difference). Blueprint's `/complete` archives the spec to `blueprint/history/` and resets
+   the active file; ESSPI validates that archive against the approved contract (also while it is staged, uncommitted or untracked), so this is not a change. If a task
+   was nevertheless returned to planning (`SPEC_DRIFT`), run `esspi spec-check team<N>` first. When it says the spec or its archive matches, run `esspi spec-recover team<N>`:
+   it resumes the task where it stopped with no new approval, restores the earlier verification only if the code is unchanged, and refuses when the requirements really changed.
 9. Commit your progress locally (plain commits are fine; Blueprint's `/complete` later makes the one work-level commit and the PR squash-merges). Local commits are allowed; pushing is not yours. Do NOT run `/complete` yet:
    it runs after verification and synchronization (step 16).
 10. Run `esspi sync team<N>` (a safe checkpoint). A clean merge needs no decision; it just means verification covers the merged code. If it reports a conflict, go to step 14.

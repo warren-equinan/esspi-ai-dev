@@ -2,7 +2,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
-  activateQueued, advance, cancel, cleanup, specCheck, conflictPropose, pendingKind, requestChanges, connectRepo, describePending, logsFor, openStore, planSubmit, publish, reportPrepare,
+  activateQueued, advance, cancel, cleanup, specCheck, specRecover, conflictPropose, pendingKind, requestChanges, connectRepo, describePending, logsFor, openStore, planSubmit, publish, reportPrepare,
   feedbackRoute, readTaskFile, resume, revisionsSubmit, startTeam, stop, syncComplete, syncTask, verifyRecord,
 } from "./coordinator.ts";
 import { ensureWatcher, monitorStatus, runWatcher, stopWatcher } from "./watcher.ts";
@@ -214,8 +214,13 @@ export function main(argv: string[]): number {
       case "spec-check": {
         const t = store.activeTask(store.read(), teamKey(args[0] ?? ""));
         const st = specCheck(store, t);
-        print(st.kind === "ok" ? `Spec contract OK (matches the approved contract${st.via === "archive" ? "; validated against the archived spec" : ""}). Progress edits are fine.` : st.kind === "not-protected" ? `Spec not protected: ${st.why}.` : `SPEC CHANGED: ${st.why}.\n${st.diff}\nFresh Plan Approval is required; this is enforced automatically at verify-record, report-prepare and publish.`);
+        print(st.kind === "ok" ? `Spec contract OK (matches the approved contract${st.via === "archive" ? `; validated against the archived spec ${st.archive}` : ""}). Progress edits are fine.` : st.kind === "not-protected" ? `Spec not protected: ${st.why}.` : `SPEC CHANGED: ${st.why}.\n${st.diff}${st.searched ? `\nArchive locations searched: ${st.searched.length ? st.searched.join(", ") : "(none found)"}` : ""}\nFresh Plan Approval is required; this is enforced automatically at verify-record, report-prepare and publish. If the spec was not meant to change (Blueprint's /complete archived it), see: esspi spec-recover team${t.team}`);
         return st.kind === "drift" ? 3 : 0;
+      }
+      case "spec-recover": {
+        const r = specRecover(store, args[0] ?? "");
+        print(r.action === "recovered" ? `SPEC RECOVERED: ${r.detail}` : r.action === "not-needed" ? r.detail : `NOT RECOVERED: ${r.detail}`);
+        return r.action === "refused" ? 3 : 0;
       }
       case "paths": {
         const c = store.ctx;

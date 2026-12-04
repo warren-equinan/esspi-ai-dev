@@ -76,27 +76,86 @@ export const activeSpecPath = (worktree: string): string => join(worktree, "blue
 const readSafe = (f: string): string | null => (existsSync(f) && !lstatSync(f).isSymbolicLink() ? readFileSync(f, "utf8") : null);
 export const readActiveSpec = (worktree: string): string | null => readSafe(activeSpecPath(worktree));
 
-/** Spec archives Blueprint's /complete created on this branch (committed or still untracked). */
+const ARCHIVE_PATH = /^blueprint\/history\/(features|fixes|rollbacks)\/[^/]+\.md$/;
+
+/**
+ * Spec archives Blueprint's /complete created on this branch, in ANY stage of its commit dance: committed, staged (git add, waiting for the commit approval),
+ * modified in the working tree, or still untracked. An archive that already exists on the target branch is some earlier work's history and is not listed
+ * unless this branch changed it.
+ */
 export function archivedSpecs(worktree: string, base: string): string[] {
-  const added = changedFiles(worktree, base).filter((f) => /^blueprint\/history\/(features|fixes|rollbacks)\/[^/]+\.md$/.test(f));
-  const untracked = git(worktree, ["ls-files", "--others", "--exclude-standard", "--", "blueprint/history"]).out.split("\n").filter((f) => /^blueprint\/history\/(features|fixes|rollbacks)\/[^/]+\.md$/.test(f));
-  return [...new Set([...added, ...untracked])];
+  const lines = (args: string[]): string[] => git(worktree, args).out.split("\n").map((f) => f.trim()).filter(Boolean);
+  const all = [
+    ...changedFiles(worktree, base),                                                                  // committed on this branch
+    ...lines(["diff", "--cached", "--name-only", "--no-renames"]),                                   // staged
+    ...lines(["diff", "--name-only", "--no-renames"]),                                               // modified, tracked
+    ...lines(["ls-files", "--others", "--exclude-standard", "--", "blueprint/history"]),            // untracked
+  ];
+  return [...new Set(all.filter((f) => ARCHIVE_PATH.test(f)))].sort();
 }
 
+/** The one-line comment Blueprint's /complete appends to an archive, right after the original spec bytes and two LF bytes. */
+const ANNOTATION = /^<!-- blueprint:completion (\{.*\}) -->[ \t\r]*$/m;
+
+export type ArchiveSplit = { ok: true; spec: string; annotated: boolean } | { ok: false; why: string };
+
+/**
+ * Separate an archive into the ORIGINAL spec and Blueprint's own appended material. Only text before the annotation is the spec: the annotation, Findings,
+ * Independent review and try-guide are never contract. When the annotation records the spec's byte length and SHA-256 (Blueprint's completion archive does) they
+ * must match the text in front of it: an archive whose spec bytes were edited after /complete is rejected here, independently of the contract comparison.
+ * A legacy archive with no annotation, or an annotation without those fields, is accepted for this step and judged by the contract comparison alone.
+ */
+export function splitArchive(text: string): ArchiveSplit {
+  const m = ANNOTATION.exec(text);
+  if (!m) return { ok: true, spec: text, annotated: false };
+  let note: { specBytes?: unknown; specSha256?: unknown };
+  try { note = JSON.parse(m[1]!) as typeof note; } catch { return { ok: false, why: "the archive's completion annotation is not valid JSON" }; }
+  if (note === null || typeof note !== "object") return { ok: false, why: "the archive's completion annotation is not an object" };
+  const spec = text.slice(0, m.index);
+  const between = spec.length;                                                                       // everything before the comment: spec bytes + the two LF separator bytes
+  if (note.specBytes === undefined && note.specSha256 === undefined) return { ok: true, spec, annotated: true };
+  if (typeof note.specBytes !== "number" || !Number.isInteger(note.specBytes) || note.specBytes < 0 || typeof note.specSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(note.specSha256)) {
+    return { ok: false, why: "the archive's completion annotation has malformed specBytes or specSha256" };
+  }
+  const head = Buffer.from(text.slice(0, between), "utf8");
+  if (note.specBytes > head.length) return { ok: false, why: `the archive is shorter than the ${note.specBytes} spec bytes its annotation records` };
+  const original = head.subarray(0, note.specBytes);
+  if (createHash("sha256").update(original).digest("hex") !== note.specSha256.toLowerCase()) return { ok: false, why: "the archived spec's bytes do not match the SHA-256 recorded in its completion annotation (the archive was edited after /complete)" };
+  if (head.subarray(note.specBytes).toString("utf8").trim() !== "") return { ok: false, why: "unexpected text between the archived spec and its completion annotation" };
+  return { ok: true, spec: original.toString("utf8"), annotated: true };
+}
+
+/**
+ * True for a missing or empty active file, Blueprint's canonical reset stub, or any placeholder with no work item in it: no `##` section and no `# Feature:`, `# Fix:`
+ * or `# Rollback:` heading. Anything with a section or such a heading is a real work item, so a rewritten spec can never borrow an archive's approval.
+ */
+export const isResetStub = (md: string | null): boolean => md === null || md.trim() === "" || (!/^## /m.test(md) && !/^# (Feature|Fix|Rollback)\b/im.test(md));
+
 export type SpecStatus =
-  | { kind: "ok"; via: "active" | "archive" }
+  | { kind: "ok"; via: "active" | "archive"; archive?: string }
   | { kind: "not-protected"; why: string }                       // no spec existed when the plan was approved: nothing to compare against
-  | { kind: "drift"; via: "active" | "archive" | "missing"; diff: string; why: string };
+  | { kind: "drift"; via: "active" | "archive" | "missing"; diff: string; why: string; searched?: string[] };
 
 export function specStatus(worktree: string, base: string, approved: { hash: string; names: string[] } | undefined, approvedSections: Record<string, string[]> | undefined, progress: string[]): SpecStatus {
   if (!approved) return { kind: "not-protected", why: "no Blueprint spec existed when the plan was approved" };
   const live = readActiveSpec(worktree);
   const liveContract = live === null ? null : parseContract(live, progress);
   if (liveContract && liveContract.hash === approved.hash) return { kind: "ok", via: "active" };
-  for (const f of archivedSpecs(worktree, base)) {                          // after /complete: the verified spec was archived and the active file reset
+  // A real work item in the active file that differs from what was approved is a change of requirements, whatever sits in the history folder.
+  if (liveContract && !isResetStub(live)) return { kind: "drift", via: "active", why: "the spec's requirements, scope or acceptance criteria changed after Plan Approval", diff: contractDiff(approvedSections ?? {}, liveContract.sections) };
+  // After /complete the verified spec was archived and the active file reset to Blueprint's stub: the archive must match the approved contract on its own.
+  const searched = archivedSpecs(worktree, base);
+  const problems: string[] = []; let nearest: Record<string, string[]> | undefined;
+  for (const f of searched) {
     const text = readSafe(join(worktree, f));
-    if (text !== null && parseContract(text, progress, approved.names).hash === approved.hash) return { kind: "ok", via: "archive" };
+    if (text === null) continue;
+    const split = splitArchive(text);
+    if (!split.ok) { problems.push(`${f}: ${split.why}`); continue; }
+    const c = parseContract(split.spec, progress, approved.names);
+    if (c.hash === approved.hash) return { kind: "ok", via: "archive", archive: f };
+    nearest ??= c.sections; problems.push(`${f}: its spec differs from the approved contract`);
   }
-  if (liveContract) return { kind: "drift", via: "active", why: "the spec's requirements, scope or acceptance criteria changed after Plan Approval", diff: contractDiff(approvedSections ?? {}, liveContract.sections) };
-  return { kind: "drift", via: "missing", why: "the active spec is missing and no archived spec matching the approved contract was found", diff: "(spec file not found)" };
+  if (nearest) return { kind: "drift", via: "archive", why: `the archived spec differs from the approved contract (${problems.join("; ")})`, diff: contractDiff(approvedSections ?? {}, nearest), searched };
+  if (problems.length) return { kind: "drift", via: "archive", why: `no usable archived spec: ${problems.join("; ")}`, diff: "(archive rejected before comparison)", searched };
+  return { kind: "drift", via: "missing", why: searched.length ? "the active spec was reset and no readable archived spec was found" : "Blueprint's active spec is missing or was reset, and no archived spec was found under blueprint/history/{features,fixes,rollbacks}/", diff: "(spec file not found)", searched };
 }

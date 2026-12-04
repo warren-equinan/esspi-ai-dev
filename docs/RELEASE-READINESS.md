@@ -1,4 +1,4 @@
-# Release-readiness report: ESSPI AI-Dev `0.1.0-beta.4` (private Beta)
+# Release-readiness report: ESSPI AI-Dev `0.1.0-beta.5` (private Beta)
 
 Date: 2026-12-04. Tested on Ubuntu 24.04 / WSL2, Node 24. Nothing from Beta.4 has been committed, pushed, tagged or published, and no global Claude Code setting or installed plugin was changed (the installed plugin is Beta.3). Earlier reports are in git history and [archive/](archive/).
 
@@ -16,7 +16,8 @@ Date: 2026-12-04. Tested on Ubuntu 24.04 / WSL2, Node 24. Nothing from Beta.4 ha
 | Check | Result |
 |---|---|
 | TypeScript check (`tsc --noEmit`) | clean |
-| Full test suite (`npm test`) | **217 / 217 pass** (0 fail, 0 skipped, 0 todo) |
+| Full test suite (`npm test`) | **235 / 235 pass** (0 fail, 0 skipped, 0 todo) |
+| Spec lifecycle fix (new in Beta.5) | `tests/spec-complete.test.ts` (18): archives found committed/staged/modified/untracked, no trailing newline, fix specs, strict annotation, real changes still drift, `spec-recover` (gates, verification restoration, legacy stuck tasks, parallel worktrees, CLI). The simultaneous-start test was flaky (1 in 6) because of `git fetch` ref-lock contention; fixed and 0 failures in 15 stress runs |
 | New Beta.4 tests | `blueprint-landing` (22): policy judge and merge, readiness gate (wrong value, old version, local-only edit, offline), queued hold, recovery not gated, feature reservation, branch mismatch, fast-forward / dirty / ahead / diverged, required preview and bounded retries and opt-out, manual stop, authorization revocation, setup plan and apply (typed approval naming the proposal, one PR, nothing pushed to the target, stray updater changes refused, existing setup branch refused), malformed config, the `/complete` guard window, skill text, and three simultaneous starts while the local default is behind |
 | Strict validation (`npm run validate`) | passed (the LICENSE note below still applies) |
 | Leaked background processes after the suite | 0 |

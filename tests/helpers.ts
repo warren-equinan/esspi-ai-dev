@@ -47,6 +47,7 @@ export function makeFixture(): Fixture {
 export function advanceOrigin(f: Fixture, file: string, content: string, msg = "other work"): string {
   const other = mkdtempSync(join(f.root, "other-"));
   sh(f.root, "clone", "-q", f.origin, other);
+  mkdirSync(join(other, file, ".."), { recursive: true });
   writeFileSync(join(other, file), content);
   sh(other, "add", "-A");
   sh(other, "commit", "-q", "-m", msg);
@@ -55,6 +56,7 @@ export function advanceOrigin(f: Fixture, file: string, content: string, msg = "
 }
 
 export function commitIn(wt: string, file: string, content: string, msg = "work"): void {
+  mkdirSync(join(wt, file, ".."), { recursive: true });
   writeFileSync(join(wt, file), content);
   sh(wt, "add", "-A");
   sh(wt, "commit", "-q", "-m", msg);

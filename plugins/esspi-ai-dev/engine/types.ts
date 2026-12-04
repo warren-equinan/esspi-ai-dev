@@ -92,6 +92,8 @@ export interface Task {
   updatedAt: string;
   plan?: { version: number; hash: string; file: string; submittedAt: string; files: string[]; specHash?: string; specContract?: { hash: string; names: string[]; unclassified: string[] }; preview?: PlanPreview };
   planFeedback?: string;
+  /** Set when the spec-contract check returned this task to PLANNING: the state it interrupted, so `spec-recover` can resume exactly there once the spec validates again. */
+  specDrift?: { from: TaskState; at: string; where: string; via: string; why: string };
   revisions?: { version: number; hash: string; file: string; codeId: string; submittedAt: string; kind?: "conflict" };
   revisionFeedback?: string;
   retries: number; // AUTONOMOUS repair cycles only; developer-requested feedback cycles are never counted here
