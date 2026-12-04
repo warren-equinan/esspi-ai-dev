@@ -1,19 +1,20 @@
 // The Main Coordinator: deterministic operations on teams and tasks. No model calls anywhere in here.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import { isApproved, releaseSlot } from "./approval.ts";
+import { genuineDecision, isApproved, releaseSlot } from "./approval.ts";
+import { budgetLeft, evaluateCycle, isRoutineFailure } from "./minor.ts";
 import { ensureDir, atomicWrite } from "./fsx.ts";
 import {
   changedFiles, codeIdentity, createWorktree, diffStat, excludeLocally, fetchRemote, forbiddenCommitted, git, gitOk, hasConflictMarkers,
-  headSha, isAncestor, isClean, mergeTargetInto, prHash, remoteUrlRaw, remotes, revParse, simulateMerge, uncoveredFiles,
+  headSha, isAncestor, isClean, mergeTargetInto, prHash, remoteUrlRaw, remotes, revParse, simulateMerge, treeDiff, uncoveredFiles,
 } from "./git.ts";
 import { resolveRepo, realish, isInside } from "./paths.ts";
 import { parseRemote, providerFor, providerIdFor, type Provider, type RepoRef } from "./provider.ts";
 import { Store } from "./state.ts";
-import { teamKey, type Check, type Finding, type RepoMeta, type State, type Task, type TaskState } from "./types.ts";
+import { teamKey, type Check, type Finding, type RepoMeta, type RevisionEntry, type State, type Task, type TaskState } from "./types.ts";
 import { EsspiError, newId, now, redact, sha256, shortHash, slugify } from "./util.ts";
-import { isTerminal, markState, transition, WRITE_STATES } from "./workflow.ts";
-import { stopOwnedPreview } from "./preview.ts";
+import { canTransition, isTerminal, markState, transition, WRITE_STATES } from "./workflow.ts";
+import { planPreview, PREVIEW_BEGIN, PREVIEW_END, previewBlock, stopOwnedPreview } from "./preview.ts";
 import { archiveRunDir, checkpointRunDir, prepareRunDir } from "./rundir.ts";
 import { needWorktree } from "./recover.ts";
 import { contractDiff, parseContract, readActiveSpec, specStatus, DEFAULT_PROGRESS_SECTIONS } from "./spec.ts";
@@ -231,8 +232,13 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
     const task = lookup(store, s, teamArg);
     mustBeIn(task, ["INITIALIZING", "ANALYZING", "PLANNING", "DEVELOPING", "REVISING"], "Submitting a plan");
     needWorktree(task);
-    const text = readSubmitted(task, file);
-    if (text.trim().length < 20) throw new EsspiError("EMPTY_PLAN", "The plan is empty or too short.");
+    const submitted = readSubmitted(task, file);
+    if (submitted.trim().length < 20) throw new EsspiError("EMPTY_PLAN", "The plan is empty or too short.");
+    // ESSPI itself describes the preview the plan would authorize (the planning agent does not), and it becomes part of the text the developer approves.
+    const preview = planPreview(store, task);
+    const stripped = submitted.replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").trimEnd();
+    const text = `${stripped}\n\n${previewBlock(preview, store.config().autoPreview)}\n`;
+    if (isInside(realish(file), task.runDir)) atomicWrite(realish(file), text);                 // the developer reads this file: show the block there too
     const version = (task.plan?.version ?? 0) + 1;
     // The approval covers the plan AND Blueprint's feature specification: change either and the hash changes, so the old approval no longer matches.
     const spec = readActiveSpec(task.worktree);
@@ -240,7 +246,8 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
     const hash = sha256(text + "\n#files:" + files.join(",") + "\n#spec-contract:" + (contract?.hash ?? "none"));
     const archived = archive(store, task, `plan.v${version}.md`, text);
     if (spec !== null) { archive(store, task, `spec.v${version}.md`, spec); archive(store, task, `spec-contract.v${version}.json`, JSON.stringify(contract!.sections, null, 1)); }
-    task.plan = { version, hash, file: archived, submittedAt: now(), files, specHash: spec === null ? undefined : sha256(spec), specContract: contract && { hash: contract.hash, names: contract.names, unclassified: contract.unclassified } };
+    task.plan = { version, hash, file: archived, submittedAt: now(), files, specHash: spec === null ? undefined : sha256(spec), specContract: contract && { hash: contract.hash, names: contract.names, unclassified: contract.unclassified }, preview };
+    task.minor = undefined; task.feedback = undefined; task.autoRevision = undefined; task.clarification = undefined;   // a new plan version starts a new baseline
     if (contract?.unclassified.length) store.event("spec-unclassified-sections", { task: task.id, sections: contract.unclassified });
     // A new plan version always needs a fresh decision; earlier approvals no longer match the hash.
     if (task.state === "INITIALIZING") transition(s, task, "PLANNING", { store });
@@ -306,12 +313,36 @@ export function advance(store: Store, teamArg: string, to: TaskState): Task {
     const task = lookup(store, s, teamArg);
     const from = task.state;
     if (to === "VERIFYING" && from === "REVISING") {
-      task.retries += 1;
-      if (task.retries > store.config().maxRepairAttempts) {
-        transition(s, task, "FAILED", { store });
-        task.blockedReason = `retry limit (${store.config().maxRepairAttempts}) reached; report and stop`;
-        store.event("retries-exhausted", { task: task.id });
-        return task;
+      const ar = task.autoRevision;
+      // A cycle opened WITHOUT Revision Approval is measured here, by the engine. If it went beyond what a minor change may be, it is not accepted:
+      // the developer's approval is needed for exactly the code that is now in the worktree.
+      let measured: { files: string[]; lines: number } = { files: [], lines: 0 };
+      if (ar) {
+        const v = evaluateCycle(store, task);
+        if (!v.ok) {
+          throw new EsspiError("MINOR_LIMIT", `This change cannot go ahead without Revision Approval: ${v.reasons.join("; ")}. ` +
+            `Either bring it back within a minor change (undo the excess), or run 'esspi feedback-route team${task.team} substantive' (the exact code now in the worktree goes to the developer as a revision proposal) or '... material' (it changes the requirements).`);
+        }
+        measured = { files: v.files, lines: v.lines };
+      } else {
+        try { const d = treeDiff(task.worktree, task.revisions?.codeId ?? "HEAD", codeIdentity(task.worktree)); measured = d; } catch { /* history is best effort */ }
+      }
+      const source: RevisionEntry["source"] = ar ? ar.kind : task.revisions?.kind === "conflict" ? "conflict" : "revisions";
+      const cls: RevisionEntry["class"] = ar ? (ar.kind === "feedback" ? "minor" : "routine") : source === "conflict" ? "conflict" : "substantive";
+      (task.revisionLog ??= []).push({ n: task.revisionLog.length + 1, at: now(), source, class: cls, feedback: ar?.kind === "feedback" ? task.feedback?.text : task.revisionFeedback, baseCodeId: ar?.baseCodeId ?? task.revisions?.codeId ?? "", codeId: codeIdentity(task.worktree), files: measured.files, lines: measured.lines });
+      if (ar?.kind === "feedback") {
+        const m = task.minor ?? { baselineCodeId: ar.baseCodeId, files: [], spentLines: 0 };
+        task.minor = { baselineCodeId: m.baselineCodeId, files: [...new Set([...m.files, ...measured.files])], spentLines: m.spentLines + measured.lines };
+      } else if (!ar) task.minor = undefined;                       // a human-approved revision starts a new baseline
+      task.autoRevision = undefined;
+      if (ar?.kind !== "feedback") {                                // autonomous repair is bounded; developer-requested cycles are not
+        task.retries += 1;
+        if (task.retries > store.config().maxRepairAttempts) {
+          transition(s, task, "FAILED", { store });
+          task.blockedReason = `retry limit (${store.config().maxRepairAttempts}) reached; report and stop`;
+          store.event("retries-exhausted", { task: task.id });
+          return task;
+        }
       }
     }
     transition(s, task, to, { store });
@@ -323,7 +354,7 @@ export function advance(store: Store, teamArg: string, to: TaskState): Task {
 // ---- verification (recorded evidence; engine decides pass/fail, not the caller) -------------------------
 export interface VerifyInput { checks: Check[]; findings?: Finding[] }
 
-export function verifyRecord(store: Store, teamArg: string, input: VerifyInput): { passed: boolean; next: TaskState; substantive: number } {
+export function verifyRecord(store: Store, teamArg: string, input: VerifyInput): { passed: boolean; next: TaskState; substantive: number; routine?: boolean } {
   enforceSpecContract(store, teamArg, "verify-record");
   return store.mutate((s) => {
     const task = lookup(store, s, teamArg);
@@ -337,10 +368,66 @@ export function verifyRecord(store: Store, teamArg: string, input: VerifyInput):
     const substantive = findings.filter((f) => ["P0", "P1", "P2"].includes(f.severity)).length;
     const hash = sha256(JSON.stringify([codeId, input.checks, findings]));
     task.verification = { codeId, headSha: headSha(task.worktree), passed, requiredCount: required.length, at: now(), checks: input.checks, findings, hash };
-    const next: TaskState = !passed || substantive > 0 ? "PROPOSING_REVISIONS" : "PREPARING_FINAL_REPORT";
+    const log = (task.verificationLog ??= []);
+    const n = log.length + 1;
+    const file = archive(store, task, `verification.${n}.json`, JSON.stringify({ at: task.verification.at, codeId, passed, checks: input.checks, findings }, null, 1));
+    log.push({ n, at: task.verification.at, codeId, passed, requiredCount: required.length, findings: findings.length, hash, file });
+    // A failed LINT / FORMAT / TYPE / UNIT-TEST check on the task's own files, with nothing substantive found, is repaired automatically (bounded, and only
+    // within what a minor change may touch). Anything else, or an exhausted repair budget, goes to the developer as a revision proposal.
+    const failed = required.filter((c) => c.status !== "passed");
+    const routine = task.state === "VERIFYING" && !passed && substantive === 0 && failed.length > 0 && failed.every(isRoutineFailure) && task.retries < store.config().maxRepairAttempts;
+    const next: TaskState = routine ? "REVISING" : !passed || substantive > 0 ? "PROPOSING_REVISIONS" : "PREPARING_FINAL_REPORT";
+    if (routine) task.autoRevision = { kind: "routine", baseCodeId: codeId, at: now() };
     transition(s, task, next, { store });
-    store.event("verification", { task: task.id, passed, substantive, requiredChecks: required.length, next });
-    return { passed, next, substantive };
+    store.event("verification", { task: task.id, passed, substantive, requiredChecks: required.length, next, routine });
+    return { passed, next, substantive, routine };
+  });
+}
+
+// ---- developer feedback on a verified report -------------------------------------------------------------
+/**
+ * Route the developer's typed change request (`revise pr "..."`, recorded and signed by the approvals hook). The orchestrator classifies it; the ENGINE decides
+ * what that classification is allowed to do:
+ *   minor        opens a REVISING cycle with no Revision Approval, but only from that signed record, only for the exact report it was typed on, only while the
+ *                cumulative minor budget lasts, and with every change measured again when the cycle ends (see minor.ts)
+ *   substantive  the strict path: a revision proposal and the developer's Revision Approval (also how an over-limit minor cycle is escalated, in place)
+ *   material     the requirements or acceptance criteria change: back to planning and a fresh Plan Approval
+ */
+export function feedbackRoute(store: Store, teamArg: string, cls: "minor" | "substantive" | "material"): { state: TaskState; detail: string } {
+  return store.mutate((s) => {
+    const task = lookup(store, s, teamArg);
+    needWorktree(task);
+    const escalating = task.state === "REVISING" && !!task.autoRevision;
+    if (!escalating) mustBeIn(task, ["PROPOSING_REVISIONS"], "Routing change requests");
+    const fb = task.feedback;
+    const open = fb && !fb.routed ? fb : undefined;
+    if (cls === "minor") {
+      if (escalating) throw new EsspiError("BAD_ROUTE", "A cycle is already open; finish it or escalate it (substantive or material).");
+      if (!open) throw new EsspiError("NO_FEEDBACK", "There is no unrouted change request typed by the developer, so there is nothing a minor change can be authorized by. Use 'substantive' (Revision Approval) instead.");
+      const rec = genuineDecision(store, s, task.id, open.approvalId);
+      if (!rec || rec.type !== "pr" || rec.decision === "approve") throw new EsspiError("NO_FEEDBACK", "The developer's change request could not be verified. A minor change needs the developer's own signed request.");
+      if (!task.report || task.report.hash !== open.reportHash) throw new EsspiError("STALE_FEEDBACK", "The request was typed on a report that is no longer current. Ask the developer again.");
+      const used = budgetLeft(store, task);
+      if (used) throw new EsspiError("MINOR_BUDGET", `${used}. Further changes go through Revision Approval: use 'substantive'.`);
+      task.autoRevision = { kind: "feedback", baseCodeId: codeIdentity(task.worktree), at: now(), approvalId: open.approvalId };
+      open.routed = "minor"; task.retries = 0; task.feedbackCycles = (task.feedbackCycles ?? 0) + 1;
+      task.report = undefined;                                              // the old report/PR approval can no longer match the code that is about to change
+      transition(s, task, "REVISING", { store });
+      store.event("feedback-routed", { task: task.id, class: "minor", cycle: task.feedbackCycles });
+      return { state: task.state, detail: `Minor change authorized by the developer's request (cycle ${task.feedbackCycles}). Apply ONLY what they asked, inside the approved plan's files; then commit locally, 'esspi advance team${task.team} VERIFYING' and verify independently.` };
+    }
+    if (cls === "substantive") {
+      if (open) { open.routed = "substantive"; task.retries = 0; task.feedbackCycles = (task.feedbackCycles ?? 0) + 1; }
+      if (escalating) { task.autoRevision = undefined; transition(s, task, "PROPOSING_REVISIONS", { store }); }
+      store.event("feedback-routed", { task: task.id, class: "substantive" });
+      return { state: task.state, detail: "Write ONE consolidated revision proposal (what changes, files, impact, test plan; for work already in the worktree describe exactly that) and run 'esspi revisions-submit'. The developer's Revision Approval is required before any further change." };
+    }
+    if (open) { open.routed = "material"; task.feedbackCycles = (task.feedbackCycles ?? 0) + 1; }
+    task.planFeedback = `The requested change affects the approved requirements or acceptance criteria: ${open?.text ?? task.revisionFeedback ?? "(see the developer's feedback)"}\nRevise the plan and Blueprint spec, then run esspi plan-submit for a fresh Plan Approval.`;
+    task.autoRevision = undefined; task.report = undefined; task.verification = undefined; task.retries = 0;
+    transition(s, task, "PLANNING", { store });
+    store.event("feedback-routed", { task: task.id, class: "material" });
+    return { state: task.state, detail: "Back to planning: the Planning Agent revises the plan and spec, then 'esspi plan-submit' asks for a fresh Plan Approval. Nothing else changes until the developer approves it." };
   });
 }
 
@@ -390,7 +477,10 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
     if (forbidden.length) throw new EsspiError("RUNTIME_FILES_COMMITTED", `The branch contains ESSPI runtime files that must never be published: ${forbidden.slice(0, 5).join(", ")}${forbidden.length > 5 ? ", ..." : ""}. Remove them from the commit (git rm --cached <file>) and commit again.`);
     const uncovered = uncoveredFiles(task.worktree, task.targetRef);
     const body = readSubmitted(task, args.bodyFile);
-    const hash = prHash({ codeId, headSha: head, targetSha, targetRef: task.targetRef, branch: task.branch, title: args.title, body, remoteId: `${meta.host}/${meta.owner}/${meta.repo}` });
+    const hash = prHash({ codeId, headSha: head, targetSha, targetRef: task.targetRef, branch: task.branch, title: args.title, body, remoteId: `${meta.host}/${meta.owner}/${meta.repo}`, planHash: task.plan?.hash });
+    if (!task.minor) task.minor = { baselineCodeId: codeId, files: [], spentLines: 0 };   // the code the developer is now shown is the baseline minor changes are measured from
+    task.clarification = undefined;
+    const history = (task.revisionLog ?? []).map((r) => `- #${r.n} ${r.class} (${r.source}) ${r.files.length} file(s), ${r.lines} line(s)${r.feedback ? `: ${r.feedback.split("\n")[0]!.slice(0, 160)}` : ""}`);
     const lines = [
       `# Final report: ${task.title}`, "", `Task ${task.id} (team ${task.team})`, `Branch: ${task.branch} -> ${task.targetRef} (${shortHash(targetSha)})`,
       `Code version: ${shortHash(codeId)}  Commit: ${shortHash(head)}  Approval version: ${shortHash(hash)}`, "",
@@ -400,7 +490,8 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
       "## Verification evidence", ...task.verification.checks.map((c) => `- [${c.status}] ${c.required ? "(required) " : ""}${c.name}${c.evidence ? ` — ${c.evidence}` : ""}`),
       task.verification.requiredCount === 0 ? "NOTE: no required checks were recorded for this task." : "",
       "", "## Open findings", ...(task.verification.findings.length ? task.verification.findings.map((f) => `- ${f.severity} ${f.title}`) : ["- none"]),
-      "", `Revision cycles used: ${task.retries}`,
+      "", "## Revision history", ...(history.length ? history : ["- none"]),
+      "", `Autonomous repair cycles used: ${task.retries}. Developer feedback cycles: ${task.feedbackCycles ?? 0}. Verifications recorded: ${task.verificationLog?.length ?? 1}.`,
     ];
     const reportFile = archive(store, task, `report.${shortHash(hash)}.md`, lines.join("\n"));
     task.report = { uncovered, file: reportFile, title: args.title, bodyFile: archive(store, task, `pr-body.${shortHash(hash)}.md`, body), codeId, headSha: head, targetSha, targetRef: task.targetRef, hash, preparedAt: now() };
@@ -449,8 +540,8 @@ export function publish(store: Store, teamArg: string): PublishResult {
   const head = headSha(task.worktree);
   const targetSha = revParse(store.ctx.repoRoot, task.targetRef) ?? "";
   const body = readFileSync(report.bodyFile, "utf8");
-  const nowHash = prHash({ codeId, headSha: head, targetSha, targetRef: task.targetRef, branch: task.branch, title: report.title, body, remoteId: `${meta.host}/${meta.owner}/${meta.repo}` });
-  if (nowHash !== report.hash) return invalidate(codeId !== report.codeId ? "code changed" : targetSha !== report.targetSha ? `${task.targetRef} moved` : "metadata or head changed");
+  const nowHash = prHash({ codeId, headSha: head, targetSha, targetRef: task.targetRef, branch: task.branch, title: report.title, body, remoteId: `${meta.host}/${meta.owner}/${meta.repo}`, planHash: task.plan?.hash });
+  if (nowHash !== report.hash) return invalidate(codeId !== report.codeId ? "code changed" : targetSha !== report.targetSha ? `${task.targetRef} moved` : "plan, metadata or head changed");
   if (!isApproved(store.read(), task, "pr", report.hash, store)) throw new EsspiError("NOT_APPROVED", "No valid PR Creation Approval for this exact version.");
 
   const forbidden = forbiddenCommitted(task.worktree, task.targetRef);
@@ -530,7 +621,8 @@ export function describePending(task: Task): { what: string; how: string[] } | n
   const t = `team${task.team}`;
   const h = (x?: string): string => (x ? shortHash(x) : "?");
   if (task.state === "WAITING_PLAN_APPROVAL") return { what: `Plan v${task.plan?.version} (${h(task.plan?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve plan`, `/esspi-ai-dev:coordinator ${t} revise plan "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject plan`] };
-  if (task.state === "WAITING_REVISION_APPROVAL") return { what: `Revision proposal v${task.revisions?.version} (${h(task.revisions?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve revisions`, `/esspi-ai-dev:coordinator ${t} revise revisions "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject revisions`] };
+  if (task.state === "WAITING_REVISION_APPROVAL") return { what: `${task.revisions?.kind === "conflict" ? "Conflict resolution" : "Revision"} proposal v${task.revisions?.version} (${h(task.revisions?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve revisions`, `/esspi-ai-dev:coordinator ${t} revise revisions "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject revisions`] };
+  if (task.state === "WAITING_PR_CREATION_APPROVAL" && task.clarification) return { what: `${task.clarification.reason} Nothing was pushed. Tell me what to change, or approve, or cancel the task`, how: [`/esspi-ai-dev:coordinator ${t} revise pr "<what to change>"`, `/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} cancel`] };
   if (task.state === "WAITING_PR_CREATION_APPROVAL") return { what: `PR Creation Approval for version ${h(task.report?.hash)} (push + open PR; NOT merge)${task.report?.uncovered?.length ? `; ${task.report.uncovered.length} changed file(s) are NOT covered by verification: see the report` : ""}`, how: [`/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} revise pr "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject pr`] };
   if (task.sync.state === "WAITING_CONFLICT_APPROVAL") return { what: `Conflict resolution proposal (${h(task.conflict?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve conflicts`, `/esspi-ai-dev:coordinator ${t} revise conflicts "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject conflicts`] };
   if (task.state === "WAITING_HUMAN_MERGE") return { what: `PR ${task.pr?.url ?? ""} is ready for a human to merge in GitHub (ESSPI never merges)`, how: [] };
@@ -618,7 +710,14 @@ export function conflictPropose(store: Store, teamArg: string, file: string): { 
     const version = (task.conflict?.version ?? 0) + 1;
     task.conflict = { version, hash, file: archive(store, task, `conflict.v${version}.md`, text), targetSha, headSha: head, files: task.sync.conflictFiles ?? [], submittedAt: now() };
     task.sync.state = "WAITING_CONFLICT_APPROVAL";
-    store.event("conflict-proposed", { task: task.id, hash: shortHash(hash) });
+    // A conflict resolution is decided as a REVISION proposal (no separate approval type). Where the task state cannot take a proposal (no code yet),
+    // the older sync-only decision remains as a fallback.
+    if (task.state !== "PROPOSING_REVISIONS" && canTransition(task.state, "PROPOSING_REVISIONS")) transition(s, task, "PROPOSING_REVISIONS", { store });
+    if (task.state === "PROPOSING_REVISIONS") {
+      task.revisions = { version: (task.revisions?.version ?? 0) + 1, hash, file: task.conflict.file, codeId: codeIdentity(task.worktree), submittedAt: now(), kind: "conflict" };
+      transition(s, task, "WAITING_REVISION_APPROVAL", { store });
+    }
+    store.event("conflict-proposed", { task: task.id, hash: shortHash(hash), viaRevisions: task.state === "WAITING_REVISION_APPROVAL" });
     return { hash };
   });
 }
@@ -642,6 +741,9 @@ export function syncComplete(store: Store, teamArg: string): SyncOutcome {
     task.sync = { state: "VERIFYING", targetSha: target, headSha: head, checkedAt: now(), note: "resolution applied; re-verification required" };
     task.report = undefined;
     task.verification = undefined;
+    if (task.state === "REVISING" && task.revisions?.kind === "conflict") {
+      (task.revisionLog ??= []).push({ n: task.revisionLog.length + 1, at: now(), source: "conflict", class: "conflict", baseCodeId: task.revisions.codeId, codeId: codeIdentity(task.worktree), files: task.conflict?.files ?? [], lines: 0 });
+      transition(s, task, "VERIFYING", { store }); store.event("sync-resolved", { task: task.id, head: shortHash(head) }); return { team: task.team, result: "SYNCED" as const, detail: "Resolution applied. Independent re-verification is now required." }; }
     const post: TaskState[] = ["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PUBLISHING"];
     if (post.includes(task.state)) transition(s, task, "VERIFYING", { store });
     else if ((task.state === "PAUSED" || task.state === "BLOCKED") && task.resumeTo && post.includes(task.resumeTo)) task.resumeTo = "VERIFYING";

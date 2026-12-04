@@ -4,7 +4,8 @@
 // security boundary. A determined agent could disguise a shell command. The real boundary for remote
 // actions is GitHub itself: branch protection, required reviews/CI and a least-privilege token.
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { writeProblem } from "./minor.ts";
 import { CorruptStateError } from "./fsx.ts";
 import { isInside, realish, resolveRepo } from "./paths.ts";
 import { expandHome, globRoot, isCredentialPath, searchReaches, credentialPaths } from "./protect.ts";
@@ -154,6 +155,11 @@ export function decide(input: HookInput): Verdict {
       const planning = isInside(target, resolve(owner.worktree, "blueprint")) && PLANNING_STATES.includes(owner.state);
       if (!writable && !planning) {
         return deny(`Code edits are blocked while the task is ${owner.state}. Implementation requires an approved plan for the exact current plan version.`);
+      }
+      // A revision cycle opened WITHOUT Revision Approval (the developer's own minor change request, or a routine repair) may touch only what a minor change may touch.
+      if (owner.state === "REVISING" && owner.autoRevision) {
+        const why = writeProblem(owner, store, relative(owner.worktree, target));
+        if (why) return deny(`This change was authorized as a minor change, and ${why}. It needs the developer's approval instead: run 'esspi feedback-route team${owner.team} substantive' (or 'material' if the requirements change). Do not work around this.`);
       }
       return allow;
     }

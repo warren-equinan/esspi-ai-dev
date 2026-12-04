@@ -52,7 +52,7 @@ test("recover (rm -rf case): worktree rebuilt from the branch, committed work ba
   assert.equal(readFileSync(join(t.worktree, "header.ts"), "utf8"), "export const h = 1;\n");   // committed work is back
   assert.ok(!existsSync(join(t.worktree, "uncommitted.ts")));                                    // honestly gone...
   assert.ok(r.unrecoverable.some((u) => /uncommitted changes/.test(u)), "...and reported as unrecoverable");
-  assert.equal(readFileSync(join(t.runDir, "plan.md"), "utf8"), PLAN);                           // from the checkpoint taken at plan-submit
+  assert.ok(readFileSync(join(t.runDir, "plan.md"), "utf8").startsWith(PLAN));                           // from the checkpoint taken at plan-submit
   assert.deepEqual(r.restored, ["plan.md"]);
   assert.match(formatRecover(r), /checkpoint taken at/);
   const task = store.task(t.id);

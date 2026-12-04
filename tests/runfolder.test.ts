@@ -90,7 +90,7 @@ test("central state stays central: no coordinator state in the worktree; one tea
   assert.ok(recordDecision(store, { team: "1", type: "plan", decision: "approve" }).ok);
   writeFileSync(join(t1.runDir, "plan.md"), "TAMPERED after approval");                           // editing the run-folder copy changes nothing
   assert.equal(store.task(t1.id).state, "DEVELOPING");
-  assert.equal(readFileSync(store.task(t1.id).plan!.file, "utf8"), PLAN);
+  assert.ok(readFileSync(store.task(t1.id).plan!.file, "utf8").startsWith(PLAN));              // the plan, then the preview block ESSPI appends
   // a symlink planted in the run folder cannot be used to smuggle in another team's file
   symlinkSync(join(t2.runDir, "plan.md"), join(t1.runDir, "link.md"));
   assert.throws(() => planSubmit(store, "1", join(t1.runDir, "link.md")), /outside this task's run folder/);
@@ -127,7 +127,7 @@ test("recovery: run files are saved centrally BEFORE a worktree is removed (clea
   assert.equal(r.removed, true, r.detail); assert.match(r.detail, /Run files \(\d+\) were first saved/);
   assert.ok(!existsSync(t1.worktree));
   assert.equal(readFileSync(join(dest, "late.md"), "utf8"), "written after cancel");                // refreshed copy taken just before removal
-  assert.equal(readFileSync(join(dest, "plan.md"), "utf8"), PLAN);
+  assert.ok(readFileSync(join(dest, "plan.md"), "utf8").startsWith(PLAN));
   assert.equal(archiveRunDir(store, t1), null, "nothing left to archive once the folder is gone (and the old archive is not wiped)") ;
   assert.ok(existsSync(join(dest, "plan.md")));
 });
@@ -138,7 +138,7 @@ test("session recovery: stop/resume and a fresh process keep the run files; the 
   stop(store, "1");
   const again = openStore(f.work);                                                                  // simulates a new terminal / restart
   resume(again, "1");
-  assert.equal(readFileSync(join(t1.runDir, "plan.md"), "utf8"), PLAN);
+  assert.ok(readFileSync(join(t1.runDir, "plan.md"), "utf8").startsWith(PLAN));
   assert.equal(write(t1.worktree, join(t1.runDir, "more.md")), "allow");
   assert.equal(write(t1.worktree, join(t1.worktree, "x.ts")), "deny", "still no code edits before plan approval");
 });

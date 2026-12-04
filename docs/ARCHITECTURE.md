@@ -1,7 +1,7 @@
-# ESSPI AI-Dev: architecture (as built, Phases 0-4)
+# ESSPI AI-Dev: architecture (as built, 0.1.0-beta.3)
 
 ## Ownership
-- **Main Coordinator** = the `esspi` CLI (`engine/*.ts`) + hooks. Deterministic TypeScript, **no model calls**, no daemon. One logical authority
+- **Main Coordinator** = the `esspi` CLI (`engine/*.ts`) + hooks. Deterministic TypeScript, **no model calls**. One logical authority
   per repository via a cross-process lock; state at `~/.esspi-ai-dev/<repoId>/` (`repoId` = hash of the git common dir, identical from every worktree).
 - **Team Orchestrator** = the Claude session of each team (the `team` skill). It spawns on-demand agents: `code-scout` (Haiku), `planning`,
   `development`, `verification` (Sonnet), `advanced-review` (Opus, only when risk warrants), `setup`. Git automation is scripts.
@@ -17,6 +17,8 @@ flowchart TB
   CLI --> ST[("state.json, events.jsonl, signed approvals")]
   CLI --> GIT["git: worktrees, merge-tree, merge"]
   CLI --> P["Provider: GitHub via gh"]
+  W["Background monitor (esspi monitor --daemon, one per repo)"] --> CLI
+  W --> N["Notifications to teams"]
 ```
 
 ## Gates (all enforced in code, fail closed)
@@ -27,12 +29,16 @@ stateDiagram-v2
   PLANNING --> WAITING_PLAN_APPROVAL: plan-submit
   WAITING_PLAN_APPROVAL --> DEVELOPING: human approve plan
   DEVELOPING --> VERIFYING
-  VERIFYING --> PROPOSING_REVISIONS: findings or failed required check
+  VERIFYING --> PROPOSING_REVISIONS: substantive finding or failed required check
+  VERIFYING --> REVISING: routine repair (lint, format, type, unit), bounded, no approval
   PROPOSING_REVISIONS --> WAITING_REVISION_APPROVAL
   WAITING_REVISION_APPROVAL --> REVISING: human approve revisions
-  REVISING --> VERIFYING: bounded retries
+  REVISING --> VERIFYING: engine checks the cycle (paths, files, lines, spec)
   VERIFYING --> PREPARING_FINAL_REPORT: required checks passed
-  PREPARING_FINAL_REPORT --> WAITING_PR_CREATION_APPROVAL
+  PREPARING_FINAL_REPORT --> WAITING_PR_CREATION_APPROVAL: report + automatic preview URL
+  WAITING_PR_CREATION_APPROVAL --> PROPOSING_REVISIONS: revise pr (feedback)
+  PROPOSING_REVISIONS --> REVISING: feedback-route minor (authorized, bounded)
+  PROPOSING_REVISIONS --> PLANNING: feedback-route material
   WAITING_PR_CREATION_APPROVAL --> PUBLISHING: human approve pr
   PUBLISHING --> WAITING_CI: esspi publish (push + PR)
   WAITING_CI --> WAITING_HUMAN_REVIEW
@@ -45,11 +51,36 @@ stateDiagram-v2
   and refuses (and invalidates the approval) on any difference, on lost auth, or when the remote can't be reached. Never force-pushes; never merges.
 - `COMPLETED` is reachable only when the provider reports `MERGED` with `mergedAt`.
 
-## Synchronization
-Monitor (lazy, one poll at a time via lock): fetch target, query tracked PRs, mark teams STALE when the target moved, deduplicated by ref+sha.
+## The simplified human-in-the-loop lifecycle (0.1.0-beta.3)
+The developer decides at four points only: **Plan Approval**, **Revision Approval** (only for substantive changes and conflict resolutions), **PR Creation Approval** and the
+manual merge. Between them the Team Orchestrator runs development, TDD, tests, independent verification, conditional advanced review, safe sync, the preview, the report
+and, after `approve pr`, the push and PR creation. There is no QA or preview gate.
+
+**Authorized-minor mode.** REVISING can be entered without Revision Approval in exactly two ways, both recorded in `task.autoRevision`:
+`kind: "feedback"` (opened by `esspi feedback-route teamN minor` after the developer's own signed `revise pr` record; the route verifies that record and the report hash) and
+`kind: "routine"` (opened by `verify-record` for failed lint, format, type or unit checks when nothing substantive was found and the bounded repair budget is not used up).
+The engine, not the model's classification, enforces the bounds (`engine/minor.ts`):
+- allowed paths only: plan files, files already in the branch footprint, test files;
+- never dependency manifests or lockfiles, CI, config or env files, or security-sensitive paths. The guard denies these at write time; `evaluateCycle` re-checks the whole cycle at `advance REVISING -> VERIFYING` and refuses (`MINOR_LIMIT`);
+- per-cycle caps (default 5 files, 150 changed lines) **and** cumulative caps since the last human-approved baseline (default 10 files, 300 lines; union of files, summed lines), so a substantive change cannot be split into small ones;
+- the spec contract may not change; a change to it already returns the task to PLANNING;
+- config `minorChange` sets the caps; they are upper bounds only and never override those checks. An over-limit cycle escalates in place with `feedback-route substantive` (the exact code goes to Revision Approval).
+Every cycle appends to `task.revisionLog`; each verification result is archived (`verification.N.json`, `task.verificationLog`), and the final report shows the revision history. Feedback cycles are unbounded (`feedbackCycles`; `retries` reset), autonomous repair attempts are bounded (`maxRepairAttempts`).
+
+**Feedback loop.** The approvals hook turns `revise pr "..."` (or `reject pr "text"`) into `task.feedback` and moves to PROPOSING_REVISIONS. The orchestrator forwards the text to the Development Agent and routes it:
+`minor` (authorized work), `substantive` (one consolidated proposal -> Revision Approval), `material` (changes the requirements -> PLANNING and a fresh Plan Approval). `reject pr` with no text sets `task.clarification`, leaves the state unchanged and refuses publish; the orchestrator asks the developer.
+Each cycle changes the code identity, so the PR hash (which now also covers the plan hash) changes and the earlier PR approval no longer matches. Other teams are unaffected.
+
+**Conflicts through revisions.** `conflict-propose` creates a revision of `kind: "conflict"` and waits in WAITING_REVISION_APPROVAL; `approve revisions` (or the legacy `approve conflicts`, mapped to it) moves to REVISING with the sync marked SYNCING; `sync-complete` returns to VERIFYING.
+
+## Synchronization and monitoring
 `esspi sync` simulates with `git merge-tree --write-tree` (committed snapshots only), acts only at a safe checkpoint (agent idle, worktree clean),
-merges the target into the branch (no rebase, no force), and invalidates report/verification. Conflicts need `approve conflicts`, bound to
+merges the target into the branch (no rebase, no force), and invalidates report/verification. A clean merge needs no decision; conflicts are never resolved automatically and need `approve revisions`, bound to
 (proposal, target sha, head sha); a target move makes the proposal stale.
+
+**Automatic monitoring (`engine/watcher.ts`, `engine/notify.ts`).** A detached, per-repository `esspi monitor --daemon` process polls the target and tracked PRs every `ESSPI_WATCH_INTERVAL_MS` (default 60 s) and runs the same `monitor.tick` as before (fetch target, query PRs, mark STALE, dedupe by ref+sha). It is started by `esspi start`, by SessionStart and by the ambient prompt hook (`ensureWatcher`), so no slash command is needed. It writes a heartbeat to `state.monitor.watcher`, exits when no team is active, when stopped (`esspi monitor stop`), when replaced or after `ESSPI_WATCH_MAX_MINUTES`, and is disabled by `ESSPI_NO_WATCHER=1` or config `monitorWatcher: false`.
+`monitorStatus` always reports ACTIVE or INACTIVE with a reason (disabled, not running, stopped, GitHub unreachable); `status` and SessionStart print it and the ambient hook warns when monitoring is inactive.
+On a merge or target move, `monitor.tick` records notifications (`state.notifications`, delivered once per recipient, a team number or `main`, shown as "Since you last looked" in `status` and in hook context) and, when `autoSyncOnMerge` is on, merges the target only into teams in WAITING_PLAN_APPROVAL with a clean worktree. All other teams are notified and their orchestrators synchronize at the checkpoints before verification and before the report. **Limit:** an idle model session cannot be woken; ESSPI says so instead of claiming otherwise.
 
 ## Runtime (run) folder per team
 `<worktree>/.esspi/run/` holds a team's scratch files: the plan summary it submits, Code Scout findings, verification output, the PR body draft. It is:
@@ -74,8 +105,10 @@ reports every dependency MERGED (`COMPLETED`), the next poll (`monitor`/`status`
 the merged work. A cancelled dependency BLOCKS the waiting task (never silently starts it); unknown, self and cancelled dependencies are refused; a dependency that
 already merged starts normally. Shared-file overlap between teams is surfaced as warnings at plan time; queuing is the developer's choice.
 
-## Local preview (Phase 5)
-`esspi preview start|status|stop teamN` (`engine/preview.ts`). Deterministic, on request only, one server per task, in the task's own worktree.
+## Local preview (Phase 5, automatic since 0.1.0-beta.3)
+`esspi preview start|status|stop teamN` (`engine/preview.ts`). Deterministic, one server per task, in the task's own worktree. A typed request still starts a preview manually; since Beta.3 the orchestrator also starts it by itself after verification.
+- **Task-scoped authorization.** `plan-submit` computes a `PlanPreview` (command, framework, install policy, env files) and appends a "Local preview" block to the plan (`<!-- esspi:preview:begin/end -->`), so it is part of the plan hash the developer approves. When the hook records `approve plan`, `recordTaskPreviewAuth` stores a signed authorization bound to the task and plan hash (reusable, 90-day expiry; flag `install` only if the plan showed a lockfile install). `preview start teamN --auto` (`startAutoPreview`) requires it for the *current approved* plan hash, refuses if the dev command, the manifests (outside `plan.files`) or the env files differ from the plan (`autoPreviewProblems`), and then calls the normal verified-mode `startPreview`. `--auto` cannot be combined with `--live`, `--install`, `--allow-shared-services` or `--port`; the one-shot typed-request authorization is untouched and ignores task authorizations. Config `autoPreview: false` turns it off.
+- **Port retention.** `startPreview` prefers the team's previous port when free, so a refresh after feedback keeps the URL; each team still gets its own port.
 - **What it shows:** the *verified* code. The preview records the code identity it started from; if the code changes, status flips to `STALE`
   (never shown as current). `--live` is an explicitly labelled UNSTABLE view of unverified work. No branch is ever switched.
 - **Safety:** binds `127.0.0.1`; free port from 3001 (reserved under the state lock so two teams never collide; unrelated listeners are
@@ -123,7 +156,8 @@ stage, no approval, no Git or worktree operation, no model calls. **Off by defau
   not block Bash writes; works with ESSPI as is because each team's run folder is inside its worktree). ESSPI manages no OS sandbox (removed in 0.1.0-beta.2); Claude Code's own sandbox is the developer's separate choice.
 - **Isolation:** Git worktrees give each team its own branch, files and run folder. That is development isolation, not filesystem security: shells, scripts and previews run with the developer's own access.
 - Merge simulation cannot see uncommitted edits, future conflicts or semantic regressions: a clean merge still requires re-verification (enforced).
-- Monitoring happens only when `esspi`/a session runs (no daemon); after downtime the next poll reconciles.
+- Monitoring runs in a background process that exists only while a team is active; after downtime or when it is disabled, the next poll reconciles and `status` says it is INACTIVE. An idle Claude session cannot be woken by ESSPI.
+- **Plan Approval now also authorizes the preview shown in the plan**, which runs project code (possibly agent-written) with the developer's own access. Authorized-minor changes are bounded by the engine, but those bounds are limits on size and location, not a proof that a change is harmless.
 - **Not built / not done:** a real benchmark run (needs a project, tasks and a spend decision), detached "snapshot" previews of in-progress work, Storyblok sandbox provisioning (only a warning), providers other than GitHub (excluded for now; the `Provider` interface is the extension point),
   Storyblok-aware preview, benchmark harness. Token/time metrics are not recorded yet (no invented numbers).
 - Not verified here: native Windows; interactive terminal-closure survival; subagent inheritance of deny rules.
@@ -133,4 +167,5 @@ Concurrency (6 simultaneous same-team starts => 1 winner; two teams concurrently
 state root, gates (no edits before approval; plan change re-gates; forged/stale/cross-task approvals refused), guard (isolation, forbidden commands,
 role rules), full lifecycle against a real bare remote, stale approval on target/code change, auth/offline failure, no duplicate PR, bounded retries,
 monitor (merged incl. squash, closed-unmerged, unknown, offline, dedupe), sync (clean, deferral, dirty block, conflict, stale proposal, resolution),
+feedback loop (`tests/feedback-loop.test.ts`: minor/substantive/material routing, bounds, cumulative budget, splitting, unlimited cycles, bounded repairs, reject without feedback, stale PR approval, revision history), automatic preview (`tests/auto-preview.test.ts`: authorization scope, refusals, port retention), monitoring and notifications (`tests/monitoring.test.ts`), skill/agent wording (`tests/workflow-skills.test.ts`),
 preview (two teams on distinct ports while a third develops, unverified/stale/failed/timeout/busy-port/secrets/production-env/ownership/cancel), workspace manager (opt-in, concurrent creation, preserved user edits/renames/roots, dedupe incl. symlinks, lifecycle, hide/restore, bad paths, symlink escape, broken file, CLI absent/new-window only, isolation, limit, crash resilience), run folder inside the worktree (Git exclusion, identity unaffected, per-team isolation incl. Read/Glob/Grep, legacy tasks, spec protection, recovery archive, 4-way concurrency), dependency queue (claims slot with no disk footprint, activates from the updated target on confirmed merge, blocks on cancelled dependency, validation, CLI), metrics (timeline arithmetic, transcript de-duplication, hook linking), benchmark harness via a simulated claude (safeguards, accounting, quality judged by the harness, stalls/budget, parallel, report honesty, Isaac probe stops on unreadable status), process-group cleanup regression, gh adapter via stub CLI, credential redaction, non-GitHub hosts blocked honestly, setup idempotence.

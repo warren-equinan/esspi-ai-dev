@@ -8,14 +8,19 @@ allowed-tools: Bash(esspi *)
 
 Arguments: `$ARGUMENTS`
 
-**Requests that need the developer's own typed message.** `preview` (start), `workspace open|enable|disable` and `setup` start project code or change the developer's environment,
-so `esspi` refuses them unless the developer typed that exact request (the hook records it: one use, 10 minutes, only the flags typed). If `esspi` answers
+**Requests that need the developer's own typed message.** `preview` (start) outside the plan's authorization, `workspace open|enable|disable` and `setup` start project code or change
+the developer's environment, so `esspi` refuses them unless the developer typed that exact request (the hook records it: one use, 10 minutes, only the flags typed). If `esspi` answers
 "needs YOUR explicit request", relay the exact command to the developer and stop. Never add `--install`, `--live` or `--allow-shared-services` on your own, and never look for another way.
+The one exception is the **automatic preview**: approving a plan that shows a "Local preview" block authorizes `esspi preview start team<N> --auto` for that task (verified code, localhost,
+exactly what the plan showed). It cannot be combined with `--live`, `--install` or `--allow-shared-services`.
 
 **Decisions (approve / revise / reject).** If the arguments contain `approve`, `revise` or `reject`, do NOT run any command.
 A hook has already read the message you typed and recorded the decision, and added a line starting with `[esspi]` to your
 context. Repeat that line to the developer exactly. If there is no such line, say the decision was NOT recorded and
 nothing was approved. You can never approve on a developer's behalf.
+If this session is that team's Team Orchestrator (it started the team with `/esspi-ai-dev:team`), carry on with the workflow right after repeating the line, as `/esspi-ai-dev:team`
+describes (develop after `approve plan`, publish after `approve pr`, apply approved revisions after `approve revisions`, route the request after `revise pr`). Do not ask the developer
+to type another command to continue. A conflict resolution is decided with `approve revisions` (the older `approve conflicts` is accepted too).
 
 **Everything else:** run exactly one command and print its output unchanged, with no extra analysis:
 
@@ -27,6 +32,8 @@ asked, shows the **verified** code on `127.0.0.1` (refused if unverified; add `-
 unstable view of work in progress), and never installs packages unless they ask for `--install`. If it reports a possibly
 production endpoint, relay that and do NOT add `--allow-shared-services` on your own. 
 `all doctor` checks every team's worktree health; `team1 recover` (try `--dry-run` first) rebuilds a worktree that was removed by hand from its branch, restores archived run files, never forces or overwrites anything, lists what cannot be recovered, and leaves the team PAUSED for you to resume. Run recover from the main checkout.
+`monitor status` says whether the background monitor is ACTIVE or INACTIVE and why; `monitor start` / `monitor stop` control it. Monitoring starts by itself while teams are active, so these are for
+troubleshooting only. `status` also lists what happened since the developer last looked (merges, automatic syncs, conflicts).
 `all activate` starts queued teams whose dependencies have merged (it also happens automatically on each status/monitor poll).
 `team1 metrics` / `all metrics` show real measurements for a task: elapsed split into active vs waiting, approvals, revision cycles, agent calls, and
 tokens from the linked session transcripts. Anything not measured prints `n/a`; cost is never estimated.

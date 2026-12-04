@@ -81,8 +81,9 @@ test("a hand-edited or forged approval record is rejected (HMAC)", () => {
 test("approvals hook: only typed first-line commands count; revise needs feedback; bad input is reported, never approved", () => {
   const { store, t1, plan, f } = setup();
   planSubmit(store, "1", plan(t1));
-  assert.deepEqual(handlePrompt({ prompt: "please approve the plan", cwd: f.work }), {});
-  assert.deepEqual(handlePrompt({ prompt: "yes\n/esspi-ai-dev:coordinator team1 approve plan", cwd: f.work }), {}); // not the first line
+  const recordsNothing = (r: { additionalContext?: string }): void => { assert.doesNotMatch(r.additionalContext ?? "", /DECISION RECORDED|REQUEST IS RECORDED|NOT recorded/); assert.equal(store.task(t1.id).state, "WAITING_PLAN_APPROVAL"); };
+  recordsNothing(handlePrompt({ prompt: "please approve the plan", cwd: f.work }));                  // (an ordinary message may carry notifications, never a decision)
+  recordsNothing(handlePrompt({ prompt: "yes\n/esspi-ai-dev:coordinator team1 approve plan", cwd: f.work })); // not the first line
   assert.match(handlePrompt({ prompt: "/esspi-ai-dev:coordinator team1 revise plan", cwd: f.work }).additionalContext!, /NOT recorded/);
   assert.equal(store.task(t1.id).state, "WAITING_PLAN_APPROVAL");
   assert.match(handlePrompt({ prompt: "/esspi-ai-dev:coordinator team1 approve plan @deadbeef", cwd: f.work }).additionalContext!, /NOT recorded/);

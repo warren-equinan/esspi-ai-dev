@@ -3,8 +3,10 @@ import { existsSync, readdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   activateQueued, advance, cancel, cleanup, specCheck, conflictPropose, pendingKind, requestChanges, connectRepo, describePending, logsFor, openStore, planSubmit, publish, reportPrepare,
-  readTaskFile, resume, revisionsSubmit, startTeam, stop, syncComplete, syncTask, verifyRecord,
+  feedbackRoute, readTaskFile, resume, revisionsSubmit, startTeam, stop, syncComplete, syncTask, verifyRecord,
 } from "./coordinator.ts";
+import { ensureWatcher, monitorStatus, runWatcher, stopWatcher } from "./watcher.ts";
+import { formatNotes, markDelivered, unseenFor } from "./notify.ts";
 import { EsspiError, redact, shortHash } from "./util.ts";
 import { tick } from "./monitor.ts";
 import { disable as wsDisable, enable as wsEnable, openText, setHidden, statusText as wsStatus, syncText } from "./workspace.ts";
@@ -13,7 +15,7 @@ import { consumeAuthorization } from "./authorize.ts";
 import { PERMISSIONS_NOTES, recommendedPermissions } from "./permissions.ts";
 import { executableWarnings } from "./integrity.ts";
 import { formatRecover, recoverTask, worktreeHealth } from "./recover.ts";
-import { previewStatus, startPreview, stopPreview, tailLog } from "./preview.ts";
+import { previewStatus, startAutoPreview, startPreview, stopPreview, tailLog } from "./preview.ts";
 import { teamKey, TERMINAL_STATES, type Task, type TaskState } from "./types.ts";
 import { discover, formatReport } from "../scripts/setup-project.ts";
 import type { Store } from "./state.ts";
@@ -64,7 +66,9 @@ function statusText(store: Store, scope: string): string {
     if (t.pr?.lastError) out.push(`team${t.team} GitHub status is UNKNOWN (${t.pr.lastError}); publishing is blocked until it can be verified.`);
   }
   for (const t of tasks) if (t.state !== "QUEUED" && !existsSync(t.worktree)) out.push(`\nteam${t.team} WORKTREE MISSING (${t.worktree}). Committed work is safe on ${t.branch}. Run from the main checkout: esspi recover team${t.team} --dry-run`);
-  out.push(`\n(last monitor poll: ${s.monitor.lastTickAt ?? "never"})`);
+  out.push(`\n${monitorStatus(store).line} (last poll: ${s.monitor.lastTickAt ?? "never"})`);
+  const notes = unseenFor(s, "main");
+  if (notes.length) { out.push(`\nSince you last looked:\n${formatNotes(notes)}`); store.mutate((st) => markDelivered(st, "main", notes.map((n) => n.id))); }
   return out.join("\n");
 }
 
@@ -115,7 +119,7 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--after <team>] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs teamN | report teamN | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor | setup-check [--apply]\nAgent-only: plan-submit, verify-record, revisions-submit, report-prepare, advance, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--after <team>] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs teamN | report teamN | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | setup-check [--apply]\nAgent-only: plan-submit, verify-record, revisions-submit, report-prepare, advance, feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
@@ -142,6 +146,7 @@ export function main(argv: string[]): number {
         const after = (flag(args, "--after") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
         const team = args.shift() ?? "";
         const t = startTeam(store, { team, title: args.join(" "), remote, target, after });
+        ensureWatcher(store);                                                          // monitoring is automatic while a team is active
         if (t.state === "QUEUED") {
           print(json ? JSON.stringify(t, null, 2) : [`Team ${t.team} QUEUED task ${t.id}: ${t.title}`, `It waits for: ${(t.dependsOn ?? []).map((id) => { const d = store.read().tasks[id]; return d ? `team ${d.team} (${d.title})` : id; }).join(", ")}.`,
             "No worktree exists yet. When GitHub confirms the merge, the next status/monitor poll creates the worktree from the updated target and starts this team. Nothing for you to do now; check with: /esspi-ai-dev:coordinator all status"].join("\n"));
@@ -222,9 +227,11 @@ export function main(argv: string[]): number {
         if (sv === "stop") { print(stopPreview(store, scope).detail); return 0; }
         if (sv === "logs") { const t = previewStatus(store, scope)[0]; print(t ? tailLog(t.preview.log, 40) : "No preview."); return 0; }
         const wantFlags = ["--live", "--install", "--allow-shared-services", "--port"].filter((f) => args.includes(f));
-        consumeAuthorization(store, "preview", teamKey(scope), wantFlags);
+        const auto = has(args, "--auto");
+        if (auto && wantFlags.length) throw new EsspiError("BAD_INPUT", `--auto starts exactly the preview the approved plan showed; it cannot be combined with ${wantFlags.join(", ")}. Type the request yourself for those.`);
+        if (!auto) consumeAuthorization(store, "preview", teamKey(scope), wantFlags);
         const port = flag(args, "--port");
-        const r = startPreview(store, scope, { live: has(args, "--live"), install: has(args, "--install"), allowSharedServices: has(args, "--allow-shared-services"), port: port ? Number(port) : undefined });
+        const r = auto ? startAutoPreview(store, scope) : startPreview(store, scope, { live: has(args, "--live"), install: has(args, "--install"), allowSharedServices: has(args, "--allow-shared-services"), port: port ? Number(port) : undefined });
         print([...r.messages, r.reused ? "" : `Preview READY for team ${scope.replace(/^team/i, "")}: ${r.preview.url}`, r.reused ? `Preview: ${r.preview.url}` : "", `Showing: ${r.preview.mode === "live" ? "LIVE work in progress (UNVERIFIED, unstable)" : `verified code version ${shortHash(r.preview.codeId ?? "")}`} | command: ${r.preview.command} | log: ${r.preview.log}`, ...(r.preview.warnings ?? []).map((w) => `Warning: ${w}`), "A preview is for your own QA. It is not an approval and does not publish anything. Stop it with: /esspi-ai-dev:coordinator team" + scope.replace(/^team/i, "") + " preview stop"].filter(Boolean).join("\n"));
         return 0;
       }
@@ -252,7 +259,17 @@ export function main(argv: string[]): number {
       }
       case "publish": { const r = publish(store, args[0] ?? ""); print(`${r.created ? "Created" : "Updated"} PR #${r.pr.number}: ${r.pr.url}\nThis is NOT a merge. CI and human review happen in GitHub; a human merges.`); return 0; }
       case "pr-status": { tick(store, { force: true }); print(reportText(store, args[0] ?? "all")); return 0; }
-      case "monitor": { const r = tick(store, { force: has(args, "--force") }); print(r.ran ? `Poll done. ${r.changes.join("; ") || "No changes."}${r.offline ? " (offline: " + r.reason + ")" : ""}` : `Skipped: ${r.reason}`); return 0; }
+      case "feedback-route": {
+        const cls = args[1] as "minor" | "substantive" | "material";
+        if (!["minor", "substantive", "material"].includes(cls)) throw new EsspiError("BAD_INPUT", "Usage: esspi feedback-route team<N> minor|substantive|material");
+        const r = feedbackRoute(store, args[0] ?? "", cls); print(`Team ${teamKey(args[0] ?? "")}: ${r.state}. ${r.detail}`); return 0;
+      }
+      case "monitor": {
+        if (args[0] === "status") { print(monitorStatus(store).line); return 0; }
+        if (args[0] === "start") { print(ensureWatcher(store).line); return 0; }
+        if (args[0] === "stop") { print(stopWatcher(store)); return 0; }
+        if (args.includes("--daemon")) return runWatcher(store);
+        const r = tick(store, { force: has(args, "--force") }); print(r.ran ? `Poll done. ${r.changes.join("; ") || "No changes."}${r.offline ? " (offline: " + r.reason + ")" : ""}` : `Skipped: ${r.reason}`); return 0; }
       case "sync": {
         tick(store, { force: true });
         const scope = args[0] ?? "all"; const out = scopeTasks(store, scope).map((t) => { const r = syncTask(store, t.team); return `team${r.team}: ${r.result} — ${r.detail}`; });

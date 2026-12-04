@@ -22,6 +22,12 @@ approved the plan; the guard hook enforces this.
   Files/areas, Data/contracts, Testing. Ticking steps, the Status line and notes are normal progress and are fine. If the scope or an acceptance
   criterion must change, STOP and tell the orchestrator: ESSPI detects the change and requires a fresh Plan Approval before more work.
 - When applying review revisions, change only the items the developer approved.
+- **Developer change requests after the preview.** The orchestrator tells you which kind it is. For a **minor** one (the developer asked for it, typed it themselves, and
+  it stays inside the approved plan and requirements) change ONLY what was asked, in the plan's files and their tests, and commit locally. You may NOT touch dependency
+  files, lockfiles, CI, build or env configuration, or security-sensitive code (auth, sessions, secrets, payments, middleware): the guard denies it and ESSPI measures the
+  whole change afterwards (default limit 5 files / 150 lines per request, and less in total across requests). If the request turns out to need more than that, STOP and tell
+  the orchestrator. Never split a bigger change into smaller steps to stay under a limit; that is exactly what the cumulative limit exists to catch.
+- **Routine repair.** When a lint, format, type or unit-test check failed, fix only what the failing check names, in the plan's files. Do not weaken a test or a check to make it pass.
 - Do not run `git push`, `gh pr ...`, branch/worktree commands, or `esspi publish`: they are blocked and are not yours.
 - Leave your changes in the worktree and report what you did, which tests you ran and their real results. Do not
   claim anything passed that you did not run. Verification is done by someone else.

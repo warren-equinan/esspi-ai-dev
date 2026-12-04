@@ -9,12 +9,14 @@
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, closeSync, copyFileSync, existsSync, openSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { codeIdentity, git, headSha } from "./git.ts";
+import { changedFiles, codeIdentity, git, headSha } from "./git.ts";
+import { MANIFEST_RE } from "./minor.ts";
+import { taskPreviewAuth } from "./authorize.ts";
 import { ensureDir, sleepSync } from "./fsx.ts";
 import { isInside } from "./paths.ts";
 import type { Store } from "./state.ts";
 import { isTerminal } from "./workflow.ts";
-import { teamKey, type PreviewRecord, type Task } from "./types.ts";
+import { teamKey, type PlanPreview, type PreviewRecord, type Task } from "./types.ts";
 import { EsspiError, now, redact, run, shortHash } from "./util.ts";
 
 // ---- process helpers ---------------------------------------------------------------------------------
@@ -171,6 +173,65 @@ function installCommand(worktree: string): { cmd: string; args: string[] } {
   return { cmd: "npm", args: [existsSync(join(worktree, "package-lock.json")) ? "ci" : "install"] };
 }
 
+// ---- what a plan authorizes ------------------------------------------------------------------------------
+export const PREVIEW_BEGIN = "<!-- esspi:preview:begin -->";
+export const PREVIEW_END = "<!-- esspi:preview:end -->";
+const autoDisplay = (dev: DevCommand): string => `${dev.pm} ${dev.argv(0).map((a) => (a === "0" ? "<auto>" : a)).join(" ")}`;
+
+/** Worked out by ESSPI itself (not by the planning agent) when a plan is submitted, so the developer approves exactly what would run. */
+export function planPreview(store: Store, task: Task): PlanPreview {
+  const envFiles = store.config().previewEnvFiles;
+  const dev = detectDevCommand(task.worktree);
+  if (!dev.ok) return { command: null, install: "none", envFiles, note: dev.reason };
+  const ic = installCommand(task.worktree);
+  return { command: autoDisplay(dev), framework: dev.framework, install: "lockfile", envFiles, note: `dependencies, if missing in the worktree: ${ic.cmd} ${ic.args.join(" ")}` };
+}
+
+/** The block appended to the plan the developer reads and approves. It is part of the plan hash. */
+export function previewBlock(p: PlanPreview, auto: boolean): string {
+  const body = !p.command
+    ? [`No automatic preview: ${(p.note ?? "no dev command detected").replace(/\.$/, "")}. You can still ask for one yourself after verification.`]
+    : !auto
+      ? [`Automatic preview is switched off for this project (config autoPreview=false). A preview starts only when you type the request yourself.`]
+      : [
+        `Approving THIS plan also authorizes ESSPI to start a preview of the VERIFIED code, after independent verification passes, with no further request from you:`,
+        `- command: \`${p.command}\` in this team's worktree (framework: ${p.framework}); ESSPI picks a free port and binds 127.0.0.1 only`,
+        `- ${p.note ?? "no dependency installation"}; nothing else is installed`,
+        `- env files copied from the main checkout (never read or logged): ${p.envFiles.length ? p.envFiles.join(", ") : "none"}`,
+        `- it runs the project's own dev script with YOUR user access (ESSPI manages no sandbox), so it can run code this task wrote. Production-looking endpoints are refused.`,
+        `- it never uses --live or --allow-shared-services. If the dev command or dependency files change outside this plan, ESSPI asks you instead of starting it.`,
+        `To decline, revise the plan ("no automatic preview") or set autoPreview=false in the ESSPI config.`,
+      ];
+  return [PREVIEW_BEGIN, "## Local preview (authorized by approving this plan)", ...body, PREVIEW_END].join("\n");
+}
+
+/** Why the automatic preview may NOT start now even though the plan was approved (empty = fine). The plan showed one thing; make sure that is what would run. */
+export function autoPreviewProblems(store: Store, task: Task): string[] {
+  const planned = task.plan?.preview; const out: string[] = [];
+  if (!planned?.command) return ["the approved plan has no preview command"];
+  const planFiles = task.plan?.files ?? [];
+  const dev = detectDevCommand(task.worktree);
+  if (!dev.ok) out.push(`the dev command can no longer be detected (${dev.reason})`);
+  else if (autoDisplay(dev) !== planned.command && !planFiles.includes("package.json")) out.push(`the dev command is now \`${autoDisplay(dev)}\` instead of the planned \`${planned.command}\`, and package.json is not in the approved plan`);
+  const manifests = changedFiles(task.worktree, task.targetRef).filter((f) => MANIFEST_RE.test(f) && !planFiles.includes(f));
+  if (manifests.length) out.push(`dependency files changed outside the approved plan: ${manifests.join(", ")}`);
+  const cur = JSON.stringify([...store.config().previewEnvFiles].sort());
+  if (cur !== JSON.stringify([...planned.envFiles].sort())) out.push("the env files to copy differ from what the plan showed");
+  return out;
+}
+
+/** Start the VERIFIED preview on the authority of the approved plan. Nothing here widens what the plan showed. */
+export function startAutoPreview(store: Store, teamArg: string): StartResult {
+  if (!store.config().autoPreview) throw new EsspiError("AUTO_PREVIEW_OFF", "Automatic preview is switched off for this project (autoPreview=false). Start one yourself: /esspi-ai-dev:coordinator team" + teamKey(teamArg) + " preview");
+  const task = store.activeTask(store.read(), teamKey(teamArg));
+  const auth = taskPreviewAuth(store, task);                          // throws NEEDS_YOUR_REQUEST unless the plan was approved WITH a preview
+  const problems = autoPreviewProblems(store, task);
+  if (problems.length) throw new EsspiError("NEEDS_YOUR_REQUEST", `The automatic preview would not match what the plan showed (${problems.join("; ")}). Type the request yourself if you want it: /esspi-ai-dev:coordinator team${task.team} preview${auth.install ? " --install" : ""}`);
+  const r = startPreview(store, teamArg, { install: auth.install });  // verified mode only, localhost only, production-looking env refused
+  store.event("preview-auto", { task: task.id, port: r.preview.port, reused: r.reused });
+  return r;
+}
+
 // ---- lifecycle ---------------------------------------------------------------------------------------
 export interface StartOptions { live?: boolean; install?: boolean; allowSharedServices?: boolean; port?: number }
 export interface StartResult { preview: PreviewRecord; reused: boolean; messages: string[] }
@@ -286,9 +347,10 @@ export function startPreview(store: Store, teamArg: string, opts: StartOptions =
       if (x.id !== t.id && x.preview?.port && ["STARTING", "READY", "STALE"].includes(x.preview.state)) taken.add(x.preview.port);
     }
     let port = opts.port ?? 0;
+    if (!port && existing?.port && !taken.has(existing.port) && portFree(existing.port)) port = existing.port;   // keep the team's own port across refreshes whenever it is free
     if (opts.port) {
       if (taken.has(opts.port) || !portFree(opts.port)) throw new EsspiError("PORT_BUSY", `Port ${opts.port} is in use (ESSPI will not stop other processes). Choose another or omit --port.`);
-    } else {
+    } else if (!port) {
       for (let p = cfg.previewPortStart; p < cfg.previewPortStart + 200; p++) { if (!taken.has(p) && portFree(p)) { port = p; break; } }
       if (!port) throw new EsspiError("NO_PORT", `No free port found from ${cfg.previewPortStart}.`);
     }

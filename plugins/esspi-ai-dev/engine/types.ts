@@ -89,11 +89,18 @@ export interface Task {
   baseSha: string;
   createdAt: string;
   updatedAt: string;
-  plan?: { version: number; hash: string; file: string; submittedAt: string; files: string[]; specHash?: string; specContract?: { hash: string; names: string[]; unclassified: string[] } };
+  plan?: { version: number; hash: string; file: string; submittedAt: string; files: string[]; specHash?: string; specContract?: { hash: string; names: string[]; unclassified: string[] }; preview?: PlanPreview };
   planFeedback?: string;
-  revisions?: { version: number; hash: string; file: string; codeId: string; submittedAt: string };
+  revisions?: { version: number; hash: string; file: string; codeId: string; submittedAt: string; kind?: "conflict" };
   revisionFeedback?: string;
-  retries: number;
+  retries: number; // AUTONOMOUS repair cycles only; developer-requested feedback cycles are never counted here
+  feedback?: PreviewFeedback; // the developer's latest typed change request on a verified report (signed approval record), until routed
+  autoRevision?: AutoRevision; // set while a REVISING cycle is authorized WITHOUT Revision Approval (minor feedback or routine repair)
+  minor?: { baselineCodeId: string; files: string[]; spentLines: number }; // cumulative minor-change budget since the last human-approved baseline
+  feedbackCycles?: number;
+  revisionLog?: RevisionEntry[]; // append-only history of every revision cycle
+  verificationLog?: VerificationEntry[]; // append-only history of every recorded verification
+  clarification?: { at: string; reason: string }; // PR declined without feedback: waiting for the developer to say what to change
   verification?: { codeId: string; headSha: string; passed: boolean; requiredCount: number; at: string; checks: Check[]; findings: Finding[]; hash: string };
   report?: { uncovered?: string[]; file: string; title: string; bodyFile: string; codeId: string; headSha: string; targetSha: string; targetRef: string; hash: string; preparedAt: string };
   conflict?: { version: number; hash: string; file: string; targetSha: string; headSha: string; files: string[]; submittedAt: string };
@@ -101,6 +108,24 @@ export interface Task {
   pr?: PrRecord;
   preview?: PreviewRecord;
 }
+
+export interface PlanPreview {
+  command: string | null; // the exact dev command ESSPI would run, with the port left to ESSPI ("<auto>"); null = none detected
+  framework?: string;
+  install: "none" | "lockfile"; // what installing dependencies would run (never anything else)
+  envFiles: string[];
+  note?: string;
+}
+
+export interface PreviewFeedback { approvalId: string; text: string; reportHash: string; codeId: string; at: string; routed?: "minor" | "substantive" | "material" }
+export interface AutoRevision { kind: "feedback" | "routine"; baseCodeId: string; at: string; approvalId?: string }
+export interface RevisionEntry {
+  n: number; at: string; source: "feedback" | "routine" | "revisions" | "conflict"; class: "minor" | "routine" | "substantive" | "conflict";
+  feedback?: string; baseCodeId: string; codeId: string; files: string[]; lines: number;
+}
+export interface VerificationEntry { n: number; at: string; codeId: string; passed: boolean; requiredCount: number; findings: number; hash: string; file?: string }
+
+export interface Notification { id: string; at: string; team?: string; level: "info" | "warn"; text: string; delivered?: string[] }
 
 export interface TeamSlot { id: string; activeTaskId: string | null; lastTaskId?: string }
 
@@ -119,6 +144,8 @@ export interface RepoMeta {
 export interface Authorization {
   id: string; action: "preview" | "workspace" | "setup-apply"; scope: string; flags: string[];
   at: string; expiresAt: string; consumedAt?: string; sig: string;
+  /** Task-scoped authorization granted by approving a plan: bound to one task and one plan version, reusable until the plan changes or the task ends. */
+  taskId?: string; planHash?: string;
 }
 
 export interface State {
@@ -129,8 +156,11 @@ export interface State {
   tasks: Record<string, Task>;
   approvals: Approval[];
   authorizations?: Authorization[];
-  monitor: { lastTickAt?: string; nextTickAfter?: string; failures: number; targets: Record<string, string> };
+  monitor: { lastTickAt?: string; nextTickAfter?: string; failures: number; targets: Record<string, string>; watcher?: WatcherRecord };
+  notifications?: Notification[];
 }
+
+export interface WatcherRecord { pid: number; pidStart?: string; startedAt: string; heartbeatAt: string; intervalSeconds: number; stoppedAt?: string; note?: string }
 
 export interface Config {
   maxRepairAttempts: number;
@@ -145,6 +175,10 @@ export interface Config {
   specProgressSections: string[]; // extra Blueprint spec sections treated as progress bookkeeping (everything unknown counts as contract)
   protectedPaths: string[]; // extra credential locations agents may not read/search (relative to $HOME or absolute)
   previewEnvFiles: string[]; // developer-approved local env files copied (never read or logged) into a worktree for preview
+  autoPreview: boolean; // Plan Approval also authorizes the planned preview to start automatically after verification
+  monitorWatcher: boolean; // keep a background watcher running while teams are active
+  autoSyncOnMerge: boolean; // after a confirmed merge, merge the new target into teams that are idle at a safe checkpoint
+  minorChange: { maxFiles: number; maxLines: number; totalFiles: number; totalLines: number; excludePatterns: string[] };
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -160,6 +194,12 @@ export const DEFAULT_CONFIG: Config = {
   previewEnvFiles: [],
   specProgressSections: [],
   protectedPaths: [],
+  autoPreview: true,
+  monitorWatcher: true,
+  autoSyncOnMerge: true,
+  // Per-cycle limits, plus cumulative limits since the last human-approved baseline so a substantive change cannot be split into many small ones.
+  // These are only UPPER bounds: scope, security, dependency, spec and verification checks always apply as well.
+  minorChange: { maxFiles: 5, maxLines: 150, totalFiles: 10, totalLines: 300, excludePatterns: [] },
 };
 
 export const teamKey = (n: string | number): string => String(n).replace(/^team/i, "");

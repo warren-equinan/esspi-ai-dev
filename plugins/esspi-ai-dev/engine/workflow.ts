@@ -12,11 +12,11 @@ const T: Record<string, TaskState[]> = {
   PLANNING: ["WAITING_PLAN_APPROVAL"],
   WAITING_PLAN_APPROVAL: ["DEVELOPING", "PLANNING"],
   DEVELOPING: ["VERIFYING", "WAITING_PLAN_APPROVAL"],
-  VERIFYING: ["ADVANCED_REVIEW", "PROPOSING_REVISIONS", "PREPARING_FINAL_REPORT"],
+  VERIFYING: ["ADVANCED_REVIEW", "PROPOSING_REVISIONS", "PREPARING_FINAL_REPORT", "REVISING"],            // VERIFYING -> REVISING only for a routine repair (see the gate below)
   ADVANCED_REVIEW: ["PROPOSING_REVISIONS", "PREPARING_FINAL_REPORT"],
-  PROPOSING_REVISIONS: ["WAITING_REVISION_APPROVAL"],
+  PROPOSING_REVISIONS: ["WAITING_REVISION_APPROVAL", "REVISING", "PLANNING"],                              // REVISING: authorized-minor feedback only; PLANNING: a material change
   WAITING_REVISION_APPROVAL: ["REVISING", "PROPOSING_REVISIONS"],
-  REVISING: ["VERIFYING", "WAITING_PLAN_APPROVAL"],
+  REVISING: ["VERIFYING", "WAITING_PLAN_APPROVAL", "PROPOSING_REVISIONS", "PLANNING"],                      // the last two: a "minor" cycle turned out to need approval / a new plan
   PREPARING_FINAL_REPORT: ["WAITING_PR_CREATION_APPROVAL", "VERIFYING", "PROPOSING_REVISIONS", "ADVANCED_REVIEW"],
   WAITING_PR_CREATION_APPROVAL: ["PUBLISHING", "PROPOSING_REVISIONS", "VERIFYING", "PREPARING_FINAL_REPORT"],
   PUBLISHING: ["PR_CREATED", "WAITING_PR_CREATION_APPROVAL", "PREPARING_FINAL_REPORT"],
@@ -72,9 +72,13 @@ export function transition(s: State, task: Task, to: TaskState, opts: { store?: 
       throw new EsspiError("GATE_PLAN", "Implementation requires an approved plan for the exact current plan version.");
     }
   }
-  if (to === "REVISING") {
-    if (!task.revisions || !isApproved(s, task, "revisions", task.revisions.hash, opts.store)) {
-      throw new EsspiError("GATE_REVISIONS", "Applying review revisions requires approval of the exact current revision proposal.");
+  if (to === "REVISING" && from !== "REVISING") {
+    // Two ways in, and nothing else: the developer approved THIS revision proposal, or an authorized-minor cycle was opened (a signed typed
+    // feedback record or a bounded routine repair). A stale approval of an earlier proposal never counts (it must be the state we leave).
+    const byApproval = (from === "WAITING_REVISION_APPROVAL" || wasStopped) && !!task.revisions && isApproved(s, task, "revisions", task.revisions.hash, opts.store);
+    const byAuto = (from === "PROPOSING_REVISIONS" || from === "VERIFYING" || wasStopped) && !!task.autoRevision;
+    if (!byApproval && !byAuto) {
+      throw new EsspiError("GATE_REVISIONS", "Applying revisions requires approval of the exact current revision proposal (or a developer-typed minor change request / a bounded routine repair).");
     }
   }
   if (to === "PUBLISHING") {

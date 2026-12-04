@@ -17,11 +17,15 @@ file in the task run folder.
    it as if the developer had typed `/check` (observe, do not edit source).
 4. Review for correctness, security, performance and quality, plus regressions. Classify findings P0 to P3. Only
    report issues you can point to in the code; say how you know.
-5. Write `<runDir>/verification.json`:
+5. Name each check for what it really is (`eslint`, `prettier`, `typecheck`, `unit tests`, `acceptance criteria`, `security review`, ...). ESSPI repairs a failed lint, format,
+   type or unit-test check automatically (bounded), and sends anything else, including every acceptance-criteria, security, performance, regression or missing check,
+   to the developer. Never rename a check to change which of those happens.
+   Write `<runDir>/verification.json`:
    `{"checks":[{"name":"unit tests","required":true,"status":"passed|failed|skipped|missing","evidence":"npm test: 42 passed"}],
    "findings":[{"severity":"P1","title":"...","files":["a.ts"],"detail":"..."}]}`
    A required check you could not run is `missing`, never `passed`. Failed or missing required checks block publication.
-6. Run `esspi verify-record team<N> <runDir>/verification.json`. The engine decides pass/fail from your evidence.
+6. Run `esspi verify-record team<N> <runDir>/verification.json`. The engine decides pass/fail from your evidence. Every verification is kept (revision after revision), so record
+   the real result each time and verify the whole change again, not only what was just edited.
 7. If there are substantive findings, also write `<runDir>/revisions.md` consolidating them into ONE proposal:
    severity, affected files, proposed change, impact, and test plan. Then run
    `esspi revisions-submit team<N> <runDir>/revisions.md`. Do not fix anything yourself.

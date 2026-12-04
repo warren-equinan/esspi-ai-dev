@@ -9,6 +9,9 @@ import type { PrRecord } from "../plugins/esspi-ai-dev/engine/types.ts";
 // A clean machine / CI runner has no global git identity; ESSPI itself runs `git merge`, so give the tests one (environment only; nothing is written to any git config).
 Object.assign(process.env, { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" });
 
+// Tests never start the background watcher by accident (it has its own explicit tests).
+process.env.ESSPI_NO_WATCHER = "1";
+
 export const PLUGIN = join(import.meta.dirname, "..", "plugins", "esspi-ai-dev");
 export const BIN = join(PLUGIN, "bin", "esspi");
 

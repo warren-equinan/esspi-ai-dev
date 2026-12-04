@@ -2,7 +2,7 @@
 
 **Spec-driven development with Claude Code and AI Blueprint.**
 
-`0.1.0-beta.2` · Private Beta · GitHub
+`0.1.0-beta.3` · Private Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). It manages the development process, from feature planning and developer approval to implementation, verification, local preview and pull request creation.
 
@@ -28,10 +28,12 @@ It automates the **workflow**, not the decision to develop or publish unapproved
 | --- | --- |
 | Spec-driven development | Plan and approve the feature before implementation. Reuse AI Blueprint specifications and development practices. |
 | Parallel teams | Run independent features in separate Claude sessions, branches and Git worktrees. |
-| Developer approval gates | Approve plans, substantive revisions, conflict resolutions and PR creation. Merge manually in GitHub. |
+| Few, meaningful approvals | You decide at four points only: Plan Approval, Revision Approval (only for substantive changes), PR Creation Approval and the manual merge in GitHub. Everything between is automatic. |
 | Independent verification | Review implementation against the approved specification and run validation before publishing. |
 | GitHub integration | Track pull requests, detect merges and synchronize eligible branches safely. |
-| Local preview | Inspect verified features on separate local ports without switching branches. |
+| Automatic local preview | After verification the approved localhost preview starts by itself and its URL arrives with the final report. Each team keeps its own port. |
+| Feedback loop | Ask for changes after looking at the preview. Small ones are applied automatically; bigger ones come back for approval. Unlimited cycles. |
+| Automatic monitoring | A background monitor tracks CI, reviews and merges, notifies the other teams and synchronizes safe ones, with no slash command needed. |
 | VS Code workspace | Optionally view the main project and team worktrees in one multi-root workspace. |
 | Recovery | Inspect worktree health, recover committed work and restore archived runtime files. |
 | Metrics | Inspect actual task time, revision cycles, agent calls and available token totals. |
@@ -46,26 +48,30 @@ Parallel development may reduce elapsed time, but can increase total model usage
 
 ```mermaid
 flowchart TD
-    A[Assign feature to a team] --> B[Create isolated branch and worktree]
-    B --> C[AI Blueprint feature specification and plan]
-    C --> D{Developer Plan Approval}
+    A[Assign feature to a team] --> B[Isolated branch and worktree]
+    B --> C[AI Blueprint specification, plan and preview command]
+    C --> D{{"Developer: Plan Approval"}}
     D -->|Revise| C
-    D -->|Approve| E[Implement using TDD]
-    E --> F[Independent verification]
-    F --> G{Substantive revisions needed?}
-    G -->|Yes| H[Developer Revision Approval]
-    H -->|Approved fixes| E
-    G -->|No| I[Sync target branch and reverify if changed]
-    I --> J[Optional local preview and developer QA]
-    J --> K{PR Creation Approval}
-    K -->|Request changes| H
-    K -->|Approve| L[Push approved branch and open GitHub PR]
-    L --> M[GitHub CI and human review]
-    M --> N[Human approval and manual merge]
-    N --> O[Monitor merge and synchronize eligible teams]
+    D -->|Approve| E[Automatic: TDD, tests, independent verification, safe sync]
+    E --> F{Routine failure?}
+    F -->|Lint, format, type, unit| E
+    F -->|Substantive finding or conflict| G{{"Developer: Revision Approval"}}
+    G -->|Approved| E
+    F -->|Passed| H[Automatic: localhost preview, final report]
+    H --> I{{"Developer: PR Creation Approval, after looking at the preview"}}
+    I -->|Feedback| J{Classify the change}
+    J -->|Minor| E
+    J -->|Substantive| G
+    J -->|Material| C
+    I -->|Approve| K[Automatic: push, open GitHub PR, report URL]
+    K --> L[GitHub CI and human review, monitored in the background]
+    L --> M{{"Developer: manual merge in GitHub"}}
+    M --> N[Automatic: detect merge, notify and sync other teams]
     D -->|Reject| P[Stop safely]
-    K -->|Reject| P
+    I -->|Reject with no feedback| Q[Pause and ask what to change]
 ```
+
+**The four human stops** are Plan Approval, Revision Approval (only when a substantive change is needed), PR Creation Approval and the manual merge. There is no separate preview or QA approval: the preview is simply there when you review the final report.
 
 **PR Creation Approval is not Merge Approval.** The `approve pr` command only authorizes publishing the approved branch and opening a pull request. A human reviews and merges the PR in GitHub.
 
@@ -145,17 +151,19 @@ In VS Code Terminal 1, inside Claude Code:
 /esspi-ai-dev:team 1 "Develop the header"
 ```
 
-ESSPI claims the team, creates a branch and worktree, and prepares the feature plan.
+ESSPI claims the team, creates a branch and worktree, and prepares the feature plan. The plan includes a **Local preview** block (the exact dev command, how dependencies would be installed and which env files would be copied).
 
 ### 2. Approve the plan
 
-Review the specification and acceptance criteria. When satisfied:
+Review the specification, the acceptance criteria and the Local preview block. When satisfied:
 
 ```text
 /esspi-ai-dev:coordinator team1 approve plan
 ```
 
-Implementation and independent verification proceed through the team's workflow. Substantive revisions require developer approval when needed.
+Plan Approval also authorizes the preview shown in the plan to start by itself after verification. To decline that, ask for "no automatic preview" before approving.
+
+From here the team works without further commands: implementation with TDD, tests, independent verification (plus advanced review when risk warrants it), safe synchronization and routine repair of lint, format, type or unit-test failures. It stops for you only if a substantive revision or a merge conflict resolution needs your approval (`approve revisions`).
 
 ### 3. Start another independent feature (optional)
 
@@ -165,34 +173,31 @@ In VS Code Terminal 2, start a separate Claude session in the same project and a
 /esspi-ai-dev:team 2 "Develop the footer"
 ```
 
-Team 2 has its own plan, branch, worktree and approvals. One team can continue while another waits for approval, provided there is no blocking dependency.
+Team 2 has its own plan, branch, worktree, port and approvals. One team can continue while another waits for approval, provided there is no blocking dependency.
 
-### 4. Check progress and preview
+### 4. Review the preview and the report
+
+After verification you get one message with the **working localhost URL**, the final development report and the PR Creation Approval request. The URL is shown only after the server really answers. Open it and look at the feature. To check progress at any time:
 
 ```text
 /esspi-ai-dev:coordinator all status
-/esspi-ai-dev:coordinator team1 report
 ```
 
-When Team 1 has verified code, optionally start a local preview:
-
-```text
-/esspi-ai-dev:coordinator team1 preview
-```
-
-Open the localhost URL returned by ESSPI. Review the changes and request revisions if necessary.
-
-### 5. Approve PR creation
+### 5. Approve PR creation, or ask for changes
 
 ```text
 /esspi-ai-dev:coordinator team1 approve pr
+/esspi-ai-dev:coordinator team1 revise pr "make the logo link to the home page"
+/esspi-ai-dev:coordinator team1 reject pr
 ```
 
-This authorizes the push and PR creation only. For this Beta, first exercise publishing on a disposable private repository; real GitHub publishing was not validated in the supplied release report.
+`approve pr` authorizes the push and PR creation only; ESSPI then pushes, opens the PR and reports the real URL. For this Beta, first exercise publishing on a disposable private repository.
+
+`revise pr "..."` sends your words to the Development Agent and starts another cycle. Minor changes inside the approved plan are made and verified automatically, the preview is refreshed on the same port, and you get an updated URL, a summary of the revisions and a fresh PR request. Substantive changes are proposed first for Revision Approval; changes to the original requirements go back to Plan Approval. There is no limit on the number of cycles. `reject pr` with no feedback pauses the task and asks what to change.
 
 ### 6. Review and merge in GitHub
 
-Review CI and required approvals, then manually merge the PR in GitHub. ESSPI monitors merge status and can synchronize remaining eligible teams.
+Review CI and required approvals, then manually merge the PR in GitHub. ESSPI never merges. It watches CI, reviews and the merge in the background, tells your other teams and synchronizes the ones that are safe to update.
 
 ## Command reference
 
@@ -236,17 +241,25 @@ To queue a dependent feature, ask the orchestrator to use `--after team1`. The d
 ```text
 /esspi-ai-dev:coordinator team1 approve plan
 /esspi-ai-dev:coordinator team1 approve revisions
-/esspi-ai-dev:coordinator team1 approve conflicts
 /esspi-ai-dev:coordinator team1 approve pr
+/esspi-ai-dev:coordinator team1 revise pr "what to change"
 /esspi-ai-dev:coordinator team1 reject pr
 ```
 
 | Approval target | Meaning |
 | --- | --- |
 | `plan` | Authorize implementation of the approved specification. |
-| `revisions` | Authorize substantive proposed fixes, when required. |
-| `conflicts` | Authorize proposed substantive conflict resolutions, when required. |
-| `pr` | Authorize pushing the approved code and creating or updating its PR. |
+| `revisions` | Authorize substantive proposed fixes, including merge conflict resolutions, when required. (`approve conflicts` still works and means the same.) |
+| `pr` | Authorize pushing the approved code and creating or updating its PR. Never a merge. |
+
+**What needs Revision Approval, and what does not.** A change you ask for after the preview, and a routine repair of a failed lint, format, type or unit check, are authorized work when they are small and inside the approved plan; they need no Revision Approval. ESSPI enforces the bounds itself, whatever the model says:
+
+- only files in the plan, in the branch's existing footprint, or test files;
+- never dependency manifests or lockfiles, CI, config or env files, or security-sensitive code (auth, sessions, secrets, payments, middleware and similar);
+- at most 5 files and 150 changed lines per cycle, and 10 files and 300 lines in total since your last approval, so a substantive change cannot be split into small ones to avoid approval;
+- no change to the approved spec contract. Material changes to the requirements return to Plan Approval.
+
+The limits are configurable (`minorChange` in the ESSPI config) but they are only upper bounds: they never override the scope, security, functionality or acceptance-criteria checks. An over-limit cycle is escalated to Revision Approval with the exact code.
 
 The coordinator also supports revision requests with feedback and rejection for these approval stages. Follow the pending decision's instructions for the exact revision syntax. Approval for one team does not authorize another team's work.
 
@@ -272,9 +285,35 @@ Cancel retains the branch and worktree. It does not discard edits.
 - `all sync` requests safe synchronization for eligible active teams.
 - `team1 sync` requests synchronization for one team.
 
-Git synchronization is different from workspace synchronization. Work should be preserved at safe checkpoints, and changed code must be reverified as required.
+Git synchronization is different from workspace synchronization. Work is preserved at safe checkpoints, and changed code is reverified as required. These commands are for you to force a check; during normal operation ESSPI synchronizes by itself: teams are synchronized before verification and before the final report, and when another team's PR merges, ESSPI notifies the other teams and merges the target branch into the ones that are idle (waiting for plan approval, with a clean worktree). A conflict is never resolved automatically: it is proposed as a revision and needs `approve revisions`.
+
+### Branch monitoring (automatic)
+
+A small background monitor starts by itself when a team starts or a session opens. It follows CI, reviews and merges for every active PR, notifies the affected teams ("Since you last looked: ...") and synchronizes safe ones. You do not type anything for this. `status` always says whether it is running:
+
+```text
+/esspi-ai-dev:coordinator all status
+```
+
+If monitoring is **INACTIVE** the status line says why (disabled, not running, stopped, or GitHub unreachable). To manage it explicitly:
+
+```text
+/esspi-ai-dev:coordinator monitor status
+/esspi-ai-dev:coordinator monitor start
+/esspi-ai-dev:coordinator monitor stop
+```
+
+Limit: a Claude session that is sitting idle cannot be woken by ESSPI. Idle teams are synchronized and notified, and every team's orchestrator re-synchronizes at its next checkpoint.
 
 ### Local preview
+
+The preview starts **automatically** after verification; you do not type a command. It is controlled by Plan Approval:
+
+- the plan shows the exact dev command, how dependencies would be installed and which env files would be copied;
+- `approve plan` records a task-scoped authorization for exactly that plan version. It does not authorize anything else;
+- ESSPI refuses to start it by itself if the dev command changed, dependency files changed outside the plan, or the env files differ from what the plan showed. It then explains why and prints the manual fallback; it never blocks the PR request;
+- each team has its own port (a team keeps its port across refreshes when it is free), and the URL is printed only after the server answers;
+- the authorization is used only for `preview start teamN --auto`. `--live`, `--install`, `--allow-shared-services` and `--port` still need a request you type.
 
 ```text
 /esspi-ai-dev:coordinator team1 preview
@@ -282,7 +321,7 @@ Git synchronization is different from workspace synchronization. Work should be 
 /esspi-ai-dev:coordinator team1 preview stop
 ```
 
-Supported preview frameworks: Next.js and Vite. ESSPI allocates a free localhost port for each preview. Preview is optional and is not an additional approval gate. The developer authorizes starting the preview, which runs the project's own dev command with your own access.
+The typed `preview` command remains available for a manual start or for options the plan did not cover. Supported preview frameworks: Next.js and Vite. Automatic preview is on by default (`autoPreview` in the ESSPI config). A preview runs the project's own dev command, which may be code an agent wrote, with your own access: read the plan's preview block and the diff.
 
 ### VS Code multi-root workspace (optional)
 
@@ -336,15 +375,16 @@ Git worktrees give every team its own branch, files and runtime folder. That is 
 **What ESSPI does**
 
 - Guard hooks refuse direct tool and shell actions that touch another team's worktree, the original checkout, ESSPI's private state or common credential folders, and refuse publishing commands outside the approval flow.
-- Approvals (plan, revisions, PR creation, conflicts) are recorded only from messages you type yourself, bound to the exact content, and invalidated when it changes. Agents cannot approve for you, and ESSPI never merges.
-- Starting a preview, opening or changing the workspace view, and applying setup need a request you typed. The signed request is single-use and limited to the action, team and flags you typed; it expires after 10 minutes (60 for setup).
+- Approvals (plan, revisions, PR creation) are recorded only from messages you type yourself, bound to the exact content, and invalidated when it changes. Agents cannot approve for you, and ESSPI never merges.
+- Opening or changing the workspace view, applying setup and any preview beyond the plan need a request you typed. The signed request is single-use and limited to the action, team and flags you typed; it expires after 10 minutes (60 for setup). The one exception is the automatic preview, which uses the authorization recorded by your Plan Approval for that exact plan and nothing else.
+- Minor changes are bounded by the engine (paths, files, lines, cumulative budget), not by the model's own judgement; see [Approvals and revisions](#approvals-and-revisions).
 - ESSPI's own Git calls run with Git hooks disabled, files that agents name to `esspi` are read only from that team's folders, and `esspi doctor` warns if `esspi` does not come from a trusted location.
 - `esspi permissions` prints recommended Claude Code deny rules (credentials, ESSPI state, publishing commands). It prints only; you decide what to adopt.
 
 **What ESSPI does not do**
 
 - Shells, Node and Python scripts, project scripts and dev servers run with your own operating-system access. They can read or write outside a worktree, reach the network and use credentials your account can use. The guard cannot see commands that a script builds at runtime.
-- A preview runs the project's own dev command, which may be code an agent wrote. Read the diff before you authorize it.
+- A preview runs the project's own dev command, which may be code an agent wrote. Approving a plan authorizes the preview shown in it, so read the Local preview block and the planned files before you approve.
 - Same-user signed files and hooks are best-effort protection, not a guarantee against a process that can tamper with local files.
 
 **Claude Code's own sandbox is your choice.** ESSPI never reads, enables, disables or changes it. If you use it, your policy applies to ESSPI's sessions too; allow `esspi *` to reach its state folder (otherwise ESSPI stops with a "state missing" error rather than starting from an empty state) and allow localhost binding for previews.
@@ -406,6 +446,9 @@ Known limits of this release:
 - Actual PR publishing against GitHub has not yet been tested; the publishing path was tested with a fake provider and stub `gh`.
 - Authenticated Storyblok operations have not been tested.
 - Native Windows and macOS have not been validated. Ubuntu 24.04 on WSL2 is the tested environment.
+- Beta.3's feedback loop, automatic preview and background monitor are covered by automated tests (fake provider, stub `gh`, local Git); they have **not** yet been exercised in a live multi-session Claude run.
+- The monitor cannot wake an idle Claude session: idle teams are notified and (when safe) synchronized, and each orchestrator re-synchronizes at its next checkpoint. `status` says plainly when monitoring is inactive.
+- The minor-change classification is the model's, but its bounds (paths, 5 files / 150 lines per cycle, 10 files / 300 lines cumulative, no manifests, config, CI or security-sensitive files) are enforced by ESSPI. They are limits, not a proof that a change is minor.
 - ESSPI does not manage an OS sandbox: shells, scripts and authorized previews run with your own access. See [Isolation and security](#isolation-and-security).
 - Live agent/skill behavior is not fully verified, and there are no real cost or token benchmark results.
 - GitHub is the only supported remote publishing host; unsupported hosts may still perform local work but cannot publish remotely through ESSPI.
@@ -468,12 +511,13 @@ npm run validate
 npm run check:types
 ```
 
-Development dependencies are for tooling only. The supplied release report records 168 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
+Development dependencies are for tooling only. The release report records 195 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
 
 ### Technical documentation
 
 | Document | Description |
 | --- | --- |
+| [Master prompt](docs/MASTER-PROMPT.md) | The product specification the plugin implements |
 | [Architecture](docs/ARCHITECTURE.md) | System design and responsibilities |
 | [Release readiness](docs/RELEASE-READINESS.md) | Release checks and open blockers |
 | [Publishing](docs/PUBLISHING.md) | Distribution and live-validation checklist |
@@ -483,4 +527,4 @@ Development dependencies are for tooling only. The supplied release report recor
 | [Benchmarks](bench/README.md) | Measurement tooling and methodology |
 | [Changelog](CHANGELOG.md) | Release history |
 
-The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.2`. Confirm the current repository publication status and manifest version before distribution.
+The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.3`. Confirm the current repository publication status and manifest version before distribution.

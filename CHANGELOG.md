@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.0-beta.3: private Beta (not yet committed, pushed or released)
+
+A simplified human-in-the-loop workflow. The developer now decides at four points only: **Plan Approval**, **Revision Approval** (only for substantive changes), **PR Creation Approval** and the manual PR merge. Native Claude Code permissions and organizational controls are untouched.
+
+### Added
+- **Automatic local preview.** `plan-submit` appends a "Local preview" block (dev command, install policy, env files) to the plan, so it is covered by the plan hash. `approve plan` records a task-scoped authorization for exactly that plan version; after verification the orchestrator runs `esspi preview start teamN --auto`, which prints the URL only after the server answers. It refuses (and says why) when the dev command, dependency files or env files differ from the plan. `--auto` cannot be combined with `--live`, `--install`, `--allow-shared-services` or `--port`; the typed one-shot preview request is unchanged. Each team keeps its own port, and a refresh keeps the same port when free. Turn off with config `autoPreview: false` or by asking for "no automatic preview" at plan time.
+- **Post-preview feedback loop.** `revise pr "..."` (or `reject pr "text"`) is forwarded to the Development Agent and routed with `esspi feedback-route teamN minor|substantive|material`. Minor, plan-bounded changes are authorized work with no Revision Approval; substantive ones go to Revision Approval; changes to the original requirements return to Plan Approval. Feedback cycles are unlimited; autonomous repair attempts stay bounded. `reject pr` with no feedback pauses and asks. Each cycle invalidates the earlier PR approval.
+- **Engine-enforced minor-change bounds** (`engine/minor.ts`): allowed paths only (plan files, the branch footprint, tests); never manifests, lockfiles, CI, config, env or security-sensitive paths; 5 files / 150 lines per cycle and 10 files / 300 lines cumulative since the last human-approved baseline, so substantive work cannot be split to avoid approval; no spec-contract change. Configurable (`minorChange`) but only as upper bounds. Over-limit cycles escalate to Revision Approval with the exact code.
+- **Routine repair.** A failed lint, format, type or unit-test check with no substantive finding is repaired automatically within the same bounds and the bounded repair budget, then verified again from scratch.
+- **Revision history.** Append-only `revisionLog` and `verificationLog` (each verification archived as `verification.N.json`), shown in the final report.
+- **Automatic branch monitoring.** A background `esspi monitor --daemon` (one per repo) starts with `start`, SessionStart and ordinary prompts, tracks CI, reviews and merges, notifies the other teams and synchronizes the safe ones (waiting for plan approval, clean worktree). Others synchronize at their orchestrator's next checkpoint. `esspi status` and SessionStart say plainly when monitoring is INACTIVE and why. New `esspi monitor status|start|stop`; knobs `ESSPI_NO_WATCHER`, `ESSPI_WATCH_INTERVAL_MS`, `ESSPI_WATCH_MAX_MINUTES`; config `monitorWatcher`, `autoSyncOnMerge`. Notifications ("Since you last looked") are delivered once per team.
+- `docs/MASTER-PROMPT.md`: the product specification, updated for Beta.2 and Beta.3.
+
+### Changed
+- **Conflict resolutions are decided as revisions** (`approve revisions`); the legacy `approve conflicts` still works and means the same. A clean sync never needs a decision.
+- The PR approval hash now also covers the plan hash. A rejected PR without feedback no longer changes the workflow state.
+- The team and coordinator skills and the planning, development and verification agents describe the new lifecycle. No agent was added.
+
+### Kept
+- Independent worktrees, localhost previews, team sessions, all other slash commands, the guard hooks, signed single-use approvals, spec contract and code identity, recovery and the Workspace Manager. ESSPI still never merges.
+
+### Not verified
+- No live multi-session run of the Beta.3 flow has been done; verification is the automated suite (195 tests) with a fake provider and stub `gh`.
+
 ## 0.1.0-beta.2: private Beta (not yet committed, pushed or released)
 
 ### Removed (breaking)

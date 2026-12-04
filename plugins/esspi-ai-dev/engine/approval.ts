@@ -43,6 +43,12 @@ function sigOk(store: Store, a: Approval): boolean {
   return got.length === expect.length && timingSafeEqual(got, expect);
 }
 
+/** True when `id` is a genuine, untampered, developer-typed decision record for this task. Used to authorize a minor cycle from the developer's own feedback. */
+export function genuineDecision(store: Store, s: State, taskId: string, id: string): Approval | undefined {
+  const a = s.approvals.find((x) => x.id === id && x.taskId === taskId);
+  return a && sigOk(store, a) ? a : undefined;
+}
+
 /** The hash of what is currently awaiting a decision of this type, or undefined if nothing is. */
 export function subjectHash(task: Task, type: ApprovalType): string | undefined {
   switch (type) {
@@ -84,6 +90,8 @@ export function recordDecision(
     const slot = s.teams[args.team];
     const task = slot?.activeTaskId ? s.tasks[slot.activeTaskId] : undefined;
     if (!task) return { ok: false, message: `Team ${args.team} has no active task.` };
+    // A conflict resolution is decided as a REVISION proposal. The old `... conflicts` wording still works and is mapped onto it.
+    if (args.type === "conflicts" && task.state === "WAITING_REVISION_APPROVAL" && task.revisions?.kind === "conflict") args = { ...args, type: "revisions" };
     if (!AWAITING[args.type](task)) {
       return { ok: false, message: `Team ${args.team} is not waiting for a ${args.type} decision (state: ${task.state}, sync: ${task.sync.state}).`, task };
     }
@@ -97,14 +105,16 @@ export function recordDecision(
       id: newId("A"), taskId: task.id, team: args.team, type: args.type, decision: args.decision,
       hash, feedback: args.feedback, approver: args.approver ?? process.env.USER ?? "developer", at: now(),
     };
-    s.approvals.push({ ...rec, sig: sign(store, rec) });
-    applyConsequence(s, store, task, args.type, args.decision, args.feedback);
+    const signed = { ...rec, sig: sign(store, rec) };
+    s.approvals.push(signed);
+    applyConsequence(s, store, task, args.type, args.decision, args.feedback, signed);
     store.event("approval", { task: task.id, team: args.team, type: args.type, decision: args.decision, hash: shortHash(hash) });
-    return { ok: true, message: `${args.decision.toUpperCase()} recorded for team ${args.team} ${args.type} (version ${shortHash(hash)}). Task state: ${task.state}.`, task };
+    const note = task.clarification && args.type === "pr" ? " The PR was NOT approved: ask the developer what to change (or to cancel) before doing anything else." : "";
+    return { ok: true, message: `${args.decision.toUpperCase()} recorded for team ${args.team} ${args.type} (version ${shortHash(hash)}). Task state: ${task.state}.${note}`, task };
   });
 }
 
-function applyConsequence(s: State, store: Store, task: Task, type: ApprovalType, decision: Decision, feedback?: string): void {
+function applyConsequence(s: State, store: Store, task: Task, type: ApprovalType, decision: Decision, feedback: string | undefined, rec: Approval): void {
   const go = (to: TaskState): void => transition(s, task, to, { store });
   const block = (resumeTo: TaskState, why: string): void => {
     markState(task, "BLOCKED");
@@ -116,13 +126,22 @@ function applyConsequence(s: State, store: Store, task: Task, type: ApprovalType
     else if (decision === "revise") { task.planFeedback = feedback; go("PLANNING"); }
     else { markState(task, "CANCELLED"); task.blockedReason = "plan rejected"; releaseSlot(s, task); }
   } else if (type === "revisions") {
-    if (decision === "approve") go("REVISING");
-    else if (decision === "revise") { task.revisionFeedback = feedback; go("PROPOSING_REVISIONS"); }
-    else block("PROPOSING_REVISIONS", "revisions rejected; required issues remain unresolved and block publication");
+    const conflict = task.revisions?.kind === "conflict";
+    if (decision === "approve") { if (conflict) task.sync.state = "SYNCING"; go("REVISING"); }
+    else if (decision === "revise") { task.revisionFeedback = feedback; if (conflict) task.sync.state = "CONFLICT"; go("PROPOSING_REVISIONS"); }
+    else { if (conflict) task.sync.state = "BLOCKED"; block("PROPOSING_REVISIONS", conflict ? "conflict resolution rejected; the branch stays unsynchronized and cannot be published" : "revisions rejected; required issues remain unresolved and block publication"); }
   } else if (type === "pr") {
+    task.clarification = undefined;
     if (decision === "approve") go("PUBLISHING");
-    else if (decision === "revise") { task.revisionFeedback = feedback; go("PROPOSING_REVISIONS"); }
-    else block("PROPOSING_REVISIONS", "PR creation rejected; nothing was pushed");
+    else if (decision === "revise" || (decision === "reject" && feedback)) {
+      // The developer's own typed change request. It stays PROPOSING_REVISIONS (the strict path) until the orchestrator routes it with
+      // `esspi feedback-route`; only that command can open a minor cycle, and only from this signed record.
+      task.revisionFeedback = feedback;
+      task.feedback = { approvalId: rec.id, text: feedback!, reportHash: rec.hash, codeId: task.report?.codeId ?? "", at: rec.at };
+      go("PROPOSING_REVISIONS");
+    } else {
+      task.clarification = { at: rec.at, reason: "You declined the PR without saying what to change." };   // pause: nothing pushed, state unchanged, ask for clarification
+    }
   } else {
     // conflicts
     if (decision === "approve") task.sync.state = "SYNCING";

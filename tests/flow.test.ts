@@ -106,7 +106,7 @@ test("bounded retries: after the limit the task FAILS and stops, preserving work
   const { store, t } = boot();
   plan(store, t); build(store, t);
   for (let i = 0; i < 3; i++) {
-    verifyRecord(store, "1", { checks: [{ name: "unit", required: true, status: "failed" }], findings: [] });
+    verifyRecord(store, "1", { checks: [{ name: "acceptance criteria", required: true, status: "failed" }], findings: [] });   // not a routine check: always needs the developer
     writeFileSync(join(t.runDir, "rev.md"), `# Revisions ${i}\nFix failing unit test number ${i} in header.`);
     revisionsSubmit(store, "1", join(t.runDir, "rev.md"));
     recordDecision(store, { team: "1", type: "revisions", decision: "approve" });
@@ -139,7 +139,7 @@ test("approval goes stale when CODE changes after approval (even a local commit)
   assert.equal(sh(f.work, "ls-remote", "--heads", "origin", t.branch), "");
 });
 
-test("reject pr: nothing is pushed, task BLOCKED; revise pr returns to the revision loop and approvals are invalidated", () => {
+test("reject pr with no feedback pauses for clarification; revise pr returns to the revision loop and approvals are invalidated", () => {
   const { f, store, t } = boot();
   toApproval(store, t);
   recordDecision(store, { team: "1", type: "pr", decision: "revise", feedback: "Fix mobile header layout" });
@@ -148,9 +148,15 @@ test("reject pr: nothing is pushed, task BLOCKED; revise pr returns to the revis
   assert.equal(sh(f.work, "ls-remote", "--heads", "origin", t.branch), "");
   const b = boot("2");
   toApproval(b.store, b.t);
-  recordDecision(b.store, { team: "2", type: "pr", decision: "reject" });
-  assert.equal(b.store.task(b.t.id).state, "BLOCKED");
-  assert.throws(() => publish(b.store, "2"), /Approval/i);
+  const r = recordDecision(b.store, { team: "2", type: "pr", decision: "reject" });
+  assert.ok(r.ok);
+  assert.equal(b.store.task(b.t.id).state, "WAITING_PR_CREATION_APPROVAL");               // nothing moved, nothing pushed
+  assert.match(b.store.task(b.t.id).clarification?.reason ?? "", /without saying what to change/);
+  assert.match(r.message, /ask the developer what to change/);
+  assert.throws(() => publish(b.store, "2"), /Approval|approval/i);
+  assert.ok(recordDecision(b.store, { team: "2", type: "pr", decision: "revise", feedback: "Make the title bold" }).ok);   // the answer clears the clarification
+  assert.equal(b.store.task(b.t.id).clarification, undefined);
+  assert.equal(b.store.task(b.t.id).state, "PROPOSING_REVISIONS");
 });
 
 test("publish fails closed when GitHub auth is gone or the remote cannot be reached; no push happens", () => {

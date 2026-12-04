@@ -3,11 +3,14 @@
 // Approvals are recorded here and ONLY here, from text the human typed. Hooks do not fire for
 // agent-generated tool calls as "user prompts", so an agent cannot approve on a developer's behalf.
 import { recordDecision } from "./approval.ts";
-import { recordAuthorization, ttlMinutes } from "./authorize.ts";
+import { recordAuthorization, recordTaskPreviewAuth, ttlMinutes } from "./authorize.ts";
 import { describePending } from "./coordinator.ts";
 import { resolveRepo } from "./paths.ts";
 import { Store } from "./state.ts";
 import { tick } from "./monitor.ts";
+import { ensureWatcher } from "./watcher.ts";
+import { formatNotes, markDelivered, notify, unseenFor } from "./notify.ts";
+import { isInside } from "./paths.ts";
 import { isTerminal } from "./workflow.ts";
 import type { ApprovalType, Decision } from "./types.ts";
 import { existsSync } from "node:fs";
@@ -41,7 +44,7 @@ export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: 
     }
   }
   const m = RE.exec(first);
-  if (!m) return {};
+  if (!m) return ambient(input.cwd ?? process.cwd());
   const [, team, decision, type, restRaw] = m as unknown as [string, string, string, string, string];
   let store: Store;
   try {
@@ -62,9 +65,17 @@ export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: 
       team, type: type.toLowerCase() as ApprovalType, decision: decision.toLowerCase() as Decision,
       feedback: feedback || undefined, expectHash,
     });
+    let next = "";
+    if (r.ok && type.toLowerCase() === "plan" && decision.toLowerCase() === "approve") {
+      const a = recordTaskPreviewAuth(store, team);
+      next = a ? " This approval also authorized the 'Local preview' shown in the plan: start it yourself with 'esspi preview start team" + team + " --auto' after verification passes." : "";
+    }
+    if (r.ok && type.toLowerCase() === "pr" && (decision.toLowerCase() === "revise" || (decision.toLowerCase() === "reject" && feedback))) {
+      next = ` Classify the request and route it: 'esspi feedback-route team${team} minor' (small, inside the approved plan's files and requirements; applied without Revision Approval), '... substantive' (a bigger technical change; needs the developer's Revision Approval), or '... material' (it changes the requirements or acceptance criteria; back to planning for a fresh Plan Approval). When unsure, choose the stricter route. Never split a substantive change into small ones.`;
+    }
     return {
       additionalContext: r.ok
-        ? `[esspi] DEVELOPER DECISION RECORDED (typed by the developer, verified by the approvals hook): ${r.message}${feedback ? ` Feedback: ${feedback}` : ""} Continue the workflow for team ${team}; do not ask for this decision again.`
+        ? `[esspi] DEVELOPER DECISION RECORDED (typed by the developer, verified by the approvals hook): ${r.message}${feedback ? ` Feedback: ${feedback}` : ""} Continue the workflow for team ${team}; do not ask for this decision again.${next}`
         : `[esspi] Decision NOT recorded: ${r.message} Tell the developer exactly this; do not proceed as if it were approved.`,
     };
   } catch (e) {
@@ -91,8 +102,32 @@ export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
       const p = describePending(task);
       lines.push(`team ${task.team} [${task.state}] ${task.title}${p ? ` — ${p.what}` : ""}${task.sync.state === "STALE" ? " — target branch moved (sync stale)" : ""}`);
     }
+    if (lines.length) { const st = ensureWatcher(store); lines.push(st.line); }
+    const amb = ambient(input.cwd ?? process.cwd()).additionalContext;
+    if (amb) lines.push(amb);
   } catch (e) {
     lines.push(`state problem (failing closed): ${(e as Error).message}`);
   }
   return lines.length ? { additionalContext: `[esspi] Active teams in this repository:\n${lines.join("\n")}` } : {};
+}
+
+/**
+ * Every ordinary message in a repository with active teams: make sure monitoring is running, say so plainly when it is NOT, and hand over notifications this reader
+ * has not seen (a merged PR, an automatic sync, a conflict). A session in a team's worktree hears about its own team; the developer's own checkout hears about all.
+ */
+export function ambient(cwd: string): PromptHookResult {
+  try {
+    const store = new Store(resolveRepo(cwd));
+    if (!existsSync(store.stateFile)) return {};
+    const s0 = store.read();
+    if (!Object.values(s0.tasks).some((t) => !isTerminal(t.state))) return {};
+    const st = ensureWatcher(store);
+    if (!st.active) store.mutate((s) => notify(s, { level: "warn", text: st.line }));
+    const mine = Object.values(s0.tasks).find((t) => !isTerminal(t.state) && isInside(cwd, t.worktree));
+    const who = mine ? mine.team : "main";
+    const notes = unseenFor(store.read(), who);
+    if (!notes.length) return {};
+    store.mutate((s) => markDelivered(s, who, notes.map((n) => n.id)));
+    return { additionalContext: `[esspi] Since you last looked:\n${formatNotes(notes)}` };
+  } catch { return {}; }
 }

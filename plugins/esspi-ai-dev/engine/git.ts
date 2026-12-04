@@ -111,8 +111,9 @@ export function mergeTargetInto(worktree: string, targetSha: string): { ok: bool
 }
 
 /** Exact identity of what would be published: head commit, target, and PR metadata. */
-export function prHash(parts: { codeId: string; headSha: string; targetSha: string; targetRef: string; branch: string; title: string; body: string; remoteId: string }): string {
-  return sha256(JSON.stringify([parts.remoteId, parts.branch, parts.codeId, parts.headSha, parts.targetRef, parts.targetSha, parts.title, parts.body]));
+export function prHash(parts: { codeId: string; headSha: string; targetSha: string; targetRef: string; branch: string; title: string; body: string; remoteId: string; planHash?: string }): string {
+  // planHash binds the approval to the approved plan AND Blueprint spec contract (both are in the plan hash): changing either invalidates a PR approval.
+  return sha256(JSON.stringify([parts.remoteId, parts.branch, parts.codeId, parts.headSha, parts.targetRef, parts.targetSha, parts.title, parts.body, parts.planHash ?? ""]));
 }
 
 export function diffStat(worktree: string, base: string): string {
@@ -174,4 +175,22 @@ export function isAncestor(cwd: string, ancestor: string, descendant: string): b
 export function hasConflictMarkers(worktree: string): boolean {
   const r = git(worktree, ["grep", "-n", "-E", "^(<<<<<<<|>>>>>>>) ", "--", ".", ":(exclude)blueprint"]);
   return r.code === 0 && r.out.trim() !== "";
+}
+
+/** Files and changed lines between two trees (or commits/trees mixed). Used to measure a revision cycle against its baseline. */
+export function treeDiff(worktree: string, a: string, b: string): { files: string[]; lines: number } {
+  const r = git(worktree, ["diff", "--numstat", "--no-renames", a, b]);
+  if (r.code !== 0) throw new EsspiError("GIT_FAILED", `cannot measure the change: ${r.err.trim()}`);
+  const files: string[] = []; let lines = 0;
+  for (const row of r.out.split("\n").filter(Boolean)) {
+    const [add, del, ...rest] = row.split("\t");
+    files.push(rest.join("\t"));
+    lines += (add === "-" ? 0 : Number(add)) + (del === "-" ? 0 : Number(del));   // binary files count as touched but have no line count
+  }
+  return { files, lines };
+}
+
+/** Files the branch already changes versus its target at the given tree (the footprint the approved work has). */
+export function footprint(worktree: string, targetRef: string, tree: string): string[] {
+  return git(worktree, ["diff", "--name-only", "--no-renames", targetRef, tree]).out.split("\n").map((s) => s.trim()).filter(Boolean);
 }

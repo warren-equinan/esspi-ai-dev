@@ -1,7 +1,7 @@
 {
   "name": "esspi-ai-dev",
   "displayName": "ESSPI AI-Dev",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "description": "Lightweight coordination of parallel AI dev teams on AI Blueprint: per-task worktrees, mandatory plan / PR-creation / merge gates, independent verification, GitHub PR monitoring and safe branch sync.",
   "author": {
     "name": "ESSPI"

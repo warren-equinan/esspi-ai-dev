@@ -3,7 +3,8 @@
 // daemon is required; after downtime the next tick reconciles everything missed. No model calls.
 import { fetchRemote, isAncestor, revParse } from "./git.ts";
 import { tryLock } from "./fsx.ts";
-import { activateQueued, providerOf, repoRef } from "./coordinator.ts";
+import { activateQueued, providerOf, repoRef, syncTask } from "./coordinator.ts";
+import { notify } from "./notify.ts";
 import { releaseSlot } from "./approval.ts";
 import type { Store } from "./state.ts";
 import type { PrRecord, Task } from "./types.ts";
@@ -110,9 +111,37 @@ export function tick(store: Store, opts: { force?: boolean } = {}): TickReport {
     });
     if (changes.some((c) => /MERGED|closed WITHOUT/.test(c))) safeReconcile(store);
     for (const a of activateQueued(store)) if (a.result !== "WAITING") changes.push(`team ${a.team}: queued task ${a.result} (${a.detail})`);
+    // After a confirmed merge (or any target move): synchronize the teams that are idle at a safe checkpoint, then say what happened to everyone else.
+    const moved = changes.some((c) => /moved to|MERGED/.test(c));
+    if (moved && cfg.autoSyncOnMerge) for (const line of autoSync(store)) changes.push(line);
+    if (changes.length) {
+      store.mutate((s) => {
+        for (const c of changes) {
+          const m = /^team (\d+)\b/.exec(c);
+          notify(s, { team: m?.[1], level: /CONFLICT|WITHOUT|FAILING|REJECT/i.test(c) ? "warn" : "info", text: c });
+        }
+      });
+    }
     return { ran: true, changes };
   });
   return out ?? { ran: false, reason: "another monitor tick is running", changes: [] };
+}
+
+/** Only a team that is idle at a safe checkpoint WITHOUT a pending decision on its code is merged automatically: its plan awaits approval, nothing is being edited, and the
+ * worktree is clean. Teams that are working, verifying, or waiting for the developer's decision on a report keep their code as they are; they are told, and their
+ * orchestrator synchronizes them at the next checkpoint (before verification and before the report). Conflicts are never resolved here. */
+const AUTO_SYNC_STATES = ["WAITING_PLAN_APPROVAL"];
+function autoSync(store: Store): string[] {
+  const out: string[] = [];
+  for (const t of Object.values(store.read().tasks)) {
+    if (isTerminal(t.state) || t.sync.state !== "STALE") continue;
+    if (!AUTO_SYNC_STATES.includes(t.state)) { out.push(`team ${t.team}: ${t.targetRef} moved; this team (${t.state}) is synchronized at its next safe checkpoint`); continue; }
+    try {
+      const r = syncTask(store, t.team);
+      out.push(r.result === "SYNCED" ? `team ${t.team}: synchronized automatically with ${t.targetRef} (${r.detail})` : r.result === "CONFLICT" ? `team ${t.team}: CONFLICT with ${t.targetRef} (${r.detail}) needs your decision` : `team ${t.team}: automatic sync ${r.result.toLowerCase()} (${r.detail})`);
+    } catch (e) { out.push(`team ${t.team}: automatic sync failed (${(e as Error).message})`); }
+  }
+  return out;
 }
 
 export const maybeTick = (store: Store): TickReport => tick(store);
