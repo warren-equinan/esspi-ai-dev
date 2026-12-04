@@ -1,10 +1,12 @@
 # ESSPI AI-Dev
 
-**Spec-driven development with Claude Code and AI Blueprint.**
+**Spec-driven, multi-session AI development with Claude Code and AI Blueprint.**
 
 `0.1.0-beta.5` · Private Beta · GitHub
 
-ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). It manages the development process, from feature planning and developer approval to implementation, verification, local preview and pull request creation.
+ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). Assign features and fixes to independent Claude sessions, manage their progress through a shared TypeScript coordinator, and review verified changes in local previews before publishing pull requests.
+
+Each team has its own branch, Git worktree, specification, approvals and preview port. Teams can work in parallel without sharing a single Claude conversation.
 
 It automates the **workflow**, not the decision to develop or publish unapproved code.
 
@@ -13,7 +15,9 @@ It automates the **workflow**, not the decision to develop or publish unapproved
 ## Contents
 
 - [Features](#features)
+- [Agent architecture](#agent-architecture)
 - [How it works](#how-it-works)
+- [Parallel development](#parallel-development)
 - [Installation and setup](#installation-and-setup)
 - [Quick start](#quick-start)
 - [Command reference](#command-reference)
@@ -27,16 +31,18 @@ It automates the **workflow**, not the decision to develop or publish unapproved
 | Feature | What it means for developers |
 | --- | --- |
 | Spec-driven development | Plan and approve the feature before implementation. Reuse AI Blueprint specifications and development practices. |
-| Parallel teams | Run independent features in separate Claude sessions, branches and Git worktrees, following AI Blueprint's multiple-developer workflow: one build plan, one reserved feature per team, Blueprint's branch names. |
+| Multi-session orchestration | Assign tasks to independent Claude sessions with shared coordinator state, separate branches, worktrees and approvals. |
+| Task ownership and dependencies | Reserve build-plan items for individual teams and queue dependent tasks until prerequisite PRs merge. |
+| Consolidated agent responsibilities | Combine related planning and verification work to reduce handoffs, with advanced review when risk warrants it. |
 | Standard pull-request landing | Setup puts AI Blueprint's `git.landing: "pull-request"` on your baseline through one setup PR you approve and merge. Teams cannot start before it is landed. |
-| Few, meaningful approvals | You decide at four points only: Plan Approval, Revision Approval (only for substantive changes), PR Creation Approval and the manual merge in GitHub. Everything between is automatic. |
+| Developer-controlled approvals | Plan Approval, conditional Revision Approval, PR Creation Approval and manual GitHub merge. Setup and exceptional actions have their own authorization. |
 | Independent verification | Review implementation against the approved specification and run validation before publishing. |
 | GitHub integration | Track pull requests, detect merges and synchronize eligible branches safely. |
 | Automatic local preview | After verification the approved localhost preview starts by itself and its URL arrives with the final report. Each team keeps its own port. |
 | Feedback loop | Ask for changes after looking at the preview. Small ones are applied automatically; bigger ones come back for approval. Unlimited cycles. |
 | Automatic monitoring | A background monitor tracks CI, reviews and merges, notifies the other teams and synchronizes safe ones, with no slash command needed. |
 | VS Code workspace | Optionally view the main project and team worktrees in one multi-root workspace. |
-| Recovery | Inspect worktree health, recover committed work and restore archived runtime files. |
+| Recovery | Inspect worktree health, recover committed work and runtime files, and recover false spec-drift failures after Blueprint archives an approved specification. |
 | Metrics | Inspect actual task time, revision cycles, agent calls and available token totals. |
 
 ### Optimization benefits
@@ -45,54 +51,111 @@ ESSPI is designed to reduce manual workflow management, repeated context, unnece
 
 Parallel development may reduce elapsed time, but can increase total model usage. No real benchmark has been run yet; token, cost and time savings are **not measured claims**. See the [benchmark harness](bench/README.md).
 
+## Agent architecture
+
+ESSPI separates AI reasoning from predictable workflow operations. The shared TypeScript coordinator manages team ownership, lifecycle state, approvals, task dependencies, Git synchronization, preview management, PR tracking and recovery. AI agents focus on development tasks rather than repeating these operations in prompts.
+
+The following describes the intended division of responsibilities, not a count of agent invocations or a list of source filenames. See [Architecture](docs/ARCHITECTURE.md) for implementation details.
+
+| Role | Responsibility |
+| --- | --- |
+| Setup Agent | Discover project configuration, Blueprint readiness and required setup changes. |
+| Code Scout | Explore existing code, conventions and relevant project context. |
+| Planning Agent | Analyze requirements, design the solution, prepare the implementation plan and write the specification. |
+| Development Agent | Implement the approved plan, follow test-driven development (TDD) and apply authorized revisions. |
+| Verification Agent | Independently verify acceptance criteria, review code and run validation checks. |
+| Advanced review (conditional) | Perform deeper review when task complexity or risk warrants it. |
+| TypeScript Coordinator | Enforce workflow rules and manage state, approvals, Git, previews and the PR lifecycle. |
+
+```mermaid
+flowchart TD
+    C[Shared TypeScript coordinator] --> S[Project setup and readiness]
+    S --> T[Independent team session]
+    C --> T
+    T --> A[Code exploration]
+    A --> B[Consolidated planning]
+    B --> P{Plan Approval}
+    P -->|Approved| D[Development and TDD]
+    D --> V[Independent verification]
+    V --> R{Advanced review needed?}
+    R -->|Yes| X[Advanced review]
+    R -->|No| F[Completion and preview]
+    X --> F
+    F --> Q{PR Creation Approval}
+```
+
+Combining related responsibilities is intended to reduce repeated context processing, agent handoffs and maintenance effort. Independent verification and conditional advanced review preserve separation between implementation and review. These are architectural goals, not measured performance or quality improvements; see [Benchmarks](bench/README.md).
+
 ## How it works
 
 ```mermaid
 flowchart TD
-    A[Assign feature to a team] --> B[Isolated branch and worktree]
-    B --> C[AI Blueprint specification, plan and preview command]
+    A[Assign task to a team] --> B[Isolated branch and worktree]
+    B --> C[Blueprint specification, plan and preview command]
     C --> D{{"Developer: Plan Approval"}}
     D -->|Revise| C
-    D -->|Approve| E[Automatic: TDD, tests, independent verification, safe sync]
-    E --> F{Routine failure?}
-    F -->|Lint, format, type, unit| E
+    D -->|Approve| E[Automatic: TDD, tests, safe sync and verification]
+    E --> F{Verification outcome}
+    F -->|Routine failure| E
     F -->|Substantive finding or conflict| G{{"Developer: Revision Approval"}}
     G -->|Approved| E
-    F -->|Passed| H[Automatic: localhost preview, final report]
-    H --> I{{"Developer: PR Creation Approval, after looking at the preview"}}
-    I -->|Feedback| J{Classify the change}
+    F -->|Passed| Z{Spec already archived?}
+    Z -->|No| Y[Blueprint /complete: archive and commit]
+    Z -->|Yes| W[Validate approved spec or archive]
+    Y --> W
+    W -->|Matches| H[Automatic preview and final report]
+    W -->|Actual requirements change| C
+    W -->|Archive missing or invalid| R[Stop and inspect spec-check]
+    H --> I{{"Developer: PR Creation Approval after preview review"}}
+    I -->|Feedback| J{Classify change}
     J -->|Minor| E
     J -->|Substantive| G
     J -->|Material| C
-    I -->|Approve| K[Automatic: push, open GitHub PR, report URL]
-    K --> L[GitHub CI and human review, monitored in the background]
+    I -->|Approve| K[Push approved branch and open GitHub PR]
+    K --> L[GitHub CI and human review]
     L --> M{{"Developer: manual merge in GitHub"}}
-    M --> N[Automatic: detect merge, notify and sync other teams]
+    M --> N[Detect merge, notify and sync eligible teams]
     D -->|Reject| P[Stop safely]
     I -->|Reject with no feedback| Q[Pause and ask what to change]
 ```
 
-**Order after verification.** AI Blueprint's `/complete` runs once, after verification and synchronization (it archives the spec, checks off the build-plan item and commits the work, and stops before landing). Then the required preview starts, and one message carries the URL, the report and the PR request. ESSPI alone pushes and opens the PR; AI Blueprint's own commit and landing questions are not asked a second time. Feedback cycles after that do not run `/complete` again.
+**Order after verification.** AI Blueprint's `/complete` runs once in the initial completion cycle, after verification and synchronization. It archives the spec, checks off the build-plan item when applicable, commits the work and stops before landing. ESSPI validates the archived specification against the approved contract, then starts the authorized preview and prepares the final report and PR request. Feedback cycles do not repeat `/complete` as part of the normal revision flow. Material requirements changes still require a fresh Plan Approval.
 
-**The four human stops** are Plan Approval, Revision Approval (only when a substantive change is needed), PR Creation Approval and the manual merge. There is no separate preview or QA approval: the preview is simply there when you review the final report.
+ESSPI alone pushes and opens the PR after PR Creation Approval. See [Beta limitations](#beta-limitations) for live workflow validation that remains outstanding.
+
+| Decision | When it is needed |
+| --- | --- |
+| Plan Approval | Before implementation or after a material requirements change. |
+| Revision Approval | When a substantive revision or conflict resolution needs approval. |
+| PR Creation Approval | After reviewing the final report and preview, where applicable. |
+| Manual merge in GitHub | After required CI checks and human review. ESSPI never merges a PR. |
+
+There is no separate preview or QA approval. These are the normal development decision points, not a limit on setup or exceptional authorization requests.
 
 **PR Creation Approval is not Merge Approval.** The `approve pr` command only authorizes publishing the approved branch and opening a pull request. A human reviews and merges the PR in GitHub.
 
-### Parallel development example
+## Parallel development
 
-```text
-                    Shared Main Coordinator
-                   /                       \
-          Team 1 /                         \ Team 2
-         Claude session 1               Claude session 2
-         Header worktree                Footer worktree
-         Own spec and approvals         Own spec and approvals
-         Own preview port               Own preview port
-                   \                       /
-                    Human-merged GitHub PRs
+```mermaid
+flowchart TD
+    C[Shared TypeScript coordinator] --> T1[Team 1: Claude session 1]
+    C --> T2[Team 2: Claude session 2]
+    T1 --> W1[Header branch and worktree]
+    T2 --> W2[Footer branch and worktree]
+    W1 --> A1[Own plan, agents and approvals]
+    W2 --> A2[Own plan, agents and approvals]
+    A1 --> P1[Own localhost preview]
+    A2 --> P2[Own localhost preview]
+    P1 --> G1[Header pull request]
+    P2 --> G2[Footer pull request]
+    G1 --> M[Human merges in GitHub]
+    G2 --> M
+    M --> C
 ```
 
-Each team has its own checked-out source files and runtime directory. The coordinator manages shared state and team ownership. Git worktrees separate development changes. That is development isolation, not filesystem security: see [Isolation and security](#isolation-and-security).
+Start each team in a separate Claude Code session. The sessions have independent conversation contexts and task lifecycles, with shared coordinator state. You can review one team's preview or approve its PR while another team continues working, unless a dependency or synchronization issue blocks it.
+
+This is cross-session orchestration, rather than only parallel subagents within one Claude session. Each team has its own checked-out source files and runtime directory. Git worktrees provide development isolation, not filesystem security: see [Isolation and security](#isolation-and-security).
 
 ## Installation and setup
 
@@ -166,7 +229,7 @@ ESSPI then makes the change in a separate worktree, pushes only the branch `essp
 
 ## Quick start
 
-### 1. Assign a feature
+### 1. Assign a task
 
 In VS Code Terminal 1, inside Claude Code:
 
@@ -174,7 +237,17 @@ In VS Code Terminal 1, inside Claude Code:
 /esspi-ai-dev:team 1 "Develop the header"
 ```
 
-ESSPI claims the team, reserves one AI Blueprint build-plan item for it (a second team cannot take the same item; pick one with `--feature <number|title>`), creates Blueprint's own branch name (`feature/<kebab-title>`, no team number) and worktree, and prepares the feature plan. If your local default branch is merely behind the remote, ESSPI fast-forwards it first, because AI Blueprint needs them equal; it refuses, and never resets or overwrites, when that branch has uncommitted changes, unpushed commits or has diverged. The plan includes a **Local preview** block (the exact dev command, how dependencies would be installed and which env files would be copied).
+For a build-plan feature, ESSPI reserves the item for the assigned team; a second team cannot reserve it. Use `--feature <number|title>` when you need to select a specific item. ESSPI uses Blueprint's feature branch naming (`feature/<kebab-title>`, no team number) and creates an isolated worktree.
+
+For a standalone fix or content change, describe the task in the same team command, for example (choose a free team number):
+
+```text
+/esspi-ai-dev:team 3 "Update the home page heading"
+```
+
+The team should classify the work appropriately. A fix without a build-plan item can be archived under `blueprint/history/fixes/`. Confirm the task classification and specification before approving. No separate Feature Mode command is needed.
+
+If your local default branch is merely behind the remote, ESSPI fast-forwards it first. It refuses rather than resetting or overwriting a branch with uncommitted changes, unpushed commits or divergence. The plan includes a **Local preview** block: the exact dev command, dependency installation approach and env files to copy.
 
 ### 2. Approve the plan
 
@@ -200,7 +273,7 @@ Team 2 has its own plan, branch, worktree, port and approvals. One team can cont
 
 ### 4. Review the preview and the report
 
-After verification you get one message with the **working localhost URL**, the final development report and the PR Creation Approval request. The URL is shown only after the server really answers. Open it and look at the feature. To check progress at any time:
+After verification, Blueprint completion and spec validation, review the final development report, PR Creation Approval request and **working localhost URL** when a preview is applicable. The URL is shown only after the server answers. Open it and inspect the implementation. To check progress at any time:
 
 ```text
 /esspi-ai-dev:coordinator all status
@@ -330,12 +403,12 @@ Limit: a Claude session that is sitting idle cannot be woken by ESSPI. Idle team
 
 ### Local preview
 
-The preview starts **automatically** after verification; you do not type a command. It is controlled by Plan Approval:
+The authorized preview starts **automatically** after verification and Blueprint completion. It is controlled by Plan Approval:
 
 - the plan shows the exact dev command, how dependencies would be installed and which env files would be copied;
 - `approve plan` records a task-scoped authorization for exactly that plan version. It does not authorize anything else;
 - the preview is **required** for a project that has a dev command: the final report is refused until it answers for the current code. Automatic starts retry a bounded number of times, then say why they stopped. If you stop it yourself it stays stopped until you type `preview` or resume the team. To skip it for a task, ask for "no preview" at plan time with a reason (shown in the plan). The authorization is revoked when the task is cancelled or completed;
-- ESSPI refuses to start it by itself if the dev command changed, dependency files changed outside the plan, or the env files differ from what the plan showed. It then explains why and prints the manual fallback; it never blocks the PR request;
+- ESSPI refuses to start it by itself if the dev command changed, dependency files changed outside the plan, or the env files differ from what the plan showed. It then explains why and prints the manual fallback; a refusal to auto-start is not itself authorization to skip preview validation;
 - each team has its own port (a team keeps its port across refreshes when it is free), and the URL is printed only after the server answers;
 - the authorization is used only for `preview start teamN --auto`. `--live`, `--install`, `--allow-shared-services` and `--port` still need a request you type.
 
@@ -345,7 +418,7 @@ The preview starts **automatically** after verification; you do not type a comma
 /esspi-ai-dev:coordinator team1 preview stop
 ```
 
-The typed `preview` command remains available for a manual start or for options the plan did not cover. Supported preview frameworks: Next.js and Vite. Automatic preview is on by default (`autoPreview` in the ESSPI config). A preview runs the project's own dev command, which may be code an agent wrote, with your own access: read the plan's preview block and the diff.
+The typed `preview` command remains available for a manual start or for options the plan did not cover. If automatic startup fails, use the reported fallback or an explicitly approved preview exception. The original release documentation is inconsistent about whether a failed automatic start can block PR preparation; confirm the exact fallback behavior against the coordinator before relying on an exception. Supported preview frameworks: Next.js and Vite. Automatic preview is on by default (`autoPreview` in the ESSPI config). A preview runs the project's own dev command, which may be code an agent wrote, with your own access: read the plan's preview block and the diff.
 
 ### VS Code multi-root workspace (optional)
 
@@ -392,7 +465,7 @@ esspi recover team1
 
 Recovery uses the existing branch and archived run files, never forces or overwrites, reports missing data and leaves the task paused. Deleted uncommitted changes and unarchived files may be unrecoverable.
 
-**A team sent back to planning after AI Blueprint's `/complete`.** `/complete` archives the approved spec under `blueprint/history/` and resets `blueprint/context/current-feature.md`. ESSPI validates that archive against the contract you approved (committed, staged, modified or untracked; features and fixes; only the text before Blueprint's completion annotation counts, and that annotation's byte length and SHA-256 must match the archived spec). An earlier build could return such a team to `PLANNING` ("Fresh Plan Approval needed"). Resume it without a new Plan Approval, without losing work and without editing any state:
+**A team sent back to planning after AI Blueprint's `/complete`.** `/complete` archives the approved spec under `blueprint/history/` and resets `blueprint/context/current-feature.md`. ESSPI validates that archive against the contract you approved (committed, staged, modified or untracked; features and fixes; only the text before Blueprint's completion annotation counts, and that annotation's byte length and SHA-256 must match the archived spec). An earlier build could incorrectly return such a team to `PLANNING` ("Fresh Plan Approval needed"). For an eligible team, use the recovery command rather than repeating development or manually editing ESSPI state:
 
 ```bash
 esspi spec-check team1      # shows whether the spec, or its archive, matches the approved contract
@@ -425,7 +498,6 @@ Git worktrees give every team its own branch, files and runtime folder. That is 
 **Recommended for company use:** GitHub branch protection, required reviews and CI, least-privilege credentials, a disposable test repository for first trials, no production secrets in the project, and your security team's approval before wider rollout. An optional Claude Code setting, `permissions.blockWritesOutsideWorkingDirectories`, restricts the Write, Edit and NotebookEdit tools (not Bash); ESSPI does not enable it, and because run files live in `<worktree>/.esspi/run` it needs no extra directory.
 
 - [Security review](docs/SECURITY-REVIEW.md)
-- [Beta.1 sandbox documents](docs/archive/) (historical: the removed Beta.1 sandbox and its findings)
 
 ## Update and uninstall
 
@@ -438,7 +510,7 @@ Inside Claude Code:
 /plugin update esspi-ai-dev@esspi-marketplace
 ```
 
-Restart Claude Code to apply the update. Releases require a version bump in the plugin manifest. Task state, approvals and logs are stored outside the plugin in `~/.esspi-ai-dev/`. For private marketplaces, use your own credentials; the supplied release README notes that background auto-update may require `GITHUB_TOKEN` or `GH_TOKEN`. Manual updates avoid that additional requirement.
+Restart Claude Code to apply the update. Releases require a version bump in the plugin manifest. Task state, approvals and logs are stored outside the plugin in `~/.esspi-ai-dev/`. For private marketplaces, use your own credentials. Background auto-update may require `GITHUB_TOKEN` or `GH_TOKEN`; manual updates avoid that additional requirement.
 
 ### Uninstall
 
@@ -479,7 +551,9 @@ Known limits of this release:
 - Actual PR publishing against GitHub has not yet been tested; the publishing path was tested with a fake provider and stub `gh`.
 - Authenticated Storyblok operations have not been tested.
 - Native Windows and macOS have not been validated. Ubuntu 24.04 on WSL2 is the tested environment.
-- Beta.3's feedback loop, automatic preview and background monitor and Beta.4's Blueprint landing flow are covered by automated tests (fake provider, stub `gh`, local Git). The real pinned 1.17.0 updater and simultaneous starts were checked in scratch repositories without a model. **Not yet exercised in a live multi-session Claude run:** AI Blueprint 1.17's `/complete` in pull-request mode, whether the model skips Blueprint's commit and landing questions (skill text, not enforceable; ESSPI still denies push, PR creation and merge), a material change after the spec was archived, the post-merge `/complete`, and real GitHub publishing and merge detection.
+- Earlier automated coverage includes the feedback loop, automatic preview, background monitor and Blueprint landing flow (fake provider, stub `gh`, local Git). The pinned Blueprint 1.17.0 updater and simultaneous starts were checked in scratch repositories without a model.
+- **Reported live test (before the spec recovery fix):** a home-page heading change passed all 8 project tests, Blueprint archived the fix specification and reset `current-feature.md`, the work was committed locally, and a preview was running. PR preparation was blocked by false spec drift. This is partial live workflow coverage, not an end-to-end pass.
+- **Still to validate end to end:** recovery of an affected team using Beta.5, Blueprint `/complete` in the full multi-session pull-request lifecycle, correct handling of Blueprint commit and landing prompts, material revisions after archiving, post-merge completion, and real GitHub publishing and merge detection. The model's behavior around Blueprint prompts is guided by skill text, not guaranteed; ESSPI's publishing safeguards remain in effect.
 - Setup runs a pinned `npx create-ai-blueprint@1.17.0` with your access when an upgrade is needed. Review the setup PR before merging it. Other Blueprint versions are untested.
 - The monitor cannot wake an idle Claude session: idle teams are notified and (when safe) synchronized, and each orchestrator re-synchronizes at its next checkpoint. `status` says plainly when monitoring is inactive.
 - The minor-change classification is the model's, but its bounds (paths, 5 files / 150 lines per cycle, 10 files / 300 lines cumulative, no manifests, config, CI or security-sensitive files) are enforced by ESSPI. They are limits, not a proof that a change is minor.
@@ -545,7 +619,7 @@ npm run validate
 npm run check:types
 ```
 
-Development dependencies are for tooling only. The release report records 235 tests with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. Run the checks again before each release.
+Development dependencies are for tooling only. The supplied Beta.5 release report records **235 tests** with none skipped or TODO, using local Git repositories, a fake provider and a stub GitHub CLI. This is reported automated coverage, not live production validation. Run the checks again before each release.
 
 ### Technical documentation
 
