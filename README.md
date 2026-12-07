@@ -67,19 +67,68 @@ The following describes the intended division of responsibilities, not a count o
 
 ```mermaid
 flowchart TD
-    C[Shared TypeScript coordinator] --> S[Project setup and readiness]
-    S --> T[Independent team session]
-    C --> T
-    T --> A[Code exploration]
-    A --> B[Consolidated planning]
-    B --> P{Plan Approval}
-    P -->|Approved| D[Development and TDD]
-    D --> V[Independent verification]
-    V --> R{Advanced review needed?}
-    R -->|Yes| X[Advanced review]
-    R -->|No| F[Completion and preview]
-    X --> F
-    F --> Q{PR Creation Approval}
+    DEV["Developer"] --> SETUP["Setup Agent · Sonnet"]
+    SETUP --> READY{"Blueprint baseline ready?"}
+    READY -->|No| SETPR["Approve setup proposal · setup PR · human merge"]
+    SETPR --> READY
+    READY -->|Yes| COORD
+    DEV -->|"Assign tasks and typed approvals"| COORD
+
+    subgraph CORE["ESSPI AI-Dev · Shared deterministic coordination"]
+        COORD["Main Coordinator · TypeScript CLI and hooks"]
+        STATE[("Shared state · signed approvals · locks · events")]
+        GIT["Git worktrees · task reservations · dependencies · safe sync"]
+        PREVIEW["Preview manager · optional VS Code workspace"]
+        MON["Background PR monitor · notifications"]
+        GUARD["Best-effort guard hooks · recovery · metrics"]
+        COORD --- STATE
+        COORD --- GIT
+        COORD --- PREVIEW
+        COORD --- MON
+        COORD --- GUARD
+    end
+
+    BP["AI Blueprint · specifications · TDD · completion<br/>Minimum 1.12.0 · recommended 1.17.0<br/>git.landing: pull-request"]
+    BP -.-> SETUP
+    COORD --> T1["Team 1 · independent Claude session"]
+    COORD --> T2["Team 2 · independent Claude session"]
+    COORD --> TN["Team N · independent Claude session"]
+    T1 --> FLOW
+    T2 --> FLOW
+    TN --> FLOW
+    BP -.-> FLOW
+
+    subgraph FLOW["Reusable workflow · executed independently per team"]
+        ISO["Own branch · worktree · spec · approvals · preview port"]
+        ISO --> SC{"Code Scout needed?"}
+        SC -->|Yes| A["Code Scout · Haiku"]
+        SC -->|No| B["Planning Agent · Sonnet"]
+        A --> B
+        B --> P{"Developer: Plan Approval"}
+        P -->|Revise| B
+        P -->|Approve| D["Development Agent · Sonnet · TDD"]
+        D --> V["Safe sync and Verification Agent · Sonnet"]
+        V --> R{"Advanced review needed?"}
+        R -->|Yes| X["Advanced Review Agent · Opus"]
+        R -->|No| O{"Verification outcome"}
+        X --> O
+        O -->|Routine repair| D
+        O -->|Substantive finding or conflict| REV{"Developer: Revision Approval"}
+        REV -->|Approve| D
+        O -->|Passed| F["Blueprint /complete if not already archived · commit"]
+        F --> VAL["Validate approved spec or archive"]
+        VAL --> H["Authorized local preview · final report"]
+        H --> Q{"Developer: PR Creation Approval"}
+        Q -->|Minor feedback| D
+        Q -->|Substantive feedback| REV
+        Q -->|Material requirements change| B
+    end
+
+    Q -->|Approve| PUB["ESSPI publishes approved branch and opens PR"]
+    PUB --> GH["GitHub CI and human review"]
+    GH --> MERGE["Developer manually merges PR in GitHub"]
+    MERGE -->|Merge detected| MON
+    MON -->|Notify and safely synchronize eligible teams| GIT
 ```
 
 Combining related responsibilities is intended to reduce repeated context processing, agent handoffs and maintenance effort. Independent verification and conditional advanced review preserve separation between implementation and review. These are architectural goals, not measured performance or quality improvements; see [Benchmarks](bench/README.md).
