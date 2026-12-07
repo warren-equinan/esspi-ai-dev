@@ -2,7 +2,7 @@
 
 **Spec-driven, multi-session AI development with Claude Code and AI Blueprint.**
 
-`0.1.0-beta.5` · Private Beta · GitHub
+`0.1.0-beta.5` · Public Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). Assign features and fixes to independent Claude sessions, manage their progress through a shared TypeScript coordinator, and review verified changes in local previews before publishing pull requests.
 
@@ -544,24 +544,7 @@ These steps do not delete remote repositories or merged code.
 
 </details>
 
-## Beta limitations
 
-Known limits of this release:
-
-- Actual PR publishing against GitHub has not yet been tested; the publishing path was tested with a fake provider and stub `gh`.
-- Authenticated Storyblok operations have not been tested.
-- Native Windows and macOS have not been validated. Ubuntu 24.04 on WSL2 is the tested environment.
-- Earlier automated coverage includes the feedback loop, automatic preview, background monitor and Blueprint landing flow (fake provider, stub `gh`, local Git). The pinned Blueprint 1.17.0 updater and simultaneous starts were checked in scratch repositories without a model.
-- **Reported live test (before the spec recovery fix):** a home-page heading change passed all 8 project tests, Blueprint archived the fix specification and reset `current-feature.md`, the work was committed locally, and a preview was running. PR preparation was blocked by false spec drift. This is partial live workflow coverage, not an end-to-end pass.
-- **Still to validate end to end:** recovery of an affected team using Beta.5, Blueprint `/complete` in the full multi-session pull-request lifecycle, correct handling of Blueprint commit and landing prompts, material revisions after archiving, post-merge completion, and real GitHub publishing and merge detection. The model's behavior around Blueprint prompts is guided by skill text, not guaranteed; ESSPI's publishing safeguards remain in effect.
-- Setup runs a pinned `npx create-ai-blueprint@1.17.0` with your access when an upgrade is needed. Review the setup PR before merging it. Other Blueprint versions are untested.
-- The monitor cannot wake an idle Claude session: idle teams are notified and (when safe) synchronized, and each orchestrator re-synchronizes at its next checkpoint. `status` says plainly when monitoring is inactive.
-- The minor-change classification is the model's, but its bounds (paths, 5 files / 150 lines per cycle, 10 files / 300 lines cumulative, no manifests, config, CI or security-sensitive files) are enforced by ESSPI. They are limits, not a proof that a change is minor.
-- ESSPI does not manage an OS sandbox: shells, scripts and authorized previews run with your own access. See [Isolation and security](#isolation-and-security).
-- Live agent/skill behavior is not fully verified, and there are no real cost or token benchmark results.
-- GitHub is the only supported remote publishing host; unsupported hosts may still perform local work but cannot publish remotely through ESSPI.
-
-See [release readiness](docs/RELEASE-READINESS.md) and [publishing notes](docs/PUBLISHING.md). Use a disposable private test project first and follow organization security policies. This is a Beta, not a production security certification.
 
 ## Development and documentation
 
