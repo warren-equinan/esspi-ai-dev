@@ -1,7 +1,5 @@
 # ESSPI AI-Dev
 
-**Spec-driven, multi-session AI development with Claude Code and AI Blueprint.**
-
 `0.1.0-beta.5` · Public Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). Assign features and fixes to independent Claude sessions, manage their progress through a shared TypeScript coordinator, and review verified changes in local previews before publishing pull requests.
