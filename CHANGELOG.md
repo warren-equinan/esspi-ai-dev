@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.1.0-beta.7: private Beta (setup automation and reliability)
+
+Setup becomes one automatic, resumable pull request judged from the **committed** baseline. No new agent, no new approval gate (the existing typed `/esspi-ai-dev:setup approve <id>`), no new dependency; the Live Workflow Monitor, background PR monitoring, approval gates and the guard are unchanged.
+
+### Fixed (found in Beta.6)
+- Installing Blueprint was treated as configured; a project with Blueprint's skills but an untuned `AGENTS.md` was reported "working". Onboarding (no `<!-- blueprint:onboarding-required -->` marker, `AGENTS.md` present) is now required.
+- `/adopt` and `/overview` were never run and their output would have landed uncommitted in the local checkout. They now run inside the setup worktree and land in the setup PR.
+- A missing Verify command was only a note. A Verify command or a **documented exception** (`.esspi-ai-dev.json`) is now required; a missing CI workflow is a non-blocking warning.
+- "Ready" came from an incomplete check (landing + manifest version). Readiness now lists required items and warnings and is reported as READY / READY with warnings / SETUP REQUIRED / AWAITING YOUR APPROVAL / AWAITING PR MERGE / BLOCKED.
+- An outdated global `create-ai-blueprint` (e.g. 1.9.0) misreported a valid 1.17 project; it is no longer consulted. Blueprint is judged from the committed target and verified with the pinned `npx create-ai-blueprint@1.17.0 status --json`.
+- A local, uncommitted Blueprint install made setup look done (or "upgrade version unknown") while the committed baseline had none; only the committed target counts, and a missing Blueprint is now installed by the same approved setup instead of "install first".
+- The setup branch and worktree were never removed (`SETUP_BRANCH_EXISTS` on every rerun). They are removed after GitHub confirms the merge into the expected branch.
+- `npx create-ai-blueprint --yes` without an adapter flag installs all five adapters; setup passes `--claude`. The installer refuses an existing `AGENTS.md` (it would need `--force`); setup sets it aside and restores it byte for byte.
+
+### Added
+- `engine/setup-plan.ts` (committed-ref assessment, scope, id, readiness items, allow-list), `engine/setup-cleanup.ts`, and the consolidated flow in `engine/setup-landing.ts`: `esspi setup-prepare`, `setup-finish`, `setup-exception`, `setup-cleanup`; `setup-landing plan|apply` keeps working for the policy-only case.
+- Approval id = hash of the **scope** (not the base commit). Same scope on a moved target: continue; changed scope: renewed approval naming the new proposal. Applies to prepare, resume and finish.
+- State `setup.phase` (prepared, published, merged, cleaned) recorded **before** anything is created; one setup at a time (`setup` lock); a repeat call resumes without reinstalling.
+- Safeguards at finish: allowed files only; none of the developer's own files deleted, emptied or reduced by more than half (smaller edits are warnings); the commit is rebased onto a moved target before pushing; Blueprint's own status must agree.
+- Cleanup (also run by the monitor tick): only for a PR that GitHub reports MERGED into the expected branch, with a clean worktree and the local branch tip equal to the pushed head (so squash and rebase merges work); never `--force`; the remote branch and team worktrees are never touched.
+- Role rules: `setup-prepare`, `setup-landing` and `setup-cleanup` are orchestrator-only; `setup-finish` and `setup-exception` are open to the Setup Agent.
+
+### Tests
+- `tests/setup-beta7.test.ts` (23): fresh, existing-code, partially and fully configured projects; existing `CLAUDE.md`/`AGENTS.md`; developer-file protection; documented exception; interruption and resume; push failure; concurrent requests; target change after approval (same and different scope); merge/squash/rebase cleanup, wrong base branch, closed/unknown PR, dirty or ahead worktree, tick-driven cleanup with a running team; outdated global CLI ignored; role rules. Two tests in `tests/blueprint-landing.test.ts` changed on purpose (a leftover attempt is now resumed instead of refused; a missing Blueprint is installed, not "install first"). Total 291.
+
+### Verified live (no GitHub): the real pinned `create-ai-blueprint@1.17.0` installer and status cross-check on fresh and existing-`AGENTS.md`/`CLAUDE.md` projects, and one real model run (Sonnet, $0.18) of the brief: it onboarded, refused to invent a roadmap, test suite or CI, and proposed the documented exception.
+
+### Known limitations
+- Adoption quality depends on Blueprint's skills and the model; ESSPI checks the result (marker gone, Verify or exception, files preserved) but cannot judge the content. A developer's own `AGENTS.md` is kept as it is, so it may not mention Blueprint's workflow until they add it.
+- Not run against a real GitHub repository (no scratch repository authorized): the PR provider is exercised through the test double and the existing `gh` wrappers.
+- If the pinned installer cannot be fetched (offline), prepare fails with `INSTALL_FAILED` and resumes later; the status cross-check is skipped with a warning when offline.
+- A setup PR that is closed without merging keeps its branch and worktree and blocks a new run until the developer reopens, merges or removes them.
+
 ## 0.1.0-beta.6: private Beta
 
 The **live workflow monitor**: a native Claude Code status line that shows the whole workflow of the team in the current worktree, in place, refreshed every 2 seconds. No new approval step, no new agent, no extra model request; Blueprint's workflow and the existing guard hook are untouched.

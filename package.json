@@ -13,7 +13,7 @@
     "bench:report": "node bench/report-cli.ts",
     "validate": "claude plugin validate . --strict && claude plugin validate plugins/esspi-ai-dev --strict && claude plugin validate plugins/esspi-ai-dev/skills --strict && claude plugin validate plugins/esspi-ai-dev/agents --strict && node --test tests/portability.test.ts"
   },
-  "version": "0.1.0-beta.6",
+  "version": "0.1.0-beta.7",
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "~5.8.3"

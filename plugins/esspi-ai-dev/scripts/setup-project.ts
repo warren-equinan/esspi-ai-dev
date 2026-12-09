@@ -6,12 +6,11 @@ import { git, gitVersion, remotes, supportsMergeTree } from "../engine/git.ts";
 import { parseRemote, providerFor, providerIdFor } from "../engine/provider.ts";
 import type { RepoCtx } from "../engine/paths.ts";
 import { redact, run } from "../engine/util.ts";
+import { PINNED_BLUEPRINT } from "../engine/blueprint.ts";
+import type { Assessment } from "../engine/setup-plan.ts";
 
 // Assumption (to be confirmed against Blueprint's own compatibility notes): the major version we tested.
 export const BLUEPRINT_COMPATIBLE = { min: [1, 9, 0], maxMajor: 1 } as const;
-/** Blueprint 1.17 renamed `doctor` to `blueprint-doctor`; either counts. */
-const SKILL_ALIASES: Record<string, string[]> = { doctor: ["doctor", "blueprint-doctor"] };
-const BLUEPRINT_SKILLS = ["onboard", "adopt", "feature", "implement", "tests", "check", "audit", "complete", "ci", "doctor"];
 
 export interface SetupReport {
   git: { version: string; mergeTree: boolean; branch: string | null; clean: boolean };
@@ -28,7 +27,8 @@ export interface SetupReport {
 const semver = (v: string): number[] => (/(\d+)\.(\d+)\.(\d+)/.exec(v)?.slice(1).map(Number) ?? [0, 0, 0]);
 const gte = (a: number[], b: readonly number[]): boolean => a[0]! > b[0]! || (a[0] === b[0] && (a[1]! > b[1]! || (a[1] === b[1] && a[2]! >= b[2]!)));
 
-export function discover(ctx: RepoCtx, opts: { network?: boolean; blueprintCli?: boolean; extraGithubHosts?: string[] } = {}): SetupReport {
+/** `assessment` is what the COMMITTED target branch has (engine/setup-plan.ts). Blueprint is never judged from skills lying around in a working tree, and never from a global `create-ai-blueprint` (it may be any old version). */
+export function discover(ctx: RepoCtx, opts: { network?: boolean; blueprintCli?: boolean; extraGithubHosts?: string[]; assessment?: Assessment | null } = {}): SetupReport {
   const root = ctx.repoRoot;
   const needsApproval: string[] = [];
   const blockers: string[] = [];
@@ -74,31 +74,20 @@ export function discover(ctx: RepoCtx, opts: { network?: boolean; blueprintCli?:
   const branch = git(root, ["rev-parse", "--abbrev-ref", "HEAD"]).out.trim() || null;
   const clean = git(root, ["status", "--porcelain"]).out.trim() === "";
 
-  // Blueprint
-  const skillsDir = join(root, ".claude", "skills");
-  const found = BLUEPRINT_SKILLS.filter((s) => (SKILL_ALIASES[s] ?? [s]).some((n) => existsSync(join(skillsDir, n, "SKILL.md"))));
-  const hasBlueprintDir = existsSync(join(root, "blueprint", "config.json"));
-  const bp: SetupReport["blueprint"] = { state: "unknown", skillsFound: found, skillsMissing: BLUEPRINT_SKILLS.filter((s) => !found.includes(s)), note: "" };
-  if (!hasBlueprintDir && found.length === 0) {
-    bp.state = "missing"; bp.note = "AI Blueprint is not installed in this repository.";
-    needsApproval.push("Install AI Blueprint (official: npx create-ai-blueprint@1.17.0, pinned to the version ESSPI is tested with; never @latest)");
-  } else {
-    if (opts.blueprintCli !== false) {
-      const r = run("create-ai-blueprint", ["status", "--json"], { cwd: root, timeoutMs: 60_000 });
-      if (r.code === 0) {
-        try {
-          const j = JSON.parse(r.out) as { blueprint?: { version?: string }; health?: string };
-          bp.version = j.blueprint?.version;
-          bp.note = `Blueprint health: ${j.health ?? "unknown"}`;
-        } catch { bp.note = "Could not parse 'create-ai-blueprint status --json'."; }
-      } else bp.note = "'create-ai-blueprint' is not on PATH; version read from files only.";
-    }
-    if (bp.version && !(gte(semver(bp.version), BLUEPRINT_COMPATIBLE.min) && semver(bp.version)[0] === BLUEPRINT_COMPATIBLE.maxMajor)) {
-      bp.state = "incompatible"; bp.note += ` Version ${bp.version} is outside the tested range (>=${BLUEPRINT_COMPATIBLE.min.join(".")} <${BLUEPRINT_COMPATIBLE.maxMajor + 1}). Never auto-upgraded; a compatible version will be proposed.`;
-      needsApproval.push(`Move Blueprint to a compatible version (current ${bp.version}); explicit approval required`);
-    } else if (bp.skillsMissing.length > 4 || !hasBlueprintDir) {
-      bp.state = "installed-not-configured"; needsApproval.push("Configure missing Blueprint pieces via /onboard (new) or /adopt (existing), only what is missing");
-    } else bp.state = "working";
+  // Blueprint: judged from the committed target branch only (the one every team starts from). The consolidated readiness section lists what is still needed and the single proposal for it.
+  const asm = opts.assessment ?? null;
+  const bp: SetupReport["blueprint"] = { state: "unknown", skillsFound: [], skillsMissing: [], note: "" };
+  if (!asm) {                                                                       // no committed target was assessed (library use): local files can only say "present" or "missing", never "working"
+    const local = existsSync(join(root, "blueprint", "config.json")) || existsSync(join(root, ".claude", "skills"));
+    bp.state = local ? "unknown" : "missing";
+    bp.note = local ? "Blueprint files exist in the working tree; whether they are committed and complete is judged by the readiness section." : "AI Blueprint is not installed in this repository.";
+    if (!local) needsApproval.push(`Install AI Blueprint (official: npx create-ai-blueprint@${PINNED_BLUEPRINT} --yes --claude, pinned to the version ESSPI is tested with; never @latest)`);
+  }
+  else if (!asm.installed) { bp.state = "missing"; bp.note = `AI Blueprint is not on the committed ${asm.target}. Setup installs the pinned ${PINNED_BLUEPRINT} for Claude Code after your approval (see the readiness section).`; }
+  else {
+    bp.version = asm.version;
+    bp.state = asm.version && gte(semver(asm.version), BLUEPRINT_COMPATIBLE.min) && semver(asm.version)[0] === BLUEPRINT_COMPATIBLE.maxMajor ? (asm.onboarding === "complete" ? "working" : "installed-not-configured") : "incompatible";
+    bp.note = `on committed ${asm.target}: ${asm.version ? `v${asm.version}` : "version unknown"}, onboarding ${asm.onboarding}, git.landing ${asm.landing ?? "not set"}.`;
   }
 
   // Project
@@ -122,9 +111,10 @@ export function discover(ctx: RepoCtx, opts: { network?: boolean; blueprintCli?:
     kind: existsSync(pkgFile) || git(root, ["rev-list", "--count", "HEAD"]).out.trim() !== "0" ? "existing" : "new",
     packageManager: pm, framework, scripts, hasTests: Boolean(scripts.test), hasCI, verifyCommand,
   };
-  if (!project.hasTests) needsApproval.push("No test script found: set up a unit test runner via Blueprint /tests (needs approval)");
-  if (!hasCI) needsApproval.push("No CI workflows found: add CI checks (significant configuration; needs approval)");
-  if (!verifyCommand) notes.push("No 'Verify:' command in AGENTS.md; verification would have no required command until one is defined.");
+  if (asm) { project.hasCI = asm.verify.ci; project.verifyCommand = asm.verify.command; }
+  if (!project.hasTests) notes.push("No test script found. Setup never invents a test suite: it reuses the checks that exist, or records a documented verification exception.");
+  if (!project.hasCI) notes.push("No CI workflow on the project (only a warning: pull requests get no automatic check).");
+  if (!project.verifyCommand) notes.push("No 'Verify:' command in AGENTS.md yet; the readiness section says how setup defines one (or records a documented exception).");
 
   // Environment
   const claudeV = run("claude", ["--version"], { timeoutMs: 15_000 }).out.trim().split(" ")[0];
@@ -164,6 +154,5 @@ export function formatReport(r: SetupReport): string {
   if (r.needsApproval.length) L.push("", "Needs your approval before anything is changed:", ...r.needsApproval.map((x) => `  - ${x}`));
   if (r.blockers.length) L.push("", "BLOCKERS (setup cannot be marked ready):", ...r.blockers.map((x) => `  - ${x}`));
   if (r.notes.length) L.push("", "Notes:", ...r.notes.map((x) => `  - ${x}`));
-  if (!r.needsApproval.length && !r.blockers.length) L.push("", "Nothing needs approval. Ready: team 1 is available (no session started).");
   return L.join("\n");
 }

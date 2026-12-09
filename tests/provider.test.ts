@@ -89,7 +89,8 @@ test("setup discovery is read-only and idempotent: reports missing Blueprint/CI/
   assert.deepEqual(a, b);
   assert.equal(a.blueprint.state, "missing");
   assert.ok(a.needsApproval.some((x) => /Blueprint/.test(x)));
-  assert.ok(a.needsApproval.some((x) => /CI/.test(x)));
+  assert.ok(a.notes.some((x) => /No CI workflow/.test(x)), "a missing CI workflow is a warning, never an approval or a blocker");
+  assert.ok(!a.needsApproval.some((x) => /CI/.test(x)));
   assert.equal(a.project.hasTests, true);
   assert.equal(a.remote.provider, "unknown");
   assert.equal(sh(f.work, "status", "--porcelain"), before);

@@ -19,7 +19,8 @@ import { previewStatus, startAutoPreview, startPreview, stopPreview, tailLog } f
 import { teamKey, TERMINAL_STATES, type Task, type TaskState } from "./types.ts";
 import { discover, formatReport } from "../scripts/setup-project.ts";
 import { checkBaseline } from "./blueprint.ts";
-import { applyLanding, formatLanding, landingBlockers, planLanding } from "./setup-landing.ts";
+import { applyLanding, finishSetup, formatLanding, formatSetupPlan, planLanding, planSetup, prepareSetup, recordVerifyException, setupBlockers } from "./setup-landing.ts";
+import { cleanupSetup } from "./setup-cleanup.ts";
 import type { Store } from "./state.ts";
 import "./livemon.ts";                                                                // registers the projection that keeps the live monitor's stage file current after every state change
 import { applyStatusline, disableStatusline, formatStatuslinePlan, planStatusline, setMonitorMode, setupStatusline, statuslineStatus } from "./statusline-setup.ts";
@@ -105,7 +106,7 @@ export function assertStatePresent(store: Store): void {
   throw new EsspiError("STATE_MISSING", `ESSPI's state for this repository is missing or hidden, but team worktrees exist (${names.join(", ")}). Most likely the state folder was deleted or moved, or 'esspi' is running inside a restricted environment that hides it (for example, your own Claude Code sandbox: exclude 'esspi *' there) (${store.ctx.stateDir}). Refusing to continue: working from an empty state could create duplicate teams or lose approvals.`);
 }
 
-const STATE_FREE_VERBS = new Set(["help", "setup-check", "setup-landing", "statusline", "paths", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
+const STATE_FREE_VERBS = new Set(["help", "setup-check", "setup-landing", "setup-prepare", "setup-finish", "setup-exception", "setup-cleanup", "statusline", "paths", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
 
 export function main(argv: string[]): number {
   const args = [...argv];
@@ -128,7 +129,7 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--after <team>] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs teamN | report teamN | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | setup-check [--apply] | setup-landing [plan|apply]\nAgent-only: plan-submit, verify-record, revisions-submit, report-prepare, advance, feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--after <team>] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs teamN | report teamN | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, advance, feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
@@ -138,11 +139,13 @@ export function main(argv: string[]): number {
       case "setup-check": {
         const apply = has(args, "--apply");
         if (apply) { consumeAuthorization(store, "setup-apply", "*", []); if (args.includes("--enable-workspace")) consumeAuthorization(store, "workspace", "enable", []); }
-        const report = discover(store.ctx, { blueprintCli: !has(args, "--no-blueprint-cli") });
-        const landing = planLanding(store);                         // read-only: fetches the remote, reads blueprint/ at the target
-        report.blockers.push(...landingBlockers(landing));
+        const cleaned = cleanupSetup(store);                        // a merged setup PR is confirmed with GitHub, then ESSPI's own setup worktree/branch are removed
+        const plan = planSetup(store);                              // read-only: fetches the remote, judges the COMMITTED target (never the working tree)
+        const report = discover(store.ctx, { assessment: plan.built.a });
+        report.blockers.push(...setupBlockers(plan));
         const monitorPlan = planStatusline(store.ctx.repoRoot);                       // read-only: the live monitor's proposal (only the user-level statusLine entry)
-        print(json ? JSON.stringify({ ...report, landing, monitor: monitorPlan }, null, 2) : `${formatReport(report)}\n\n${formatLanding(landing)}\n\n${formatStatuslinePlan(monitorPlan)}`);
+        print(json ? JSON.stringify({ ...report, setup: { state: plan.state, id: plan.built.id, items: plan.built.a?.items ?? [], scope: plan.built.scope, steps: plan.steps, blockers: plan.built.blockers }, cleanup: cleaned, monitor: monitorPlan }, null, 2)
+          : `${formatReport(report)}\n\n${cleaned.action === "cleaned" || cleaned.action === "kept" && cleaned.detail.includes("merged") ? `${cleaned.detail}\n\n` : ""}${formatSetupPlan(plan)}\n\n${formatStatuslinePlan(monitorPlan)}`);
         if (apply) {
           if (report.blockers.length) { print("\nNot saving: blockers must be resolved first."); return 2; }
           const wantWs = has(args, "--enable-workspace");
@@ -154,6 +157,20 @@ export function main(argv: string[]): number {
         }
         return report.blockers.length ? 2 : 0;
       }
+      case "setup-prepare": {
+        const r = prepareSetup(store, "full");
+        print(json ? JSON.stringify(r, null, 2) : [`Setup ${r.resumed ? "resumed" : "prepared"} in ${r.worktree} (branch ${r.branch}, from the committed target ${r.baseSha.slice(0, 8)}). Approved scope ${r.id}.`, "", r.done ? "No agent steps are needed: run  esspi setup-finish" : r.brief].join("\n"));
+        return 0;
+      }
+      case "setup-finish": {
+        const r = finishSetup(store);
+        print(r.already ? `Setup PR #${r.pr.number} is already open: ${r.pr.url}. Merge it in GitHub; ESSPI removes its setup worktree and branch after GitHub confirms the merge.`
+          : [`Setup branch ${r.branch} pushed${r.rebased ? " (rebased onto the moved target first)" : ""}. ${r.created ? "Opened" : "Found"} setup PR #${r.pr.number}: ${r.pr.url}`, `Changed: ${r.changed.join(", ")}`, ...(r.warnings.length ? ["Warnings (not blocking):", ...r.warnings.map((w) => `  - ${w}`)] : []),
+            "This is NOT a merge and nothing was pushed to the target branch. Review it and squash-merge it in GitHub; ESSPI then removes its setup worktree and branch once GitHub confirms the merge into the target. Run /esspi-ai-dev:setup afterwards to confirm READY."].join("\n"));
+        return 0;
+      }
+      case "setup-exception": { print(recordVerifyException(store, args.join(" "))); return 0; }
+      case "setup-cleanup": { const c = cleanupSetup(store); print(c.detail); return 0; }
       case "setup-landing": {
         const sub = args[0] ?? "plan";
         if (sub === "plan") { print(formatLanding(planLanding(store))); return 0; }

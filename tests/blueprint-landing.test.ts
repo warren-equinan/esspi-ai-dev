@@ -343,15 +343,16 @@ test("setup refuses to commit anything outside what the Blueprint updater manage
   throwsCode(() => applyLanding(g.store), "UPGRADE_FAILED", /nothing was committed or pushed/);
   assert.equal(sh(g.f.origin, "branch", "--list", SETUP_BRANCH), "");
   recordAuthorization(store, { action: "setup-apply", scope: "*", flags: [`hash:${planLanding(store).id}`] });
-  throwsCode(() => applyLanding(store), "SETUP_BRANCH_EXISTS");                         // a leftover attempt is never overwritten
+  throwsCode(() => applyLanding(store), "UNEXPECTED_CHANGES", /src-evil\.ts/);          // a leftover attempt is RESUMED (never overwritten): the stray file still blocks the PR
+  assert.ok(existsSync(join(store.ctx.worktreesDir, "setup-landing", "src-evil.ts")), "the leftover worktree and its files were not touched");
 });
 
-test("a malformed config is a blocker for the developer, never rewritten; a missing Blueprint says install first", () => {
+test("a malformed config is a blocker for the developer, never rewritten; a missing Blueprint is installed by the same approved setup", () => {
   const { f, store } = oldBlueprint();
   writeFileSync(join(f.work, "blueprint", "config.json"), "{ not json"); sh(f.work, "add", "-A"); sh(f.work, "commit", "-q", "-m", "bad"); sh(f.work, "push", "-q", "origin", "main");
   const p = planLanding(store); assert.equal(p.kind, "blocked"); assert.match(p.blockers.join(), /not valid JSON.*will not rewrite/);
   const bare = makeFixture(); sh(bare.work, "rm", "-rq", "blueprint"); sh(bare.work, "commit", "-qm", "no blueprint"); sh(bare.work, "push", "-q", "origin", "main");
-  const q = planLanding(openStore(bare.work)); assert.equal(q.kind, "install-first"); assert.match(q.blockers.join(), /install the pinned 1\.17\.0/);
+  const q = planLanding(openStore(bare.work)); assert.equal(q.kind, "needs-change"); assert.equal(q.needsInstall, true); assert.deepEqual(q.blockers, []); assert.match(q.steps.join("\n"), /Install AI Blueprint 1\.17\.0.*--claude.*never @latest/);
 });
 
 // ---- no duplicate publishing; /complete runs after verification ------------------------------------------------------------------------------------------------

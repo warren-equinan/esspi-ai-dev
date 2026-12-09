@@ -1,6 +1,6 @@
 # ESSPI AI-Dev
 
-`0.1.0-beta.6` · Public Beta · GitHub
+`0.1.0-beta.7` · Public Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). Assign features and fixes to independent Claude sessions, manage their progress through a shared TypeScript coordinator, and review verified changes in local previews before publishing pull requests.
 
@@ -32,7 +32,7 @@ It automates the **workflow**, not the decision to develop or publish unapproved
 | Multi-session orchestration | Assign tasks to independent Claude sessions with shared coordinator state, separate branches, worktrees and approvals. |
 | Task ownership and dependencies | Reserve build-plan items for individual teams and queue dependent tasks until prerequisite PRs merge. |
 | Consolidated agent responsibilities | Combine related planning and verification work to reduce handoffs, with advanced review when risk warrants it. |
-| Standard pull-request landing | Setup puts AI Blueprint's `git.landing: "pull-request"` on your baseline through one setup PR you approve and merge. Teams cannot start before it is landed. |
+| One-PR setup | Setup judges your committed baseline and lands Blueprint install/adoption, overview, Verify and `git.landing: "pull-request"` through ONE setup PR you approve and merge; resumable, with safe automatic cleanup after the merge. Teams cannot start before the landing policy is merged. |
 | Developer-controlled approvals | Plan Approval, conditional Revision Approval, PR Creation Approval and manual GitHub merge. Setup and exceptional actions have their own authorization. |
 | Independent verification | Review implementation against the approved specification and run validation before publishing. |
 | GitHub integration | Track pull requests, detect merges and synchronize eligible branches safely. |
@@ -255,25 +255,33 @@ Open your existing project in VS Code or a terminal and start Claude Code there.
 
 Setup performs read-only discovery first, checks AI Blueprint and GitHub readiness, and applies only approved changes. Its report ends with the proposed **live workflow monitor** (a single `statusLine` entry in your user settings; see [Live workflow monitor](#live-workflow-monitor)); typing the setup request also covers it, and `/esspi-ai-dev:monitor disable` turns it off for good. Run it once per project; it is safe to run again when checking readiness.
 
-**AI Blueprint pull-request landing is the standard.** Team Mode needs AI Blueprint **1.12.0 or later** (tested and recommended: **1.17.0**) with `git.landing: "pull-request"` on the branch every team starts from. Setup detects what is missing and shows a proposal with an id, for example:
+**Setup is one pull request, judged from your committed branch.** Team Mode needs AI Blueprint **1.12.0 or later** (tested and recommended: **1.17.0**) with `git.landing: "pull-request"` and a completed Blueprint onboarding on the branch every team starts from. Setup reads that **committed** branch (not your working tree, and never a globally installed Blueprint CLI, which may be any old version), shows what is missing, and proposes everything as ONE change with an id:
 
 ```text
-Blueprint pull-request landing (Team Mode standard, needs AI Blueprint >= 1.12.0): NOT READY
-  baseline origin/main (9c009421): Blueprint 1.9.0, git.landing not set
-  Proposed change (needs your approval):
-    * Upgrade AI Blueprint 1.9.0 to the pinned 1.17.0 (never @latest) ...
+ESSPI Team Mode readiness: AWAITING YOUR APPROVAL
+  committed target origin/main (9c009421)
+  NEED AI Blueprint installed on the committed target: not on origin/main (a local, uncommitted install does not count ...)
+  NEED Blueprint onboarding complete (AGENTS.md tuned to this project): AGENTS.md is missing
+  NEED A Verify command, or a documented exception: none defined
+  warn A CI workflow runs Verify: no .github/workflows file ... (not blocking)
+  ok   Roadmap (build plan): no roadmap yet: that is fine, teams can start from a free task title; ESSPI never invents roadmap entries
+  Proposed setup (needs your approval):
+    * Install AI Blueprint 1.17.0 for Claude Code (npx create-ai-blueprint@1.17.0 --yes --claude; never @latest, never --force, only the Claude adapter). Your existing AGENTS.md/CLAUDE.md are kept as they are.
     * Set "git": { "landing": "pull-request" } in blueprint/config.json; every other key is preserved.
-    * Do it on a dedicated branch (esspi/setup-blueprint-landing) in its own worktree ... push only that branch and open ONE pull request. Nothing is pushed to origin/main. You merge the PR in GitHub.
+    * Run Blueprint's /onboard for this new project (asks only what cannot be determined).
+    * Define ONE Verify command and matching CI with Blueprint's /ci, reusing the checks the project already has.
   To approve exactly this proposal, type:  /esspi-ai-dev:setup approve 3fa91c20
 ```
 
-You approve exactly that proposal by typing it yourself:
+You approve exactly that proposal by typing it yourself (`/esspi-ai-dev:setup approve 3fa91c20`). ESSPI then, in its own worktree started from the committed target:
 
-```text
-/esspi-ai-dev:setup approve 3fa91c20
-```
+1. installs or updates Blueprint with the pinned installer and sets `git.landing` (deterministic; an existing `AGENTS.md` is set aside for the installer and restored byte for byte, an existing `CLAUDE.md` only gains `@AGENTS.md`);
+2. prints a **setup brief** (project name, stack, scripts, existing files, and the answers to Blueprint's usual questions: commit the Blueprint files, current stack is intentional) and lets the Setup Agent run Blueprint's own `/adopt` (existing code) or `/onboard` (new project), `/overview` (only when the plans are real) and `/ci` (when Verify is missing). ESSPI does not reimplement them, never asks for a roadmap, and never invents roadmap items or a test suite; with no meaningful check the agent asks once for a reason, recorded as a **documented verification exception** in the committed `.esspi-ai-dev.json`;
+3. validates (required items satisfied, only allowed files changed, none of your own files deleted or gutted, Blueprint's pinned `status --json` agrees), commits, pushes **only** `esspi/setup-blueprint-landing` (never the target branch, never forced) and opens **one** pull request. **You review and squash-merge it.**
 
-ESSPI then makes the change in a separate worktree, pushes only the branch `esspi/setup-blueprint-landing` (never the target branch) and opens one pull request. **You review and merge it.** Teams can start once the merged baseline passes the check; until then `/esspi-ai-dev:team` refuses with `BASELINE_NOT_READY` and says what is missing. An already compatible version is never upgraded. `esspi status` shows "Blueprint landing: READY / NOT READY" (the upgrade step appears only when the installed Blueprint is older than 1.12.0). Existing teams, branches and recovery are never blocked by this check.
+The approval id hashes *what* will be done, not the commit it starts from: an unrelated commit on the target keeps it valid (setup carries on from the new base); if the committed target changes what has to be done, ESSPI asks you to approve the new proposal. Setup is resumable and idempotent: an interrupted run continues from where it stopped without a second install, and two requests at once run one after the other. After GitHub confirms that the setup PR was **merged into the expected target branch**, the monitor removes ESSPI's own setup worktree and local branch (merge, squash or rebase), and only if the worktree is clean and the branch is exactly what was pushed; the remote branch is left to GitHub, and team worktrees are never touched.
+
+Readiness has six states: **READY**, **READY with warnings** (no CI workflow, no roadmap yet, an older but compatible Blueprint), **SETUP REQUIRED** (setup in progress), **AWAITING YOUR APPROVAL**, **AWAITING PR MERGE**, **BLOCKED**. A missing roadmap or CI workflow never blocks a team: you can always start one with a free task title. Until the landing policy is on the merged baseline `/esspi-ai-dev:team` refuses with `BASELINE_NOT_READY`. Existing teams, branches and recovery are never blocked by this check.
 
 ## Quick start
 
@@ -710,4 +718,4 @@ Development dependencies are for tooling only. The supplied Beta.5 release repor
 | [Benchmarks](bench/README.md) | Measurement tooling and methodology |
 | [Changelog](CHANGELOG.md) | Release history |
 
-The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.6`. Confirm the current repository publication status and manifest version before distribution.
+The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.7`. Confirm the current repository publication status and manifest version before distribution.

@@ -97,6 +97,11 @@ const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = 
   workspace: { roles: [null], why: "The editor view is managed on the developer's request by the Team Orchestrator session, never by sub-agents." },
   recover: { roles: [null], why: "Recovery is run by the developer's orchestrator session, from the main checkout, never by sub-agents." },
   activate: { roles: [null], why: "Only the Team Orchestrator session activates queued teams." },
+  "setup-prepare": { roles: [null], why: "Setup is prepared by the developer's orchestrator session after their typed approval, never by sub-agents." },
+  "setup-finish": { roles: [null, "setup"], why: "Only the Setup Agent or the orchestrator session finishes a setup; it validates before anything is published." },
+  "setup-exception": { roles: [null, "setup"], why: "Only the Setup Agent or the orchestrator session records a documented verification exception." },
+  "setup-landing": { roles: [null], why: "The setup pull request is prepared by the developer's orchestrator session after their typed approval." },
+  "setup-cleanup": { roles: [null], why: "Only the orchestrator session cleans up ESSPI's own setup leftovers." },
 };
 /** Verbs that act on ONE team's task: a task-bound session may only target its own team. */
 const TEAM_BOUND = new Set(["plan-submit", "verify-record", "revisions-submit", "report-prepare", "advance", "publish", "conflict-propose", "sync-complete", "request-changes", "stop", "resume", "cancel"]);

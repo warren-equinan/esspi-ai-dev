@@ -154,7 +154,24 @@ export interface RepoMeta {
 export interface FeatureReservation { key: string; id?: number; title: string; branch: string; planned: boolean }
 
 /** The setup branch/PR that lands the Blueprint landing policy (and a pinned Blueprint upgrade). Not a team. */
-export interface SetupLanding { hash: string; branch: string; worktree: string; baseSha: string; preparedAt: string; pr?: { number: number; url: string }; publishedAt?: string }
+export interface SetupLanding {
+  hash: string; branch: string; worktree: string; baseSha: string; preparedAt: string; pr?: { number: number; url: string }; publishedAt?: string;
+  /** Beta.7 consolidated setup (install / adopt / overview / verify / landing in ONE setup PR). Absent on records written by the legacy `setup-landing apply`. */
+  flow?: "consolidated";
+  phase?: "prepared" | "published" | "merged" | "cleaned";
+  /** The scope id the developer approved (hash of WHAT will be done, not of the commit it starts from). */
+  approvedId?: string; scope?: SetupScope; target?: string;
+  /** "landing" = only the policy (install/update/config); "full" = also adoption, overview and Verify. */
+  mode?: "full" | "landing";
+  /** The exact head that was pushed; cleanup removes the local branch only when its tip is this commit. */
+  headSha?: string; mergedAt?: string; cleanedAt?: string; note?: string;
+}
+/** What a setup run will do. Hashing THIS (never the base commit) makes the approval survive an unrelated change of the target branch and expire when the scope changes. */
+export interface SetupScope {
+  install: boolean; update: boolean; config: boolean;
+  adoption: "adopt" | "onboard" | null; overview: boolean; verify: "ci" | "exception" | null;
+  pinned: string; fromVersion?: string;
+}
 
 /** A developer-typed request for an action that starts project code or changes the developer's environment (see authorize.ts). */
 export interface Authorization {

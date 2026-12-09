@@ -12,6 +12,7 @@ import { markState, transition, isTerminal } from "./workflow.ts";
 import { now, shortHash } from "./util.ts";
 import { checkpointRunDir } from "./rundir.ts";
 import { safeReconcile } from "./workspace.ts";
+import { cleanupSetup } from "./setup-cleanup.ts";
 
 export interface TickReport { ran: boolean; reason?: string; changes: string[]; offline?: boolean }
 
@@ -114,6 +115,8 @@ export function tick(store: Store, opts: { force?: boolean } = {}): TickReport {
     // After a confirmed merge (or any target move): synchronize the teams that are idle at a safe checkpoint, then say what happened to everyone else.
     const moved = changes.some((c) => /moved to|MERGED/.test(c));
     if (moved && cfg.autoSyncOnMerge) for (const line of autoSync(store)) changes.push(line);
+    try { const c = cleanupSetup(store); if (c.action === "cleaned" || c.action === "merged") changes.push(c.detail); }       // setup PR merged into the expected target: remove ESSPI's own setup leftovers
+    catch (e) { store.event("setup-cleanup-failed", { err: (e as Error).message }); }
     if (changes.length) {
       store.mutate((s) => {
         for (const c of changes) {
