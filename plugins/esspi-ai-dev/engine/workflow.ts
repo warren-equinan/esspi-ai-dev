@@ -18,7 +18,8 @@ const T: Record<string, TaskState[]> = {
   WAITING_REVISION_APPROVAL: ["REVISING", "PROPOSING_REVISIONS"],
   REVISING: ["VERIFYING", "WAITING_PLAN_APPROVAL", "PROPOSING_REVISIONS", "PLANNING"],                      // the last two: a "minor" cycle turned out to need approval / a new plan
   PREPARING_FINAL_REPORT: ["WAITING_PR_CREATION_APPROVAL", "VERIFYING", "PROPOSING_REVISIONS", "ADVANCED_REVIEW"],
-  WAITING_PR_CREATION_APPROVAL: ["PUBLISHING", "PROPOSING_REVISIONS", "VERIFYING", "PREPARING_FINAL_REPORT"],
+  WAITING_PR_CREATION_APPROVAL: ["COMPLETING", "PUBLISHING", "PROPOSING_REVISIONS", "VERIFYING", "PREPARING_FINAL_REPORT"],       // COMPLETING: Blueprint's /complete, authorized by that approval; PUBLISHING directly when it is not needed or already valid
+  COMPLETING: ["PUBLISHING", "PREPARING_FINAL_REPORT", "PROPOSING_REVISIONS", "VERIFYING"],
   PUBLISHING: ["PR_CREATED", "WAITING_PR_CREATION_APPROVAL", "PREPARING_FINAL_REPORT"],
   PR_CREATED: ["WAITING_CI"],
   WAITING_CI: ["WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PROPOSING_REVISIONS", "VERIFYING", "COMPLETED"],
@@ -85,9 +86,20 @@ export function transition(s: State, task: Task, to: TaskState, opts: { store?: 
       throw new EsspiError("GATE_REVISIONS", "Applying revisions requires approval of the exact current revision proposal (or a developer-typed minor change request / a bounded routine repair).");
     }
   }
+  if (to === "COMPLETING" && from !== "COMPLETING") {
+    // Blueprint's /complete (archive, build-plan update, work commit) is authorized by the very approval that authorizes the PR: the exact current report, signed.
+    if (!task.report || !isApproved(s, task, "pr", task.report.hash, opts.store)) {
+      throw new EsspiError("GATE_PR", "Blueprint's /complete needs PR Creation Approval for the exact current code version and PR metadata.");
+    }
+  }
   if (to === "PUBLISHING") {
     if (!task.report || !isApproved(s, task, "pr", task.report.hash, opts.store)) {
       throw new EsspiError("GATE_PR", "Publishing requires PR Creation Approval for the exact current code version and PR metadata.");
+    }
+    // A task started under the new order carries a completion record; it can be published only once the engine validated /complete. (No record = started before Beta.8, where
+    // completion came first; `publish` itself then checks the Git evidence.)
+    if (task.completion && task.completion.state !== "validated") {
+      throw new EsspiError("GATE_COMPLETION", `Blueprint's /complete has not been validated for this task${task.completion.failure ? ` (${task.completion.failure.reason})` : ""}. Nothing is pushed until 'esspi complete-record' accepts it.`);
     }
   }
   if (to === "COMPLETED" && task.pr?.state !== "MERGED") {

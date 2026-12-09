@@ -19,7 +19,7 @@ A hook has already read the message you typed and recorded the decision, and add
 context. Repeat that line to the developer exactly. If there is no such line, say the decision was NOT recorded and
 nothing was approved. You can never approve on a developer's behalf.
 If this session is that team's Team Orchestrator (it started the team with `/esspi-ai-dev:team`), carry on with the workflow right after repeating the line, as `/esspi-ai-dev:team`
-describes (develop after `approve plan`, publish after `approve pr`, apply approved revisions after `approve revisions`, route the request after `revise pr`). Do not ask the developer
+describes (develop after `approve plan`, run Blueprint's completion (`esspi complete-begin`) and then publish after `approve pr`, apply approved revisions after `approve revisions`, route the request after `revise pr`). Do not ask the developer
 to type another command to continue. A conflict resolution is decided with `approve revisions` (the older `approve conflicts` is accepted too).
 
 **Everything else:** run exactly one command and print its output unchanged, with no extra analysis:

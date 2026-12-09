@@ -159,3 +159,28 @@ export function specStatus(worktree: string, base: string, approved: { hash: str
   if (problems.length) return { kind: "drift", via: "archive", why: `no usable archived spec: ${problems.join("; ")}`, diff: "(archive rejected before comparison)", searched };
   return { kind: "drift", via: "missing", why: searched.length ? "the active spec was reset and no readable archived spec was found" : "Blueprint's active spec is missing or was reset, and no archived spec was found under blueprint/history/{features,fixes,rollbacks}/", diff: "(spec file not found)", searched };
 }
+
+// ---- completion helpers (Beta.8) -----------------------------------------------------------------------------------------------------------------------
+
+export interface CompletionAnnotation { schemaVersion?: number; branch?: string; head?: string; baseCommit?: string; sourceTree?: string; landing?: string; specSha256?: string; specBytes?: number }
+
+/** The fields of Blueprint's completion annotation comment, or null when the archive has none (or it is not valid JSON). */
+export function parseAnnotation(text: string): CompletionAnnotation | null {
+  const m = ANNOTATION.exec(text);
+  if (!m) return null;
+  try { const j = JSON.parse(m[1]!) as CompletionAnnotation; return j && typeof j === "object" ? j : null; } catch { return null; }
+}
+
+/** "feature" or "fix" from the spec's own heading (Blueprint 1.17 has no other kinds). */
+export function specKind(md: string | null): "feature" | "fix" | null {
+  if (!md) return null;
+  if (/^# Fix\b/im.test(md)) return "fix";
+  if (/^# Feature\b/im.test(md)) return "feature";
+  return null;
+}
+
+/** Where the spec's own Design reference / scope text names the throwaway prototypes folder. Only then may /complete's cleanup delete it. */
+export function namesPrototypes(sections: Record<string, string[]> | undefined): boolean {
+  if (!sections) return false;
+  return Object.entries(sections).some(([name, lines]) => name !== "(feature)" && lines.some((l) => /(^|[\s`'"(/])prototypes\//i.test(l)));
+}

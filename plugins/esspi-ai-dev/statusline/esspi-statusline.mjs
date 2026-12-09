@@ -171,7 +171,7 @@ export function layout(view, opts) {
 
   // --- compact views
   const current = sf.stages.find((s) => ["running", "awaiting", "interrupted", "failed"].includes(s.status)) ?? sf.stages.find((s) => s.status === "pending") ?? sf.stages[sf.stages.length - 1];
-  const SHORT = { setup: "Setup", scout: "Scout", plan: "Plan", planApproval: "Approve", dev: "Dev", verify: "Verify", advanced: "Review", preview: "Preview", prApproval: "PR-OK", prCreate: "PR", merge: "Merge", complete: "Done" };
+  const SHORT = { setup: "Setup", scout: "Scout", plan: "Plan", planApproval: "Approve", dev: "Dev", verify: "Verify", advanced: "Review", preview: "Preview", prApproval: "PR-OK", blueprint: "Complete", prCreate: "PR", merge: "Merge", complete: "Done" };
   const ribbon = () => {
     const parts = sf.stages.map((s) => {
       const t = s.timed && s.status === "running" ? ` ${fmtDur(stageTime(s, now))}` : "";

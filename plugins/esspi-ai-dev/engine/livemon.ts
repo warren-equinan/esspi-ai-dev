@@ -68,7 +68,7 @@ export const roleOf = (agentType: string): string => String(agentType ?? "").rep
 const RANK: Partial<Record<TaskState, number>> = {
   IDLE: 0, QUEUED: 0, INITIALIZING: 0, ANALYZING: 1, PLANNING: 2, WAITING_PLAN_APPROVAL: 3,
   DEVELOPING: 4, PROPOSING_REVISIONS: 4, WAITING_REVISION_APPROVAL: 4, REVISING: 4, VERIFYING: 5, ADVANCED_REVIEW: 6,
-  PREPARING_FINAL_REPORT: 7, WAITING_PR_CREATION_APPROVAL: 8, PUBLISHING: 9, PR_CREATED: 9, WAITING_CI: 10, WAITING_HUMAN_REVIEW: 10, WAITING_HUMAN_MERGE: 10, COMPLETED: 11,
+  PREPARING_FINAL_REPORT: 7, WAITING_PR_CREATION_APPROVAL: 8, COMPLETING: 9, PUBLISHING: 10, PR_CREATED: 10, WAITING_CI: 11, WAITING_HUMAN_REVIEW: 11, WAITING_HUMAN_MERGE: 11, COMPLETED: 12,
 };
 const STOPPED: TaskState[] = ["PAUSED", "BLOCKED"];
 const ms = (a: string, b: string): number => Math.max(0, Date.parse(b) - Date.parse(a));
@@ -206,16 +206,28 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
     if (live === "WAITING_PR_CREATION_APPROVAL") active(v, { awaiting: "Awaiting you" });
     else if (cur > 8) { v.status = "done"; v.detail = "Approved"; }
   }
+  // Blueprint Completion: Blueprint's /complete, authorized by the PR Creation Approval just given and validated by the engine before anything is pushed
+  {
+    const v = add({ id: "blueprint", label: "Blueprint Completion", status: "pending", detail: "Pending" });
+    const rec = task.completion;
+    if (live === "COMPLETING") {
+      if (rec?.failure && !failedNow && !stoppedNow) { v.status = "failed"; v.detail = rec.failure.kind === "material" ? "Changed code" : "Blocked"; }
+      else active(v);
+    } else if (cur > 9) {
+      if (!task.plan?.specContract) { v.status = "skipped"; v.detail = "No spec"; }
+      else { v.status = "done"; v.detail = rec?.adopted || !rec ? "Already done" : "Validated"; }
+    }
+  }
   // PR Creation
   {
     const v = add({ id: "prCreate", label: "PR Creation", status: "pending", detail: "Pending" });
     if (live === "PUBLISHING") active(v);
-    else if (cur > 9 || (cur === 9 && task.pr?.number)) { v.status = "done"; v.detail = task.pr?.number ? `PR #${task.pr.number}` : "Created"; }
+    else if (cur > 10 || (cur === 10 && task.pr?.number)) { v.status = "done"; v.detail = task.pr?.number ? `PR #${task.pr.number}` : "Created"; }
   }
   // Awaiting Merge
   {
     const v = add({ id: "merge", label: "Awaiting Merge", status: "pending", detail: "Pending" });
-    if (cur === 10) active(v, { awaiting: live === "WAITING_CI" ? "Awaiting CI" : live === "WAITING_HUMAN_REVIEW" ? "Awaiting review" : "Awaiting merge" });
+    if (cur === 11) active(v, { awaiting: live === "WAITING_CI" ? "Awaiting CI" : live === "WAITING_HUMAN_REVIEW" ? "Awaiting review" : "Awaiting merge" });
     else if (state === "COMPLETED") { v.status = "done"; v.detail = "Merged"; }
   }
   // Task Completion

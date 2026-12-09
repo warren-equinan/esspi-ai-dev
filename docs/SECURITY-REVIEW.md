@@ -1,6 +1,6 @@
 # Security and integrity review: findings, what was fixed, what remains
 
-Status (release candidate 0.1.0-beta.7; sections 1 to 7 are unchanged from Beta.2 except as noted in sections 8 to 11): findings 1 to 5 and 7 below are **implemented and tested**. **The ESSPI-managed OS sandbox (item 6) was removed in 0.1.0-beta.2**; its findings are kept
+Status (release candidate 0.1.0-beta.8; sections 1 to 7 are unchanged from Beta.2 except as noted in sections 8 to 11): findings 1 to 5 and 7 below are **implemented and tested**. **The ESSPI-managed OS sandbox (item 6) was removed in 0.1.0-beta.2**; its findings are kept
 below as history. ESSPI does **not** claim filesystem security isolation: Git worktrees isolate development, and the guard hooks are best-effort. See "Current posture" and "Remaining limitations".
 
 ## Current posture (Beta.2, still true in Beta.3 and Beta.4)
@@ -60,7 +60,7 @@ present again in Beta.2 and are reduced only by the best-effort controls above. 
 - **Never to the target branch.** The only branch pushed is `esspi/setup-blueprint-landing` (never forced, upstream set), and a pull request is opened for you to merge. An existing setup branch or open setup PR is reused or refused, never overwritten.
 - **Readiness gate fails closed.** Without a verifiable remote baseline carrying the policy, no team worktree is created and nothing is published. Recovery is not gated, so existing work can always be backed up or restored.
 - **Local default branch.** ESSPI fast-forwards it only when merely behind (`merge --ff-only` in a clean checkout, or a compare-and-swap `update-ref` when it is not checked out), under a lock; dirty, ahead and diverged states are refused. Nothing is reset, deleted or overwritten.
-- **Blueprint and ESSPI approvals.** Blueprint's own commit and landing questions are skill text the model follows. They are **not enforceable in code**; the guard still denies push, `gh pr create` and merge for the team session, so even a model that asks and is answered cannot publish through Blueprint. The `blueprint/` write window in the final-report state exists only for `/complete`; code edits stay denied.
+- **Blueprint and ESSPI approvals.** Blueprint's own commit and landing questions are skill text the model follows. They are **not enforceable in code**; the guard still denies push, `gh pr create` and merge for the team session, so even a model that asks and is answered cannot publish through Blueprint. Since Beta.8 the `blueprint/` write window (planning states plus `COMPLETING`) exists for `/complete`, which now runs only after PR Creation Approval; code edits, push, `gh pr create` and merge stay denied, and `publish` refuses until `complete-record` has validated the Git state (see section 11).
 - **Preview authorization** is revoked when a task is cancelled, completed or failed, and a manual stop is respected; automatic starts are bounded.
 
 ## 10. Beta.5:  the spec lifecycle across Blueprint's /complete (tests/spec-complete.test.ts)
@@ -97,3 +97,11 @@ present again in Beta.2 and are reduced only by the best-effort controls above. 
 - Glob/Grep checks apply to task-bound sessions; an unbound developer-level session may search the project (never credentials/state).
 - GitHub branch protection, required reviews/CI and a least-privilege token remain the real boundary for publishing.
 - **Blueprint compatibility beyond 1.17.0 is unverified.** The policy check reads `blueprint/config.json` and the manifest; a later Blueprint that moves them is reported as not ready, not guessed at.
+
+## 11. Beta.8: Blueprint `/complete` after PR Creation Approval (tests/complete-after-approval.test.ts)
+- **Authorization.** `COMPLETING` is reachable only through a signed `approve pr` for the report hash; the claim is written atomically with the approval, by the UserPromptSubmit hook only. The `complete-*` verbs are orchestrator-only (shellguard role rules) and not callable from agents.
+- **No concurrent `/complete`.** A lease token under the state lock (15 minute TTL; takeover only after expiry; `stop` and `recover` clear it) is required by `complete-record` and `complete-fail`. Six real processes racing yield exactly one lease.
+- **Validated from Git, not from the model's word.** `complete-record` requires exactly one new commit whose sole parent is the reviewed head, every changed path on the Blueprint bookkeeping allow-list, an archive matching the approved contract and annotated for this branch, no open or fixed-but-unreviewed P0/P1 finding, and no remote copy of the branch. `prototypes/` deletions only if the approved spec names the folder. Anything else is a material change: approval invalidated, review again.
+- **Publish gate.** `workflow.ts` (`GATE_COMPLETION`) and `publish` (`NOT_COMPLETED`) re-read Git. The approval hash is unchanged and still binds the reviewed code; the validated completion head is accepted only for that approval.
+- **Unenforceable part.** Blueprint's own commit and landing questions are skill text. A model that skips or mis-runs `/complete` is stopped by validation, not prevented; it still cannot push, open a PR or merge.
+- **Same-user trust is unchanged:** the completion record and lease are files in the developer's account; the checks make accidental and agent-made edits visible, not impossible.

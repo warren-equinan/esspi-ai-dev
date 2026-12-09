@@ -75,6 +75,11 @@ export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: 
       const a = recordTaskPreviewAuth(store, team);
       next = a ? " This approval also authorized the 'Local preview' shown in the plan: start it yourself with 'esspi preview start team" + team + " --auto' after verification passes." : "";
     }
+    if (r.ok && type.toLowerCase() === "pr" && decision.toLowerCase() === "approve") {
+      next = r.task?.state === "COMPLETING"
+        ? ` This approval authorizes BOTH Blueprint's /complete AND the push + PR (never a merge). Run 'esspi complete-begin team${team}' now and follow it: run /complete (this approval is its commit approval), then 'esspi complete-record', then 'esspi publish'. If a completion is already running in another session, complete-begin refuses; do not start a second one.`
+        : ` This approval authorizes the push + PR (never a merge); Blueprint's /complete is not needed (${r.task?.completion ? "already done and still valid" : "no Blueprint spec to archive, or already archived"}). Run 'esspi publish team${team}'.`;
+    }
     if (r.ok && type.toLowerCase() === "pr" && (decision.toLowerCase() === "revise" || (decision.toLowerCase() === "reject" && feedback))) {
       next = ` Classify the request and route it: 'esspi feedback-route team${team} minor' (small, inside the approved plan's files and requirements; applied without Revision Approval), '... substantive' (a bigger technical change; needs the developer's Revision Approval), or '... material' (it changes the requirements or acceptance criteria; back to planning for a fresh Plan Approval). When unsure, choose the stricter route. Never split a substantive change into small ones.`;
     }
@@ -105,7 +110,7 @@ export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
     for (const task of Object.values(store.read().tasks)) {
       if (isTerminal(task.state)) continue;
       const p = describePending(task);
-      lines.push(`team ${task.team} [${task.state}] ${task.title}${p ? ` — ${p.what}` : ""}${task.sync.state === "STALE" ? " — target branch moved (sync stale)" : ""}`);
+      lines.push(`team ${task.team} [${task.state}] ${task.title}${p ? ` — ${p.what}` : ""}${task.sync.state === "STALE" ? " — target branch moved (sync stale)" : ""}${task.state === "COMPLETING" ? ` — Blueprint's /complete is authorized and in progress (or interrupted): run 'esspi complete-status team${task.team}', then 'esspi complete-begin team${task.team}'; never start /complete without it` : ""}`);
     }
     if (lines.length) { const st = ensureWatcher(store); lines.push(st.line); }
     const amb = ambient(input.cwd ?? process.cwd()).additionalContext;

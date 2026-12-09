@@ -14,8 +14,8 @@ import { Store } from "./state.ts";
 import type { State, Task } from "./types.ts";
 import { isTerminal, PLANNING_STATES, WRITE_STATES } from "./workflow.ts";
 
-/** Blueprint's own files (specs, plans, archive) are written while planning and by /complete, which runs after verification and sync, just before the final report. */
-const blueprintWritable = (st: string): boolean => (PLANNING_STATES as string[]).includes(st) || st === "PREPARING_FINAL_REPORT";
+/** Blueprint's own files (specs, plans, archive) are written while planning, and by /complete, which runs only after PR Creation Approval (COMPLETING). The spec stays untouched through development, verification, the preview and revisions. */
+const blueprintWritable = (st: string): boolean => (PLANNING_STATES as string[]).includes(st) || st === "COMPLETING";
 
 export interface HookInput {
   tool_name?: string;
@@ -181,6 +181,7 @@ export function decide(input: HookInput): Verdict {
       cwd, role, session, state, ctx, extraProtected: cfg.protectedPaths,
       writable: Boolean(session && (WRITE_STATES.includes(session.state) || session.sync.state === "SYNCING")),
       planning: Boolean(session && blueprintWritable(session.state)),
+      completing: Boolean(session && session.state === "COMPLETING"),
       syncing: Boolean(session && session.sync.state === "SYNCING"),
     });
     return why ? deny(why) : allow;

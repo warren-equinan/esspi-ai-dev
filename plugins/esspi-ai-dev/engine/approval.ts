@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { atomicWrite, ensureDir } from "./fsx.ts";
 import type { Store } from "./state.ts";
 import { markState, transition } from "./workflow.ts";
+import { onPrApproved } from "./completion.ts";
 import type { Approval, ApprovalType, Decision, State, Task, TaskState } from "./types.ts";
 import { newId, now, shortHash } from "./util.ts";
 
@@ -132,7 +133,8 @@ function applyConsequence(s: State, store: Store, task: Task, type: ApprovalType
     else { if (conflict) task.sync.state = "BLOCKED"; block("PROPOSING_REVISIONS", conflict ? "conflict resolution rejected; the branch stays unsynchronized and cannot be published" : "revisions rejected; required issues remain unresolved and block publication"); }
   } else if (type === "pr") {
     task.clarification = undefined;
-    if (decision === "approve") go("PUBLISHING");
+    // PR Creation Approval authorizes BOTH Blueprint's /complete and the push + PR. Whether /complete still has to run is read from Git, and its claim is made in this same write.
+    if (decision === "approve") go(onPrApproved(store, task, rec.id));
     else if (decision === "revise" || (decision === "reject" && feedback)) {
       // The developer's own typed change request. It stays PROPOSING_REVISIONS (the strict path) until the orchestrator routes it with
       // `esspi feedback-route`; only that command can open a minor cycle, and only from this signed record.

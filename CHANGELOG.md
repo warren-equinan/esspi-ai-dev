@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.0-beta.8: private Beta (Blueprint completion after PR Creation Approval)
+
+Blueprint's `/complete` now runs **after PR Creation Approval and before the branch is pushed and the PR created**. No new agent, no new approval gate: PR Creation Approval now explicitly covers Blueprint completion and PR creation.
+
+New order: development, verification, advanced review, sync, preview, final report, developer review and revisions, **PR Creation Approval**, **`/complete`** (state `COMPLETING`), validation, push and PR, manual merge, automatic merge detection, COMPLETED (only when GitHub confirms the merge).
+
+### Changed
+- `current-feature.md` stays the active, real spec through development, verification, the preview and revisions. The final report no longer needs an archive and has a "What your approval does" section.
+- New workflow state `COMPLETING` (Live Workflow Monitor stage "Blueprint Completion": running, validated, already done, blocked, changed code, no spec). The guard's `blueprint/` write window is now the planning states plus `COMPLETING` (no longer the report stage); `prototypes/` deletion is allowed only when the approved spec names it.
+- `approve pr` claims the completion in the same atomic state write as the approval (`task.completion`); a completion that already exists in Git (older-order tasks, work re-reviewed after changes) is adopted from evidence and never run twice.
+- `publish` refuses (`NOT_COMPLETED`) until the engine has validated the completion; the approval hash still binds the reviewed head and code, and the validated completion commit is accepted only for that very approval.
+- Skills, agent text, MASTER-PROMPT, ARCHITECTURE, SECURITY-REVIEW and README describe the new order; diagrams updated.
+
+### Added
+- `engine/completion.ts` and the commands `esspi complete-begin | complete-status | complete-record | complete-fail` (orchestrator only).
+- A completion lease (token, heartbeat, 15 minute expiry) so two sessions never run `/complete` together; the phase is read from Git, so an interrupted completion resumes without a duplicate commit or archive; bounded attempts; retry only at the developer's request.
+- Engine-side validation of the result: exactly one new commit whose sole parent is the reviewed head, only Blueprint's bookkeeping paths, the approved spec archived and matching the contract, the task's own build-plan item checked, no unresolved P0/P1 finding or pending review, nothing pushed.
+- Material changes (code changed by `/complete`, target moved) invalidate the approval and route to review; a failure blocks the PR with the exact reason, and a failure that needs code goes into the revision loop.
+- `tests/complete-after-approval.test.ts` (20 tests, including six real concurrent processes).
+
+### Compatibility
+- In-flight tasks started under the previous order continue. Setup Agent, multi-team, shared state, Git sync, recovery, Live Monitor, PR monitoring, manual merge and merge detection are unchanged.
+
+### Known limitations
+See README "Beta limitations".
+
 ## 0.1.0-beta.7: private Beta (setup automation and reliability)
 
 Setup becomes one automatic, resumable pull request judged from the **committed** baseline. No new agent, no new approval gate (the existing typed `/esspi-ai-dev:setup approve <id>`), no new dependency; the Live Workflow Monitor, background PR monitoring, approval gates and the guard are unchanged.

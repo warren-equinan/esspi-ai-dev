@@ -357,12 +357,12 @@ test("a malformed config is a blocker for the developer, never rewritten; a miss
 
 // ---- no duplicate publishing; /complete runs after verification ------------------------------------------------------------------------------------------------
 
-test("/complete's window: Blueprint files and the work commit are allowed just before the report; code edits, push and PR creation are not", () => {
+test("/complete's window is NOT the report stage any more: before PR Creation Approval Blueprint files stay untouched (the spec stays active); push and PR creation are never allowed", () => {
   const { store, t } = previewTeam();
   const wt = t.worktree; assert.equal(store.task(t.id).state, "PREPARING_FINAL_REPORT");
   const g = (tool: string, input: Record<string, unknown>) => decide({ tool_name: tool, tool_input: input, cwd: wt }).decision;
-  assert.equal(g("Write", { file_path: join(wt, "blueprint", "history", "features", "01-header.md"), content: "x" }), "allow");
-  assert.equal(g("Edit", { file_path: join(wt, "blueprint", "build-plan.md"), old_string: "a", new_string: "b" }), "allow");
+  assert.equal(g("Write", { file_path: join(wt, "blueprint", "history", "features", "01-header.md"), content: "x" }), "deny");
+  assert.equal(g("Edit", { file_path: join(wt, "blueprint", "build-plan.md"), old_string: "a", new_string: "b" }), "deny");
   assert.equal(g("Write", { file_path: join(wt, "src", "evil.ts"), content: "x" }), "deny");
   assert.equal(g("Bash", { command: 'git commit -m "feat: header"' }), "allow");
   assert.equal(g("Bash", { command: "git push origin HEAD" }), "deny");
@@ -370,13 +370,15 @@ test("/complete's window: Blueprint files and the work commit are allowed just b
   assert.equal(g("Bash", { command: "gh pr merge 3 --squash" }), "deny");
 });
 
-test("the skills keep Blueprint and ESSPI from duplicating gates: Plan Approval is the commit authorization, ESSPI alone publishes, /complete follows verification and sync", () => {
+test("the skills keep Blueprint and ESSPI from duplicating gates: PR Creation Approval is the commit authorization, ESSPI alone publishes, /complete runs after the approval", () => {
   const skill = readFileSync(join(import.meta.dirname, "..", "plugins", "esspi-ai-dev", "skills", "team", "SKILL.md"), "utf8");
-  assert.match(skill, /Plan Approval\s+already\s+authorizes the local work commit/i);
+  assert.match(skill, /PR Creation Approval\s+\*\*is\*\*\s+Blueprint's commit approval/i);
   assert.match(skill, /do not ask[^.]*(commit|landing)/i);
-  assert.match(skill, /stop before (the )?landing/i);
+  assert.match(skill, /stop before (the )?(Step 3|landing)/i);
   assert.match(skill, /ESSPI[^.]*(alone|only|sole)[^.]*(push|publish)/i);
-  assert.ok(skill.indexOf("Blueprint's completion, once, after verification") > skill.indexOf("verify-record"), "/complete runs after verification");
+  assert.match(skill, /Never run `\/complete`, archive the spec or tick the build plan yourself/);
+  assert.ok(skill.indexOf("esspi complete-begin team<N>`. It prints a **lease token**") > skill.indexOf("report-prepare"), "/complete runs after the report and the approval");
+  assert.ok(skill.indexOf("complete-begin") > skill.indexOf("`approve pr` →"), "/complete is started only from the approval");
   assert.match(skill, /--feature/); assert.match(skill, /\/feature <id>|\/feature \$\{?id|\/feature <number>/);
   for (const f of ["setup/SKILL.md"]) assert.match(readFileSync(join(import.meta.dirname, "..", "plugins", "esspi-ai-dev", "skills", f), "utf8"), /setup approve|git\.landing/);
 });

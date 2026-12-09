@@ -35,7 +35,7 @@ function planAndApprove(store: ReturnType<typeof openStore>, runDir: string): vo
 test("stages: a new team shows every stage, the workflow position, and registers its worktree; nothing is invented", () => {
   const { store, t } = boot();
   const sf = viewOf(store, t.id);
-  assert.deepEqual(sf.stages.map((s) => s.id), ["scout", "plan", "planApproval", "dev", "verify", "advanced", "preview", "prApproval", "prCreate", "merge", "complete"]);
+  assert.deepEqual(sf.stages.map((s) => s.id), ["scout", "plan", "planApproval", "dev", "verify", "advanced", "preview", "prApproval", "blueprint", "prCreate", "merge", "complete"]);
   assert.equal(sf.team, "1"); assert.equal(sf.title, "Add dark mode toggle"); assert.equal(sf.branch, t.branch);
   assert.ok(!sf.stages.some((s) => s.status === "done" && s.id !== "scout"), "nothing is done before work starts");
   assert.equal(byId(sf, "advanced").status, "conditional");

@@ -1,4 +1,4 @@
-# Release-readiness report: ESSPI AI-Dev `0.1.0-beta.7` (private Beta)
+# Release-readiness report: ESSPI AI-Dev `0.1.0-beta.8` (private Beta)
 
 Date: 2026-12-04. Tested on Ubuntu 24.04 / WSL2, Node 24. Nothing from Beta.4 has been committed, pushed, tagged or published, and no global Claude Code setting or installed plugin was changed (the installed plugin is Beta.3). Earlier reports are in git history and [archive/](archive/).
 

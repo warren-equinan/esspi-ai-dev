@@ -5,6 +5,7 @@
 // `git commit -m "document git push"`. It is still a guardrail, NOT a security boundary: a script file, or an interpreter that assembles its
 // command at runtime, is invisible to command-text analysis. Real isolation needs OS-level confinement (see docs/SECURITY-REVIEW.md) and, for
 // publishing, GitHub's own protections. Nothing here should be described as complete isolation.
+import { existsSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { isInside, realish } from "./paths.ts";
 import type { RepoCtx } from "./paths.ts";
@@ -15,7 +16,8 @@ import { isTerminal } from "./workflow.ts";
 export interface ShellCtx {
   cwd: string; role: string | null; session: Task | null; state: State; ctx: RepoCtx;
   writable: boolean;   // the task may edit code now (approved plan: DEVELOPING / REVISING, or an approved conflict resolution)
-  planning: boolean;   // planning documents may be written
+  planning: boolean;   // planning documents (and, while COMPLETING, Blueprint's completion bookkeeping) may be written
+  completing?: boolean; // Blueprint's /complete is authorized and running: the throwaway prototypes/ folder may also be deleted (the engine accepts that only when the approved spec names it)
   syncing: boolean;    // an approved conflict resolution is in progress (git merge allowed)
   extraProtected: string[];
 }
@@ -88,6 +90,10 @@ const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = 
   "plan-submit": { roles: [null, "planning"], why: "Plans come from the Planning Agent or the Team Orchestrator." },
   "revisions-submit": { roles: [null, "verification", "advanced-review"], why: "Revision proposals come from the verification side or the Team Orchestrator." },
   "report-prepare": { roles: [null], why: "Only the Team Orchestrator prepares the final report." },
+  "complete-begin": { roles: [null], why: "Blueprint's /complete is run by the Team Orchestrator session only, once, after PR Creation Approval." },
+  "complete-status": { roles: [null], why: "Only the Team Orchestrator session reads the completion record." },
+  "complete-record": { roles: [null], why: "Only the Team Orchestrator session submits Blueprint's completion for validation." },
+  "complete-fail": { roles: [null], why: "Only the Team Orchestrator session reports a refused /complete." },
   sync: { roles: [null], why: "Only the Team Orchestrator runs synchronization." },
   "conflict-propose": { roles: [null, "development"], why: "Conflict proposals come from the Development Agent or the Team Orchestrator." },
   "sync-complete": { roles: [null], why: "Only the Team Orchestrator completes a synchronization." },
@@ -104,7 +110,7 @@ const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = 
   "setup-cleanup": { roles: [null], why: "Only the orchestrator session cleans up ESSPI's own setup leftovers." },
 };
 /** Verbs that act on ONE team's task: a task-bound session may only target its own team. */
-const TEAM_BOUND = new Set(["plan-submit", "verify-record", "revisions-submit", "report-prepare", "advance", "publish", "conflict-propose", "sync-complete", "request-changes", "stop", "resume", "cancel"]);
+const TEAM_BOUND = new Set(["plan-submit", "verify-record", "revisions-submit", "report-prepare", "complete-begin", "complete-status", "complete-record", "complete-fail", "advance", "publish", "conflict-propose", "sync-complete", "request-changes", "stop", "resume", "cancel"]);
 
 /** Environment variables an agent must not set: they redirect ESSPI's state, git's repository/index/config, or credential lookup. */
 const PROTECTED_ENV = /^(ESSPI_[A-Z_]+|HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|PATH|GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_CONFIG[A-Z_]*|GIT_SSH(_COMMAND)?|GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|NODE_OPTIONS|BASH_ENV|ENV)$/;
@@ -210,9 +216,11 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
         || (cmdName === "git" && GIT_WRITE_SUBS.has(gitSub(words.slice(first + 1))?.sub ?? "")) || FORMATTER_WRITE.some((r) => r.test(words.join(" ")))
         || words.includes(">") || (words.some((w) => /^>>?$/.test(w)));
       if (writes && cmdName !== "esspi") {
-        const roots = [bound.runDir, ...(c.planning ? [join(bound.worktree, "blueprint")] : [])];
+        const roots = [bound.runDir, ...(c.planning ? [join(bound.worktree, "blueprint")] : []), ...(c.completing ? [join(bound.worktree, "prototypes")] : [])];
         const redirectTargets = words.filter((w, k) => k > 0 && /^>>?$/.test(words[k - 1] ?? ""));
-        const cands = [...new Set([...redirectTargets, ...words.filter((w) => !w.startsWith("-") && /[\/]/.test(w))])];
+        // While COMPLETING, Blueprint's cleanup may name its target without a slash (`rm -rf prototypes`, `git rm -r prototypes`): a bare word that is an existing path counts as a target too, and must be inside an allowed root.
+        const bare = c.completing ? words.filter((w, k) => k > first && !w.startsWith("-") && !/[\/]/.test(w) && !/[$`*?]/.test(w) && existsSync(resolve(sim, w))) : [];
+        const cands = [...new Set([...redirectTargets, ...words.filter((w) => !w.startsWith("-") && /[\/]/.test(w)), ...bare])];
         const ok = cands.length > 0 && cands.every((w) => w === "/dev/null" || roots.some((r) => isInside(realish(resolve(sim, expandHome(w))), r)));
         if (!ok) return `File-writing commands are blocked while the task is ${bound.state} (no approved plan to implement). Writing inside your own .esspi/run folder${c.planning ? " or blueprint/" : ""} is allowed.`;
       }

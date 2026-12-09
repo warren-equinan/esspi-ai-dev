@@ -3,7 +3,7 @@
 export const STATES = [
   "IDLE", "QUEUED", "INITIALIZING", "ANALYZING", "PLANNING", "WAITING_PLAN_APPROVAL", "DEVELOPING",
   "VERIFYING", "ADVANCED_REVIEW", "PROPOSING_REVISIONS", "WAITING_REVISION_APPROVAL", "REVISING",
-  "PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "PUBLISHING", "PR_CREATED", "WAITING_CI",
+  "PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "COMPLETING", "PUBLISHING", "PR_CREATED", "WAITING_CI",
   "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PAUSED", "BLOCKED", "FAILED", "CANCELLED", "COMPLETED",
 ] as const;
 export type TaskState = (typeof STATES)[number];
@@ -112,6 +112,28 @@ export interface Task {
   preview?: PreviewRecord;
   feature?: FeatureReservation;
   previewAttempts?: { codeId: string; n: number };
+  /** Blueprint's /complete for this task (Beta.8): authorized by PR Creation Approval, run once, validated by the engine before anything is pushed. Absent on tasks started under the older order (completion came before the report). */
+  completion?: CompletionRecord;
+}
+
+/**
+ * The record of Blueprint's /complete. `claimed` is created atomically by the developer's PR Creation Approval (so two sessions cannot both start it); the lease says which
+ * session is running it now. `validated` is set only by `esspi complete-record`, after the engine checked Git itself.
+ */
+export interface CompletionRecord {
+  state: "claimed" | "validated";
+  reportHash: string;                // the approved report this run belongs to
+  approvalId?: string;
+  reviewedHead: string;              // the head the developer reviewed (the commit /complete builds on)
+  reviewedCodeId: string;
+  targetSha: string;
+  claimedAt: string;
+  attempts: number;
+  lease?: { token: string; at: string; heartbeatAt: string };
+  failure?: { at: string; kind: "gate" | "error" | "shape" | "material"; reason: string };
+  // set when validated
+  finalHead?: string; finalCodeId?: string; archive?: string; archiveSha256?: string; validatedAt?: string;
+  adopted?: boolean;                 // validated from Git evidence alone (an earlier order, or work that was re-reviewed after a material change)
 }
 
 export interface PlanPreview {

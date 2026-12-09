@@ -1,6 +1,6 @@
 ---
 name: team
-description: Start a development team on one task. Creates an isolated branch and worktree, then runs the whole gated workflow by itself: plan, (approval), TDD, independent verification, sync, preview, final report and PR request, (approval), PR. You only decide at the approval points. Type /esspi-ai-dev:team <number> "<what to build>".
+description: Start a development team on one task. Creates an isolated branch and worktree, then runs the whole gated workflow by itself: plan, (approval), TDD, independent verification, sync, preview, final report and PR request, (approval), Blueprint /complete, PR. You only decide at the approval points. Type /esspi-ai-dev:team <number> "<what to build>".
 argument-hint: <team number> "<what to build>"
 disable-model-invocation: true
 allowed-tools: Bash(esspi *)
@@ -12,7 +12,7 @@ gate: if a tool call is denied by a `[esspi]` message, tell the developer what i
 
 **The developer decides at only these points:** Plan Approval, Revision Approval (only when a substantive change is needed), PR Creation Approval, and the manual merge
 of the PR in GitHub. Between those points you run everything yourself, in this session, without asking the developer to type commands: development, TDD, tests,
-independent verification, conditional advanced review, synchronization, the preview, the final report and the PR. Do not invent other stops, and never add a "preview
+independent verification, conditional advanced review, synchronization, the preview, the final report, Blueprint's `/complete` (only after PR Creation Approval) and the PR. Do not invent other stops, and never add a "preview
 approval" or "QA approval".
 
 ## 1. Claim the team and root this session in its worktree
@@ -46,12 +46,12 @@ approval" or "QA approval".
    must change materially, stop and run `esspi plan-submit` with a new plan version; that returns to the approval gate.
    Blueprint's own progress updates to the spec (Status, ticked steps, notes) are fine. ESSPI checks the spec's approved contract (goal, scope, *Done when*,
    files, data, testing) at verify-record, report-prepare and publish; if it changed, the task is returned to planning automatically and the developer's
-   fresh Plan Approval is required (`esspi spec-check team<N>` shows the exact difference). Blueprint's `/complete` archives the spec to `blueprint/history/` and resets
+   fresh Plan Approval is required (`esspi spec-check team<N>` shows the exact difference). Blueprint's `/complete` (after PR Creation Approval) archives the spec to `blueprint/history/` and resets
    the active file; ESSPI validates that archive against the approved contract (also while it is staged, uncommitted or untracked), so this is not a change. If a task
    was nevertheless returned to planning (`SPEC_DRIFT`), run `esspi spec-check team<N>` first. When it says the spec or its archive matches, run `esspi spec-recover team<N>`:
    it resumes the task where it stopped with no new approval, restores the earlier verification only if the code is unchanged, and refuses when the requirements really changed.
-9. Commit your progress locally (plain commits are fine; Blueprint's `/complete` later makes the one work-level commit and the PR squash-merges). Local commits are allowed; pushing is not yours. Do NOT run `/complete` yet:
-   it runs after verification and synchronization (step 16).
+9. Commit your progress locally (plain checkpoint commits are fine; Blueprint's `/complete` makes the one work-level commit later and the PR squash-merges). Local commits are allowed; pushing is not yours. Do NOT run `/complete`:
+   it runs only after the developer's PR Creation Approval (step 19), and the spec stays active until then.
 10. Run `esspi sync team<N>` (a safe checkpoint). A clean merge needs no decision; it just means verification covers the merged code. If it reports a conflict, go to step 14.
 
 ## 4. Verify independently, automatically
@@ -71,50 +71,60 @@ approval" or "QA approval".
     it as a **revision**: `approve revisions` (the older `approve conflicts` still works). **STOP and wait.** After approval apply only that resolution, commit, run
     `esspi sync-complete team<N>`, then verify again (step 12). A clean, conflict-free sync never needs a decision.
 
-## 5. Report, preview and PR Creation Approval: one message
-15. Run `esspi sync team<N>` once more. If it merged the target in, verify again (step 12).
-16. **Blueprint's completion, once, after verification.** Read `.claude/skills/complete/SKILL.md` and follow it **only through** archiving the spec, checking the item off in the build plan and the single work-level commit. Plan Approval already
-    authorizes the local work commit: **do not ask the developer Blueprint's commit question again** and do not ask for any other approval. **Stop before the landing step**: in `pull-request` mode that step is Blueprint's own "push the
-    branch and open a PR" approval, which ESSPI replaces with PR Creation Approval. **ESSPI alone pushes and publishes**; never `git push`, `gh pr` or merge yourself. Blueprint's quality gates still apply: if `/complete` refuses (an open P0/P1 finding,
-    a failed `Verify` command, a missing required review) report that and route it through the normal revision loop; never bypass or waive a gate. The archive and roadmap updates travel in the same PR. Do this once per task: later feedback
-    cycles do NOT run `/complete` again.
-17. Start the preview of the verified code yourself: `esspi preview start team<N> --auto`. It runs only what the approved plan showed, on `127.0.0.1`, and prints the URL **only
+## 5. Preview, report and PR Creation Approval: one message
+15. Run `esspi sync team<N>` once more. If it merged the target in, verify again (step 12). Blueprint's `/complete` has NOT run and the spec (`blueprint/context/current-feature.md`) is still the active, real spec; it stays that way through
+    development, verification, the preview and every revision the developer asks for. Never run `/complete`, archive the spec or tick the build plan yourself at this point.
+16. Start the preview of the verified code yourself: `esspi preview start team<N> --auto`. It runs only what the approved plan showed, on `127.0.0.1`, and prints the URL **only
     after the server really answers**. If it fails, retry (ESSPI bounds the retries per code version). A preview the plan REQUIRES blocks the PR request: `report-prepare` refuses (PREVIEW_REQUIRED) until it is healthy. If it cannot be started,
     say exactly why, give the developer the manual typed fallback it prints, or offer to revise the plan to say there is no preview; never use `--live`, `--install` or `--allow-shared-services` on your own, and do not restart a preview the developer
     stopped (ESSPI refuses; they restore it themselves).
-18. Write the PR description to `<runDir>/body.md`, then `esspi report-prepare team<N> --title "<PR title>" --body-file <runDir>/body.md`.
-19. Present, in ONE message: the **working preview URL**, the final development report (changed files, diff summary, evidence, what is not covered, limitations, the revision history
-    if there were earlier cycles), and the PR Creation Approval request. Tell the developer they can:
-    `approve pr` (authorizes **pushing the branch and opening a PR only**, never a merge), or `revise pr "<what to change>"` after looking at the preview, or `reject pr`.
+17. Write the PR description to `<runDir>/body.md`, then `esspi report-prepare team<N> --title "<PR title>" --body-file <runDir>/body.md`. The worktree must be clean: your progress is in plain local checkpoint commits (Blueprint's `/implement` allows them),
+    which is all the report needs. The report's "What your approval does" section states what the developer's approval will run, so do not rewrite it.
+18. Present, in ONE message: the **working preview URL**, the final development report (changed files, diff summary, evidence, what is not covered, limitations, the revision history
+    if there were earlier cycles, and the "What your approval does" section), and the PR Creation Approval request. Tell the developer they can:
+    `approve pr` (authorizes **Blueprint's `/complete` (archive, build-plan update, the one work commit; it is Blueprint's commit approval) and then pushing the branch and opening a PR**, never a merge), or `revise pr "<what to change>"` after looking at the preview, or `reject pr`.
     The preview is not an approval and not a gate. **STOP and wait.**
 
 ## 6. When the developer answers about the PR
-20. `approve pr` → "DEVELOPER DECISION RECORDED ... pr": run `esspi publish team<N>`. Push and PR creation are automatic from here. Report the **actual PR URL**. If it says the approval
-    is stale (the code, plan or target changed), explain why and redo steps 15-19.
-21. `reject pr` with no feedback → the hook tells you nothing was approved and to ask. Ask the developer what to change, or whether to cancel the task, and wait. Do nothing else.
-22. `revise pr "..."` (or `reject pr "<reason>"`, which counts as feedback): the developer's own typed change request is in your context. **Forward it to the Development Agent
+19. `approve pr` → "DEVELOPER DECISION RECORDED ... pr". The recorded line says the task state:
+    - **COMPLETING**: Blueprint's `/complete` still has to run, and this approval authorizes it together with the PR. Run `esspi complete-begin team<N>`. It prints a **lease token** and what to do, read from Git: never start `/complete` any other way. If it refuses
+      (another session is already completing, a failure is recorded, the approval went stale), tell the developer exactly what it says and **STOP**; never work around it and never start a second `/complete`.
+      When it says to RUN: read `.claude/skills/complete/SKILL.md` and follow it as if the developer had typed `/complete`, **only through the single work commit**: its final gates, archiving the spec, checking the item off in the build plan, resetting the active spec.
+      This PR Creation Approval **is** Blueprint's commit approval: do not ask Blueprint's commit question again and do not ask for anything else. **Stop before Step 3 (landing)**: in `pull-request` mode that is Blueprint's own "push the branch and open a PR"
+      approval, which ESSPI replaces; **ESSPI alone pushes and publishes**; never `git push`, `gh pr` or merge yourself. Blueprint's quality gates still apply; never bypass or waive one.
+      On a long run keep the lease alive with `esspi complete-begin team<N> --token <token>`. If `/complete` refuses (an open P0/P1 finding, a failed `Verify` command, a missing required review), run
+      `esspi complete-fail team<N> --token <token> --reason "<the exact refusal>"` (add `--needs-changes` when code must change: the approval is invalidated and the normal revision loop starts), tell the developer exactly why, and **STOP**: nothing is pushed,
+      and you do not retry unless the developer asks (`esspi complete-begin team<N> --retry`).
+      When `/complete` is finished run `esspi complete-record team<N> --token <token>`. The engine validates it from Git (exactly one new commit holding only Blueprint's bookkeeping; the approved spec archived; nothing else changed). If it accepts, run `esspi publish team<N>`.
+      If it says the reviewed implementation changed, the approval was invalidated: tell the developer what changed and go back to the revision step.
+    - **Interrupted or resumed session**: run `esspi complete-status team<N>` and then `esspi complete-begin team<N>` again. It reads the phase from Git: "RUN" resumes `/complete` through Blueprint's own recovery (which never makes a second archive, build-plan update or commit),
+      "Do NOT run /complete" means go straight to `complete-record` or `publish`. Never rerun `/complete` from the start on your own.
+    - **PUBLISHING**: Blueprint's completion is not needed (it is already done and still valid for the approved spec, or no Blueprint spec was approved): run `esspi publish team<N>`.
+    Push and PR creation are automatic once `publish` runs. Report the **actual PR URL**. If it says the approval is stale (the code, plan or target changed), explain why and redo steps 15-18; a validated completion is never run again, but one that is no longer consistent with the approved spec blocks publishing (`esspi complete-status` says why).
+20. `reject pr` with no feedback → the hook tells you nothing was approved and to ask. Ask the developer what to change, or whether to cancel the task, and wait. Do nothing else.
+21. `revise pr "..."` (or `reject pr "<reason>"`, which counts as feedback): the developer's own typed change request is in your context. **Forward it to the Development Agent
     yourself** (do not ask the developer to repeat it), after classifying it and routing it with `esspi feedback-route team<N> <class>`:
     - **minor**: the developer explicitly asked for it, it stays within the approved requirements and acceptance criteria, and it is small and inside the plan's files (a label,
       spacing, a bug in what was built, a copy change). It needs no Revision Approval: run `esspi feedback-route team<N> minor`, have the development agent change only what was
       asked, commit locally, `esspi sync team<N>`, `esspi advance team<N> VERIFYING`, verify independently (step 12), refresh the preview with
-      `esspi preview start team<N> --auto` (the same port is kept), then `report-prepare`. Blueprint's spec is already archived and `/complete` is NOT run again, and present the **updated URL, a summary of the revisions completed, and a fresh PR Creation Approval request**.
+      `esspi preview start team<N> --auto` (the same port is kept), then `report-prepare`. Blueprint's spec is still active and `/complete` has not run: it runs only after the next approval. Present the **updated URL, a summary of the revisions completed, and a fresh PR Creation Approval request**.
       ESSPI refuses a "minor" cycle that touches dependencies, config, CI or security-sensitive code, goes past the limits, or changes the spec. If `advance` is refused, run
       `esspi feedback-route team<N> substantive`; the exact code is then proposed for approval.
     - **substantive**: a bigger technical change that still meets the original requirements (new component structure, new data flow, anything not clearly small). Run
       `... substantive`, write ONE consolidated revision proposal, `esspi revisions-submit`, and **STOP** for `approve revisions`. Never break a substantive change into several
       "minor" requests to avoid approval: the cumulative limit exists to catch this, and splitting it is not allowed.
-    - **material**: the request changes the original requirements or acceptance criteria. Run `... material`; start the Planning Agent to update the spec and write a new plan
-      version, `esspi plan-submit`, and **STOP** for a fresh `approve plan`. If `/complete` already archived the spec, the Planning Agent first restores the archived copy to `blueprint/context/current-feature.md` and edits that; if Blueprint then
-      refuses a second `/complete` for the same feature, stop and tell the developer (this path is not yet validated against a live Blueprint run).
+    - **material**: the request changes the original requirements or acceptance criteria. Run `... material`; start the Planning Agent to update the spec **in place** (it is still the active spec) and write a new plan
+      version, `esspi plan-submit`, and **STOP** for a fresh `approve plan`. Nothing has been archived yet, so there is nothing to restore.
     - When unsure, choose the stricter route. If the developer's words are unclear, ask one short question instead of guessing.
     Any change to the code, plan or spec makes the earlier PR approval invalid, so a new PR Creation Approval is always requested after verification. The developer can repeat this
     as often as they like until they `approve pr` or cancel the task. Other teams keep working independently while you do.
 
 ## 7. After the PR exists
-23. CI and human review happen in GitHub. ESSPI monitors them in the background without any command from the developer and shows them in `esspi status`, which also says plainly when
+22. CI and human review happen in GitHub. ESSPI monitors them in the background without any command from the developer and shows them in `esspi status`, which also says plainly when
     monitoring is INACTIVE (tell the developer when it is). For CI failures or review requests, run `esspi request-changes team<N> "<what>"`; that goes through the revision proposal
-    and approval loop and needs a fresh PR approval before the same PR is updated. Never create a duplicate PR.
-24. A human merges in GitHub; ESSPI never merges. When `esspi status` shows the task COMPLETED (GitHub confirmed the merge): if this session is still alive, resume Blueprint's post-merge step by following `/complete`'s completion-recovery guidance in this worktree, which only verifies
+    and approval loop and needs a fresh PR approval before the same PR is updated. Never create a duplicate PR. Blueprint's `/complete` is not run again (the spec is already archived and the completion validated): `esspi complete-status team<N>` shows
+    whether it is still consistent. If a review changes the REQUIREMENTS after the spec was archived, Blueprint will not archive the same feature twice: ESSPI blocks the update and says so; tell the developer, who decides how to resolve the archive.
+23. A human merges in GitHub; ESSPI never merges. When `esspi status` shows the task COMPLETED (GitHub confirmed the merge): if this session is still alive, resume Blueprint's post-merge step by following `/complete`'s completion-recovery guidance in this worktree, which only verifies
     the provider's squash merge and offers local branch cleanup; it must not archive, commit or publish again (if it wants to, stop). If the session is gone, ESSPI's provider evidence stands and you say that Blueprint's own post-merge check was not run.
     Then run `esspi cleanup team<N>` and tell the developer the team is free. ESSPI itself notices the merge, tells the other teams ("Since you last looked: ..." appears in their sessions) and synchronizes the ones that are idle; yours and the
     others' orchestrators synchronize at their next checkpoint (steps 10 and 15).

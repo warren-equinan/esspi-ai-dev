@@ -67,7 +67,7 @@ export interface RecoverReport {
   steps: string[]; restored: string[]; unrecoverable: string[]; notes: string[]; state: TaskState;
 }
 
-const POST_VERIFICATION: TaskState[] = ["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "PUBLISHING", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"];
+const POST_VERIFICATION: TaskState[] = ["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "COMPLETING", "PUBLISHING", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"];
 
 export function recoverTask(store: Store, teamArg: string, opts: { dryRun?: boolean } = {}): RecoverReport {
   const team = teamKey(teamArg);
@@ -137,7 +137,8 @@ export function recoverTask(store: Store, teamArg: string, opts: { dryRun?: bool
     }
     store.mutate((s) => {
       const t = s.tasks[task.id]!;
-      if (invalidated) { t.verification = undefined; t.report = undefined; }
+      if (invalidated) { t.verification = undefined; t.report = undefined; if (t.completion?.state === "claimed") t.completion = undefined; }      // a claim belongs to an approval that no longer exists; a VALIDATED completion stays (its Git evidence is judged again at the next approval)
+      if (t.completion?.lease) t.completion.lease = undefined;                                           // the session that held it is gone; the next one takes it through complete-begin, which reads the phase from Git
       stopOwnedPreview(t);                                                              // a preview served from the removed folder is stale
       const prior = t.state === "PAUSED" || t.state === "BLOCKED" ? (t.resumeTo ?? t.state) : t.state;
       if (t.state !== "PAUSED") { markState(t, "PAUSED"); t.blockedReason = undefined; }

@@ -18,7 +18,8 @@ import { planPreview, PREVIEW_BEGIN, PREVIEW_END, previewBlock, previewGate, sto
 import { alignLocalDefault, assertBaselineReady, assertFeatureFree, checkBaseline, filesAtRef, planFeature, specBranch } from "./blueprint.ts";
 import { archiveRunDir, checkpointRunDir, prepareRunDir } from "./rundir.ts";
 import { needWorktree } from "./recover.ts";
-import { contractDiff, parseContract, readActiveSpec, specStatus, DEFAULT_PROGRESS_SECTIONS } from "./spec.ts";
+import { contractDiff, namesPrototypes, parseContract, readActiveSpec, specKind, specStatus, DEFAULT_PROGRESS_SECTIONS } from "./spec.ts";
+import { completionStatus, type CompletionStatus } from "./completion.ts";
 import { safeReconcile } from "./workspace.ts";
 import { removeView } from "./livemon.ts";
 
@@ -292,7 +293,7 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
 }
 
 // ---- spec contract enforcement -------------------------------------------------------------------------
-const progressSections = (store: Store): string[] => [...DEFAULT_PROGRESS_SECTIONS, ...store.config().specProgressSections.map((x) => x.toLowerCase())];
+export const progressSections = (store: Store): string[] => [...DEFAULT_PROGRESS_SECTIONS, ...store.config().specProgressSections.map((x) => x.toLowerCase())];
 const POST_APPROVAL: TaskState[] = ["DEVELOPING", "VERIFYING", "ADVANCED_REVIEW", "PROPOSING_REVISIONS", "WAITING_REVISION_APPROVAL", "REVISING", "PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "PUBLISHING", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"];
 
 export function approvedSections(store: Store, task: Task): Record<string, string[]> | undefined {
@@ -536,6 +537,27 @@ export function revisionsSubmit(store: Store, teamArg: string, file: string): { 
 }
 
 // ---- final report and PR creation approval request ------------------------------------------------------
+/** What the developer's PR Creation Approval will do, stated plainly in the report: Blueprint's /complete (when it is still to run) AND the push + PR. */
+function approvalPlan(store: Store, task: Task, targetSha: string): string[] {
+  const cs: CompletionStatus = completionStatus(store, task);
+  const out: string[] = [];
+  if (cs.kind === "not-applicable") out.push(`- Blueprint's /complete will NOT run: ${cs.why}.`);
+  else if (cs.kind === "valid") {
+    const since = task.completion?.finalHead ? git(task.worktree, ["rev-list", "--count", `${task.completion.finalHead}..HEAD`]).out.trim() : "?";
+    out.push(`- Blueprint's /complete was already done for this task (${cs.archive}) and is NOT run again. ${since === "0" || since === "?" ? "" : `The branch has ${since} commit(s) since it; the approved spec contract still matches the archive.`}`.trim());
+  } else if (cs.kind === "invalid") out.push(`- Blueprint's /complete is BLOCKED and cannot be run by this approval: ${cs.reasons.join("; ")}. Do not approve until this is resolved.`);
+  else {
+    const spec = readActiveSpec(task.worktree); const kind = specKind(spec);
+    const title = task.feature?.title ?? task.title;
+    out.push(`- Runs Blueprint's /complete on exactly the code above: its final gates (the Verify command and any configured check, audit or independent review), archives the approved spec under blueprint/history/${kind === "fix" ? "fixes" : "features"}/, ${kind === "fix" ? "(a fix has no build-plan item)" : `checks off the build-plan item "${title}"`}, resets the active spec, and makes ONE work commit (\`${kind === "fix" ? "fix" : "feat"}: ${title}\`).`);
+    out.push("- This approval IS Blueprint's commit approval: you will not be asked that question again. If /complete refuses (an open P0/P1 finding, a failed Verify, a required review), nothing is pushed and you are told exactly why.");
+    if (namesPrototypes(approvedSections(store, task))) out.push("- The approved spec names the prototypes folder, so /complete may delete it (only deletions under prototypes/ are accepted).");
+    out.push("- ESSPI then validates the result itself: one new commit on this head, containing only Blueprint's bookkeeping. Any other change invalidates this approval and asks you again.");
+  }
+  out.push(`- Then pushes ${task.branch} and opens a PR into ${task.targetRef} (${shortHash(targetSha)}). This is NOT a merge: you merge the PR yourself in GitHub.`);
+  return out;
+}
+
 export function reportPrepare(store: Store, teamArg: string, args: { title: string; bodyFile: string }): { hash: string; reportFile: string } {
   enforceSpecContract(store, teamArg, "report-prepare");
   const early = store.read();
@@ -550,7 +572,7 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
     mustBeIn(task, ["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL"], "Preparing the final report");
     needWorktree(task);
     if (!task.verification?.passed) throw new EsspiError("NOT_VERIFIED", "Required verification has not passed for this task.");
-    if (!isClean(task.worktree)) throw new EsspiError("DIRTY", "The worktree has uncommitted changes. Make the work commit first (Blueprint's /complete, through its work commit) so the exact code version can be approved.");
+    if (!isClean(task.worktree)) throw new EsspiError("DIRTY", "The worktree has uncommitted changes. Commit your progress locally (plain checkpoint commits, as Blueprint's /implement allows) so the exact code version can be reviewed and approved. Do NOT run Blueprint's /complete: it runs only after the developer's PR Creation Approval.");
     const noPreview = previewGate(store, task);
     if (noPreview) throw new EsspiError("PREVIEW_REQUIRED", `PR readiness is blocked: ${noPreview}`);
     const codeId = codeIdentity(task.worktree);
@@ -569,12 +591,13 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
     if (!task.minor) task.minor = { baselineCodeId: codeId, files: [], spentLines: 0 };   // the code the developer is now shown is the baseline minor changes are measured from
     task.clarification = undefined;
     const history = (task.revisionLog ?? []).map((r) => `- #${r.n} ${r.class} (${r.source}) ${r.files.length} file(s), ${r.lines} line(s)${r.feedback ? `: ${r.feedback.split("\n")[0]!.slice(0, 160)}` : ""}`);
+    const approvalLines = approvalPlan(store, task, targetSha);
     const lines = [
       `# Final report: ${task.title}`, "", `Task ${task.id} (team ${task.team})`, `Branch: ${task.branch} -> ${task.targetRef} (${shortHash(targetSha)})`,
       `Code version: ${shortHash(codeId)}  Commit: ${shortHash(head)}  Approval version: ${shortHash(hash)}`, "",
-      "## PR title", args.title, "", "## PR description", body, "", "## Changed files", ...changedFiles(task.worktree, task.targetRef).map((f) => `- ${f}`), "",
+      "## PR title", args.title, "", "## PR description", body, "", "## What your approval does", ...approvalLines, "", "## Changed files", ...changedFiles(task.worktree, task.targetRef).map((f) => `- ${f}`), "",
       "## Diff summary", diffStat(task.worktree, task.targetRef) || "(none)", "",
-      "## Files NOT covered by verification", ...(uncovered.length ? ["These changed files are excluded from the verified code identity (Blueprint's own bookkeeping). The published commit contains them; review them yourself:", ...uncovered.map((f) => `- ${f}`)] : ["- none: every changed file is covered by the verified code identity"]), "",
+      "## Files NOT covered by verification", ...(uncovered.length ? ["These changed files are excluded from the verified code identity (Blueprint's own bookkeeping, such as spec progress). The published commit contains them; review them yourself:", ...uncovered.map((f) => `- ${f}`)] : ["- none: every changed file is covered by the verified code identity"]), "",
       "## Verification evidence", ...task.verification.checks.map((c) => `- [${c.status}] ${c.required ? "(required) " : ""}${c.name}${c.evidence ? ` — ${c.evidence}` : ""}`),
       task.verification.requiredCount === 0 ? "NOTE: no required checks were recorded for this task." : "",
       "", "## Open findings", ...(task.verification.findings.length ? task.verification.findings.map((f) => `- ${f.severity} ${f.title}`) : ["- none"]),
@@ -625,12 +648,22 @@ export function publish(store: Store, teamArg: string): PublishResult {
   const report = task.report;
   if (!report) return invalidate("no report");
   if (!isClean(task.worktree)) return invalidate("worktree has uncommitted changes");
+  // Blueprint's /complete must be done and validated before anything leaves this machine. A task started under the older order has no completion record: its Git evidence decides.
+  const cs = completionStatus(store, task);
+  if (cs.kind === "none" || cs.kind === "partial") throw new EsspiError("NOT_COMPLETED", `Blueprint's /complete has not finished for this task (${cs.kind === "partial" ? cs.why : "the approved spec is still active"}). Nothing was pushed.`);
+  if (cs.kind === "invalid") throw new EsspiError("NOT_COMPLETED", `Blueprint's completion is not consistent with the approved implementation: ${cs.reasons.join("; ")}. Nothing was pushed.`);
+  const rec = task.completion;
+  if (rec && rec.state !== "validated") throw new EsspiError("NOT_COMPLETED", "Blueprint's /complete has not been validated ('esspi complete-record'). Nothing was pushed.");
+  // The approval binds the version the developer REVIEWED (report.headSha / report.codeId). The only difference allowed is exactly the validated completion commit.
+  const fresh = rec?.state === "validated" && rec.reportHash === report.hash;
   const codeId = codeIdentity(task.worktree);
   const head = headSha(task.worktree);
   const targetSha = revParse(store.ctx.repoRoot, task.targetRef) ?? "";
+  if (codeId !== (fresh ? rec!.finalCodeId : report.codeId)) return invalidate("code changed");
+  if (head !== (fresh ? rec!.finalHead : report.headSha)) return invalidate("plan, metadata or head changed");
   const body = readFileSync(report.bodyFile, "utf8");
-  const nowHash = prHash({ codeId, headSha: head, targetSha, targetRef: task.targetRef, branch: task.branch, title: report.title, body, remoteId: `${meta.host}/${meta.owner}/${meta.repo}`, planHash: task.plan?.hash });
-  if (nowHash !== report.hash) return invalidate(codeId !== report.codeId ? "code changed" : targetSha !== report.targetSha ? `${task.targetRef} moved` : "plan, metadata or head changed");
+  const nowHash = prHash({ codeId: report.codeId, headSha: report.headSha, targetSha, targetRef: task.targetRef, branch: task.branch, title: report.title, body, remoteId: `${meta.host}/${meta.owner}/${meta.repo}`, planHash: task.plan?.hash });
+  if (nowHash !== report.hash) return invalidate(targetSha !== report.targetSha ? `${task.targetRef} moved` : "plan, metadata or head changed");
   if (!isApproved(store.read(), task, "pr", report.hash, store)) throw new EsspiError("NOT_APPROVED", "No valid PR Creation Approval for this exact version.");
 
   const forbidden = forbiddenCommitted(task.worktree, task.targetRef);
@@ -670,6 +703,7 @@ export function stop(store: Store, teamArg: string): Task {
   return store.mutate((s) => {
     const task = lookup(store, s, teamArg);
     if (task.state === "PAUSED") return task;
+    if (task.completion?.lease) task.completion.lease = undefined;                              // a paused team gives up its completion lease; the next session takes it through complete-begin
     transition(s, task, "PAUSED", { store });
     checkpointRunDir(store, task);                                                              // safe checkpoint
     const here = existsSync(task.worktree);
@@ -714,7 +748,7 @@ export function describePending(task: Task): { what: string; how: string[] } | n
   if (task.state === "WAITING_PLAN_APPROVAL") return { what: `Plan v${task.plan?.version} (${h(task.plan?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve plan`, `/esspi-ai-dev:coordinator ${t} revise plan "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject plan`] };
   if (task.state === "WAITING_REVISION_APPROVAL") return { what: `${task.revisions?.kind === "conflict" ? "Conflict resolution" : "Revision"} proposal v${task.revisions?.version} (${h(task.revisions?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve revisions`, `/esspi-ai-dev:coordinator ${t} revise revisions "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject revisions`] };
   if (task.state === "WAITING_PR_CREATION_APPROVAL" && task.clarification) return { what: `${task.clarification.reason} Nothing was pushed. Tell me what to change, or approve, or cancel the task`, how: [`/esspi-ai-dev:coordinator ${t} revise pr "<what to change>"`, `/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} cancel`] };
-  if (task.state === "WAITING_PR_CREATION_APPROVAL") return { what: `PR Creation Approval for version ${h(task.report?.hash)} (push + open PR; NOT merge)${task.report?.uncovered?.length ? `; ${task.report.uncovered.length} changed file(s) are NOT covered by verification: see the report` : ""}`, how: [`/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} revise pr "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject pr`] };
+  if (task.state === "WAITING_PR_CREATION_APPROVAL") return { what: `PR Creation Approval for version ${h(task.report?.hash)} (${task.plan?.specContract && task.completion?.state !== "validated" ? "runs Blueprint's /complete, then " : ""}push + open PR; NOT merge)${task.report?.uncovered?.length ? `; ${task.report.uncovered.length} changed file(s) are NOT covered by verification: see the report` : ""}`, how: [`/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} revise pr "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject pr`] };
   if (task.sync.state === "WAITING_CONFLICT_APPROVAL") return { what: `Conflict resolution proposal (${h(task.conflict?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve conflicts`, `/esspi-ai-dev:coordinator ${t} revise conflicts "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject conflicts`] };
   if (task.state === "WAITING_HUMAN_MERGE") return { what: `PR ${task.pr?.url ?? ""} is ready for a human to merge in GitHub (ESSPI never merges)`, how: [] };
   return null;
@@ -737,7 +771,7 @@ export function logsFor(store: Store, taskId: string, limit = 50): string[] {
 export const writableNow = (t: Task): boolean => WRITE_STATES.includes(t.state) || t.sync.state === "SYNCING";
 
 // ---- synchronization -----------------------------------------------------------------------------------
-const BUSY_STATES: TaskState[] = ["DEVELOPING", "REVISING", "VERIFYING", "ADVANCED_REVIEW", "PUBLISHING"];
+const BUSY_STATES: TaskState[] = ["DEVELOPING", "REVISING", "VERIFYING", "ADVANCED_REVIEW", "COMPLETING", "PUBLISHING"];
 
 export interface SyncOutcome { team: string; result: "UP_TO_DATE" | "SYNCED" | "CONFLICT" | "DEFERRED" | "UNKNOWN" | "BLOCKED"; detail: string }
 

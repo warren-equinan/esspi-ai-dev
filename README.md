@@ -1,6 +1,6 @@
 # ESSPI AI-Dev
 
-`0.1.0-beta.7` · Public Beta · GitHub
+`0.1.0-beta.8` · Public Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). Assign features and fixes to independent Claude sessions, manage their progress through a shared TypeScript coordinator, and review verified changes in local previews before publishing pull requests.
 
@@ -116,9 +116,7 @@ flowchart TD
         O -->|Routine repair| D
         O -->|Substantive finding or conflict| REV{"Developer: Revision Approval"}
         REV -->|Approve| D
-        O -->|Passed| F["Blueprint /complete if not already archived · commit"]
-        F --> VAL["Validate approved spec or archive"]
-        VAL --> H["Authorized local preview · final report"]
+        O -->|Passed| H["Safe sync · authorized local preview · final report (spec still active)"]
         H --> Q{"Developer: PR Creation Approval"}
         Q -->|Minor feedback| D
         Q -->|Substantive feedback| REV
@@ -147,19 +145,17 @@ flowchart TD
     F -->|Routine failure| E
     F -->|Substantive finding or conflict| G{{"Developer: Revision Approval"}}
     G -->|Approved| E
-    F -->|Passed| Z{Spec already archived?}
-    Z -->|No| Y[Blueprint /complete: archive and commit]
-    Z -->|Yes| W[Validate approved spec or archive]
-    Y --> W
-    W -->|Matches| H[Automatic preview and final report]
-    W -->|Actual requirements change| C
-    W -->|Archive missing or invalid| R[Stop and inspect spec-check]
+    F -->|Passed| H[Safe sync, automatic preview and final report · spec still active]
     H --> I{{"Developer: PR Creation Approval after preview review"}}
     I -->|Feedback| J{Classify change}
     J -->|Minor| E
     J -->|Substantive| G
     J -->|Material| C
-    I -->|Approve| K[Push approved branch and open GitHub PR]
+    I -->|Approve| Z[COMPLETING: Blueprint /complete, one work commit, no landing]
+    Z --> W{Engine validates the Git state}
+    W -->|Valid| K[Push approved branch and open GitHub PR]
+    W -->|Failed| R[Stop: no PR, exact reason reported]
+    W -->|Code changed or target moved| J
     K --> L[GitHub CI and human review]
     L --> M{{"Developer: manual merge in GitHub"}}
     M --> N[Detect merge, notify and sync eligible teams]
@@ -167,7 +163,7 @@ flowchart TD
     I -->|Reject with no feedback| Q[Pause and ask what to change]
 ```
 
-**Order after verification.** AI Blueprint's `/complete` runs once in the initial completion cycle, after verification and synchronization. It archives the spec, checks off the build-plan item when applicable, commits the work and stops before landing. ESSPI validates the archived specification against the approved contract, then starts the authorized preview and prepares the final report and PR request. Feedback cycles do not repeat `/complete` as part of the normal revision flow. Material requirements changes still require a fresh Plan Approval.
+**Order after verification (Beta.8).** The Blueprint spec (`current-feature.md`) stays active through development, verification, the preview and every revision. ESSPI synchronizes, starts the authorized preview and prepares the final report with a "What your approval does" section. Only **after PR Creation Approval** does the orchestrator run AI Blueprint's `/complete` (the state is `COMPLETING`): it archives the verified spec, checks off the build-plan item, makes one work commit and stops before landing. ESSPI then validates the Git result itself (one new commit on the reviewed head, only Blueprint's bookkeeping paths, the approved spec archived, no open P0/P1 finding) and only then pushes and opens the PR. If `/complete` fails, **no PR is created** and the exact reason is reported; it is retried only when you ask. If `/complete` changed reviewed code, or the target branch moved, the approval is invalidated and the change is reviewed and approved again; a completion that is still valid is never run twice. No new approval gate: PR Creation Approval covers both. Tasks started under the earlier order (archive before the report) continue and are not run again. A material requirements change still needs a fresh Plan Approval.
 
 ESSPI alone pushes and opens the PR after PR Creation Approval. See [Beta limitations](#beta-limitations) for live workflow validation that remains outstanding.
 
@@ -175,12 +171,12 @@ ESSPI alone pushes and opens the PR after PR Creation Approval. See [Beta limita
 | --- | --- |
 | Plan Approval | Before implementation or after a material requirements change. |
 | Revision Approval | When a substantive revision or conflict resolution needs approval. |
-| PR Creation Approval | After reviewing the final report and preview, where applicable. |
+| PR Creation Approval | After reviewing the final report and preview, where applicable. It authorizes Blueprint's `/complete` and the push and PR together. |
 | Manual merge in GitHub | After required CI checks and human review. ESSPI never merges a PR. |
 
 There is no separate preview or QA approval. These are the normal development decision points, not a limit on setup or exceptional authorization requests.
 
-**PR Creation Approval is not Merge Approval.** The `approve pr` command only authorizes publishing the approved branch and opening a pull request. A human reviews and merges the PR in GitHub.
+**PR Creation Approval is not Merge Approval.** The `approve pr` command only authorizes Blueprint's `/complete` (archive and one work commit, locally) and then publishing the approved branch and opening a pull request. A human reviews and merges the PR in GitHub.
 
 ## Parallel development
 
@@ -329,7 +325,7 @@ Team 2 has its own plan, branch, worktree, port and approvals. One team can cont
 
 ### 4. Review the preview and the report
 
-After verification, Blueprint completion and spec validation, review the final development report, PR Creation Approval request and **working localhost URL** when a preview is applicable. The URL is shown only after the server answers. Open it and inspect the implementation. To check progress at any time:
+After verification and synchronization, review the final development report, PR Creation Approval request and **working localhost URL** when a preview is applicable. The URL is shown only after the server answers. Open it and inspect the implementation. To check progress at any time:
 
 ```text
 /esspi-ai-dev:coordinator all status
@@ -404,6 +400,7 @@ Task: Add dark mode toggle to the settings page
 ○ Advanced Review                                                         Conditional
 – Local Preview                                                          Not required
 ○ PR Creation Approval                                                        Pending
+○ Blueprint Completion                                                        Pending
 ○ PR Creation                                                                 Pending
 ○ Awaiting Merge                                                              Pending
 ○ Task Completion                                                             Pending
@@ -564,7 +561,18 @@ esspi recover team1
 
 Recovery uses the existing branch and archived run files, never forces or overwrites, reports missing data and leaves the task paused. Deleted uncommitted changes and unarchived files may be unrecoverable.
 
-**A team sent back to planning after AI Blueprint's `/complete`.** `/complete` archives the approved spec under `blueprint/history/` and resets `blueprint/context/current-feature.md`. ESSPI validates that archive against the contract you approved (committed, staged, modified or untracked; features and fixes; only the text before Blueprint's completion annotation counts, and that annotation's byte length and SHA-256 must match the archived spec). An earlier build could incorrectly return such a team to `PLANNING` ("Fresh Plan Approval needed"). For an eligible team, use the recovery command rather than repeating development or manually editing ESSPI state:
+**Blueprint completion after approval (Beta.8).** After `approve pr` the task is `COMPLETING`. These commands are for the orchestrator and for inspection; normally you never type them:
+
+```bash
+esspi complete-status team1     # phase read from Git (not-started, archiving, committed), lease, attempts, any failure
+esspi complete-begin team1      # take the lease (one session at a time); --retry only at your request after a failure
+esspi complete-record team1 --token T   # validate the Git result and unlock publishing
+esspi complete-fail team1 --token T --reason "..." [--needs-changes]
+```
+
+A second session cannot run `/complete` while a lease is live (15 minutes, renewed); an interrupted completion resumes from what Git shows and never makes a second commit or archive. A stopped, recovered or resumed team keeps its record. If you cancel the task, the lease is cleared.
+
+**A team sent back to planning after AI Blueprint's `/complete`.** (Applies to earlier builds and to a requirements change after the archive.) `/complete` archives the approved spec under `blueprint/history/` and resets `blueprint/context/current-feature.md`. ESSPI validates that archive against the contract you approved (committed, staged, modified or untracked; features and fixes; only the text before Blueprint's completion annotation counts, and that annotation's byte length and SHA-256 must match the archived spec). An earlier build could incorrectly return such a team to `PLANNING` ("Fresh Plan Approval needed"). For an eligible team, use the recovery command rather than repeating development or manually editing ESSPI state:
 
 ```bash
 esspi spec-check team1      # shows whether the spec, or its archive, matches the approved contract
@@ -646,6 +654,17 @@ These steps do not delete remote repositories or merged code.
 
 
 
+## Beta limitations
+
+- The Beta.8 order (`/complete` after PR Creation Approval) is tested against fixtures that mimic Blueprint 1.17.0's archive layout and recovery contract, not live against the real Blueprint skill and GitHub. Treat the first real runs as validation.
+- Blueprint's own commit and landing questions are skill text. ESSPI cannot enforce them in code; it refuses to push, open a PR or merge unless the Git state it validates is what a correct `/complete` leaves.
+- The Verify command that `/complete` re-runs cannot be observed by ESSPI; a code change it makes is detected afterwards and sent back for review.
+- After a code change made following the archive, Blueprint's recorded `head` and `sourceTree` describe an earlier commit, and a merge of the target after the work commit adds an extra commit; either can stop Blueprint's optional post-merge recovery proof (ESSPI's own provider evidence of the merge still stands).
+- A requirements change after the spec was archived blocks publishing: Blueprint will not archive the same feature twice, so it needs your decision.
+- A build-plan item is matched by its title; parent items are handled only for dotted-number prefixes.
+- A task approved with no Blueprint spec has no completion step ("not applicable").
+- Live workflow validation, a full multi-day run and unattended long-running use remain outstanding.
+
 ## Development and documentation
 
 <details>
@@ -718,4 +737,4 @@ Development dependencies are for tooling only. The supplied Beta.5 release repor
 | [Benchmarks](bench/README.md) | Measurement tooling and methodology |
 | [Changelog](CHANGELOG.md) | Release history |
 
-The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.7`. Confirm the current repository publication status and manifest version before distribution.
+The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.8`. Confirm the current repository publication status and manifest version before distribution.

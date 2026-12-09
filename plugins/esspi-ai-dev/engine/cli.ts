@@ -5,6 +5,7 @@ import {
   activateQueued, advance, cancel, cleanup, specCheck, specRecover, conflictPropose, pendingKind, requestChanges, connectRepo, describePending, logsFor, openStore, planSubmit, publish, reportPrepare,
   feedbackRoute, readTaskFile, resume, revisionsSubmit, startTeam, stop, syncComplete, syncTask, verifyRecord,
 } from "./coordinator.ts";
+import { beginCompletion, completeFail, completionStatusText, LEASE_MINUTES, recordCompletion } from "./completion.ts";
 import { ensureWatcher, monitorStatus, runWatcher, stopWatcher } from "./watcher.ts";
 import { formatNotes, markDelivered, unseenFor } from "./notify.ts";
 import { EsspiError, redact, shortHash } from "./util.ts";
@@ -129,7 +130,7 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--after <team>] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs teamN | report teamN | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, advance, feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--after <team>] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs teamN | report teamN | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-status, complete-record, complete-fail, advance, feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
@@ -310,6 +311,21 @@ export function main(argv: string[]): number {
         const team = args.shift() ?? ""; const title = flag(args, "--title") ?? ""; const body = flag(args, "--body-file") ?? "";
         const r = reportPrepare(store, team, { title, bodyFile: body });
         print(`Final report ready (version ${shortHash(r.hash)}): ${r.reportFile}\nPresent it to the developer. Remote publishing needs PR Creation Approval.`); return 0;
+      }
+      case "complete-begin": {
+        const token = flag(args, "--token"); const retry = has(args, "--retry");
+        const r = beginCompletion(store, args[0] ?? "", { token, retry });
+        print(json ? JSON.stringify(r, null, 2) : [r.token ? `Lease token: ${r.token}  (valid ${LEASE_MINUTES} minutes after the last renewal; pass it to every complete-* command)` : "", `Phase: ${r.phase}. ${r.run ? "RUN /complete now." : "Do NOT run /complete."}`, r.message].filter(Boolean).join("\n"));
+        return 0;
+      }
+      case "complete-status": { print(completionStatusText(store, args[0] ?? "")); return 0; }
+      case "complete-record": {
+        const token = flag(args, "--token") ?? "";
+        const r = recordCompletion(store, args[0] ?? "", token); print(r.detail); return 0;
+      }
+      case "complete-fail": {
+        const token = flag(args, "--token") ?? ""; const reason = flag(args, "--reason") ?? ""; const needs = has(args, "--needs-changes");
+        print(completeFail(store, args[0] ?? "", token, reason, needs)); return 0;
       }
       case "publish": { const r = publish(store, args[0] ?? ""); print(`${r.created ? "Created" : "Updated"} PR #${r.pr.number}: ${r.pr.url}\nThis is NOT a merge. CI and human review happen in GitHub; a human merges.`); return 0; }
       case "pr-status": { tick(store, { force: true }); print(reportText(store, args[0] ?? "all")); return 0; }
