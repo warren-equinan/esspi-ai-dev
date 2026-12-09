@@ -11,6 +11,10 @@ export const emptyState = (): State => ({
   monitor: { failures: 0, targets: {} },
 });
 
+/** Optional observer run after every committed mutation (the live monitor registers one). It must never throw and never write state. */
+let commitHook: ((store: Store, s: State) => void) | null = null;
+export const setCommitHook = (h: ((store: Store, s: State) => void) | null): void => { commitHook = h; };
+
 export class Store {
   ctx: RepoCtx;
   constructor(ctx: RepoCtx) {
@@ -37,6 +41,7 @@ export class Store {
       const result = fn(s);
       s.rev += 1;
       writeJson(this.stateFile, s);
+      if (commitHook) { try { commitHook(this, s); } catch { /* an observer must never affect the workflow */ } }
       return result;
     });
   }

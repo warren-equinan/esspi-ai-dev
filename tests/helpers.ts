@@ -40,6 +40,9 @@ export function makeFixture(): Fixture {
   sh(work, "remote", "set-head", "origin", "main");
   const stateHome = join(root, "state");
   process.env.ESSPI_STATE_HOME = stateHome;
+  // Tests never read or write the developer's real Claude Code settings: the live monitor's installer works on this throwaway config dir, with no managed settings.
+  process.env.CLAUDE_CONFIG_DIR = join(root, "claude-config");
+  process.env.ESSPI_MANAGED_SETTINGS = "";
   return { root, work, origin, stateHome };
 }
 

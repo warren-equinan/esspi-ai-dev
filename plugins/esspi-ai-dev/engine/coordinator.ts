@@ -20,6 +20,7 @@ import { archiveRunDir, checkpointRunDir, prepareRunDir } from "./rundir.ts";
 import { needWorktree } from "./recover.ts";
 import { contractDiff, parseContract, readActiveSpec, specStatus, DEFAULT_PROGRESS_SECTIONS } from "./spec.ts";
 import { safeReconcile } from "./workspace.ts";
+import { removeView } from "./livemon.ts";
 
 // ---- provider injection (tests use a fake; production uses the registry) -------------------------------
 let providerOverride: Provider | null = null;
@@ -870,6 +871,7 @@ export function cleanup(store: Store, taskId: string): { removed: boolean; detai
   const r = git(store.ctx.repoRoot, ["worktree", "remove", task.worktree]); // no --force
   if (r.code !== 0) return { removed: false, detail: `Could not remove the worktree safely: ${r.err.trim()}` };
   store.event("cleanup", { task: task.id });
+  removeView(store.ctx.stateDir, task);                                              // the live monitor's files for this task go with its worktree
   safeReconcile(store);
   return { removed: true, detail: `Removed worktree ${task.worktree}. Branch ${task.branch} and any remote branch were left alone.${archived ? ` Run files (${archived.files}) were first saved to ${archived.dest}.` : ""}` };
 }

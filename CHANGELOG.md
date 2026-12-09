@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.0-beta.6: private Beta
+
+The **live workflow monitor**: a native Claude Code status line that shows the whole workflow of the team in the current worktree, in place, refreshed every 2 seconds. No new approval step, no new agent, no extra model request; Blueprint's workflow and the existing guard hook are untouched.
+
+### Added
+- `statusline/esspi-statusline.mjs`: dependency-free, read-only renderer (detailed by default: every stage vertically with right-aligned times, title/task, activity, tokens, elapsed, branch, separators, ANSI colours; compact mode: three lines). Adapts to terminal width and height (measured on Claude Code 2.1.340: visible rows = floor((LINES-8)/2)-1). Prints nothing outside a team's worktree.
+- `engine/livemon.ts`: stage derivation from the coordinator's own state, agent start/stop, activity and an incremental, de-duplicated token tally, written under `<state>/monitor/<task>/`; a post-commit projection in `Store.mutate`; an index so the renderer needs no Git or state scan. Async hooks (`hooks/monitor.mjs`): SessionStart, SessionEnd, SubagentStart, SubagentStop, PreToolUse, Stop; outside a team worktree they exit before loading any ESSPI code.
+- `esspi statusline status|plan|enable|disable|compact|detailed` and `/esspi-ai-dev:monitor`. `enable`/`disable` need a request the developer typed (new single-use `statusline` authorization). Setup's report proposes the monitor and the typed setup request covers it; `esspi start` mentions it once when it is not enabled.
+- Install into the user-level `statusLine` only: other settings preserved, backup file, an existing status line is chained and restored exactly, managed/company settings are never overridden, project-level settings that would hide it are reported, an unparsable settings file is never rewritten, and a developer's `disable` is remembered. The renderer lives at a stable path in ESSPI's state folder and is refreshed at SessionStart.
+- Cleanup removes a task's monitor files and index entry.
+- Tests: `tests/statusline.test.ts` (25). The shared test fixture now points `CLAUDE_CONFIG_DIR` at a throwaway folder so no test can read or write the real `~/.claude`.
+
+### Hardened after the final review
+- **Guard**: a team session can no longer read or change the monitor's `statusline.mjs`, `statusline.json` (which can name a command that runs every 2 seconds) or `monitor-index.json`, nor the developer's own Claude Code user settings (task-bound sessions only; your own session can still edit its settings). Both the file tools and the shell guard enforce it.
+- Activity text skips `NAME=value` prefixes of a shell command (they can carry secrets).
+- Resuming the same session after a crash or closed terminal now marks the agents it had running as interrupted (live-verified); a transcript line larger than a whole read chunk no longer stalls the token tally; hook lock waits (7 s, inside the hook's 10 s limit) no longer drop agent events under bursts (60 simultaneous hook processes across three teams, repeated: 0 lost); an entry that already points at our renderer but has no record is never saved as "the developer's original"; a typed `/esspi-ai-dev:monitor` request needs the slash command (plain text such as "monitor disable logging" records nothing); the token tally tables moved to `tally.json` so `tokens.json` stays small for the renderer and the commit hook.
+- Tests: `tests/statusline.test.ts` now has 33.
+
+### Verified
+- In a real interactive Claude Code 2.1.340 session (tmux, scratch team, `--settings` only): detailed layout, in-place refresh every 2 s, live resize (full, folded, compact), real sub-agent start/stop with its own time and tokens, activity, tokens. The incremental token tally equalled the full-transcript oracle exactly on that real session (including the sub-agent). The first live run found an off-by-one in the row budget (the last line was cut off); fixed and re-checked.
+
+### Known limitations
+- Liveness is judged from hook events and the session transcript's modification time: after an abrupt close, a *different* new session started within 2 minutes still sees the old agent as running until the first session's transcript goes quiet or that session is resumed; the same session resumed is corrected at once.
+- A plugin uninstall does not remove the `statusLine` entry from your settings (Claude Code offers no uninstall hook); run `/esspi-ai-dev:monitor disable` first. Left behind it only draws inside a team worktree that still has monitor files, and prints nothing elsewhere.
+- Same-user trust: a process running as you can edit the monitor files or your settings; the guard blocks agent sessions from doing so, best-effort like the rest of the guard.
+
+### Not verified
+- Not run against a real multi-team Beta.4/5 flow with GitHub (needs an authorized scratch repository); the monitor was exercised with a scratch team created through the engine. Interruption by killing a terminal was tested through the hook events, not by killing a live Claude Code process.
+- `npm run validate` fails under `--strict` on a warning that predates this release (`bin/` files are refused by claude.ai plugin directories); it fails identically on Beta.5.
+
 ## 0.1.0-beta.5: private Beta
 
 A fix release for the Beta.4 workflow: Blueprint's `/complete` no longer sends a team back to planning, plus a recovery command and a start-up race fix. No new approval step, no new agent, Blueprint's workflow is not modified.

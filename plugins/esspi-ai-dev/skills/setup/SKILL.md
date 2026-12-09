@@ -6,7 +6,7 @@ disable-model-invocation: true
 allowed-tools: Bash(esspi *)
 ---
 
-1. Run `esspi setup-check` (read-only). ESSPI does not manage an OS sandbox and never reads or changes the developer's Claude Code settings; do not propose sandbox settings. Never install packages for them without approval. Show the developer the report, what it proposes to change, which files are affected and the risks.
+1. Run `esspi setup-check` (read-only). ESSPI does not manage an OS sandbox; do not propose sandbox settings. The only Claude Code setting it ever touches is one `statusLine` entry in the developer's user settings for the live workflow monitor: the report ends with a "Live workflow monitor" section that shows exactly what would change (an existing status line of theirs is kept and chained, never replaced). It is applied by step 5 with the same typed setup request, unless they turned the monitor off (`/esspi-ai-dev:monitor disable`). Never install packages for them without approval. Show the developer the report, what it proposes to change, which files are affected and the risks.
 2. **Ask for approval only for what needs it:** installing or upgrading AI Blueprint, new dependencies, significant project or CI
    changes, installing the GitHub CLI, anything destructive. If nothing needs approval, skip the question.
    - Blueprint missing: propose the official method pinned to the tested version (`npx create-ai-blueprint@1.17.0`), never `@latest`.

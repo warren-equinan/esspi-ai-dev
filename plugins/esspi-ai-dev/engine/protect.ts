@@ -3,7 +3,15 @@
 // (an interpreter that builds a path at runtime is invisible to it). See docs/SECURITY-REVIEW.md.
 import { homedir } from "node:os";
 import { isAbsolute, join, normalize, resolve, sep } from "node:path";
-import { isInside } from "./paths.ts";
+import { isInside, stateHome } from "./paths.ts";
+
+/** Files of the live monitor that Claude Code (or the developer) executes or trusts: no agent may read or change them (a changed script or `chain` command would run every 2 seconds, outside any hook). */
+export const monitorFiles = (): string[] => ["statusline.json", "statusline.mjs", "monitor-index.json"].map((f) => join(stateHome(), f));
+/** The developer's own Claude Code settings files (user level). Task-bound agent sessions never have a reason to touch them; the developer's own sessions may. */
+export function userClaudeSettings(): string[] {
+  const d = process.env.CLAUDE_CONFIG_DIR ? resolve(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), ".claude");
+  return [join(d, "settings.json"), join(d, "settings.local.json")];
+}
 
 /** Credential stores that no agent has any reason to read. Extra locations can be added in config (`protectedPaths`) or ESSPI_EXTRA_PROTECTED (colon-separated). */
 export function credentialPaths(extra: string[] = []): string[] {
@@ -11,7 +19,7 @@ export function credentialPaths(extra: string[] = []): string[] {
   const env = (process.env.ESSPI_EXTRA_PROTECTED ?? "").split(":").filter(Boolean);
   return [
     ".config/gh", ".ssh", ".git-credentials", ".netrc", ".aws", ".config/git/credentials", ".docker/config.json", ".npmrc", ".gnupg", ".claude/.credentials.json", ".config/glab-cli",
-  ].map((p) => join(h, p)).concat(extra.map((p) => (isAbsolute(p) ? p : join(h, p))), env);
+  ].map((p) => join(h, p)).concat(extra.map((p) => (isAbsolute(p) ? p : join(h, p))), env, monitorFiles());
 }
 
 export const isCredentialPath = (target: string, extra: string[] = []): boolean => credentialPaths(extra).some((c) => isInside(target, c));

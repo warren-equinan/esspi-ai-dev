@@ -8,7 +8,7 @@ import { join, relative, resolve } from "node:path";
 import { writeProblem } from "./minor.ts";
 import { CorruptStateError } from "./fsx.ts";
 import { isInside, realish, resolveRepo } from "./paths.ts";
-import { expandHome, globRoot, isCredentialPath, searchReaches, credentialPaths } from "./protect.ts";
+import { expandHome, globRoot, isCredentialPath, searchReaches, credentialPaths, userClaudeSettings } from "./protect.ts";
 import { analyzeShell } from "./shellguard.ts";
 import { Store } from "./state.ts";
 import type { State, Task } from "./types.ts";
@@ -126,7 +126,8 @@ export function decide(input: HookInput): Verdict {
     if (!raw) return allow;
     const target = realish(resolve(cwd, expandHome(raw)));
     if (isInside(target, ctx.stateDir)) return deny("The coordinator state directory is private; use the 'esspi' command instead.");
-    if (isCredentialPath(target, store.config().protectedPaths)) return deny("That location holds credentials; agents may not read, search or write it. Authentication is the developer's own.");
+    if (isCredentialPath(target, store.config().protectedPaths)) return deny("That location holds credentials or ESSPI's own monitor configuration; agents may not read, search or write it. Authentication is the developer's own.");
+    if (session && userClaudeSettings().some((f) => isInside(target, f))) return deny("A team session may not read or change the developer's own Claude Code settings.");
     if (isRead && tool !== "Read") { const v = searchVerdict(tool, ti, cwd, session, state, ctx, store.config().protectedPaths); if (v) return v; }
 
     // A task's runtime folder belongs to that task alone. Ownership is read from each task's recorded runDir, so tasks created before

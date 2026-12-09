@@ -8,7 +8,7 @@
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { isInside, realish } from "./paths.ts";
 import type { RepoCtx } from "./paths.ts";
-import { credentialPaths, expandHome, globRoot, searchReaches } from "./protect.ts";
+import { credentialPaths, expandHome, globRoot, searchReaches, userClaudeSettings } from "./protect.ts";
 import type { State, Task } from "./types.ts";
 import { isTerminal } from "./workflow.ts";
 
@@ -122,11 +122,12 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
   const own = (p: string): boolean => Boolean(bound && isInside(p, bound.worktree));
   const protectedTargets = (): string[] => {
     const t = [c.ctx.stateDir, ...credentialPaths(c.extraProtected), join(c.ctx.commonDir, "hooks"), join(c.ctx.commonDir, "config")];
+    if (bound) t.push(...userClaudeSettings());                                          // a team session never edits the developer's own Claude Code settings
     if (bound) for (const x of Object.values(c.state.tasks)) { if (x.id !== bound.id && !isTerminal(x.state)) t.push(x.worktree, x.runDir); }
     return t.map((x) => realish(x));
   };
   const targets = protectedTargets();
-  const label = (t: string): string => (t === realish(c.ctx.stateDir) || t.startsWith(realish(c.ctx.stateDir)) ? "ESSPI's private state" : credentialPaths(c.extraProtected).map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "a credential store" : t.endsWith("hooks") || t.endsWith("config") ? "the repository's git hooks/config" : "another team's files");
+  const label = (t: string): string => (t === realish(c.ctx.stateDir) || t.startsWith(realish(c.ctx.stateDir)) ? "ESSPI's private state" : credentialPaths(c.extraProtected).map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "a credential store or ESSPI's monitor configuration" : userClaudeSettings().map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "the developer's Claude Code settings" : t.endsWith("hooks") || t.endsWith("config") ? "the repository's git hooks/config" : "another team's files");
 
   // esspi paths must stand alone: its output names the private state folder.
   const esspiPaths = segs.some((s) => s.words.some((w, i) => basename(w) === "esspi" && s.words[i + 1] === "paths"));

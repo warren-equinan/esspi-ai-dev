@@ -1,4 +1,4 @@
-# ESSPI AI-Dev: architecture (as built, 0.1.0-beta.5)
+# ESSPI AI-Dev: architecture (as built, 0.1.0-beta.6)
 
 ## Ownership
 - **Main Coordinator** = the `esspi` CLI (`engine/*.ts`) + hooks. Deterministic TypeScript, **no model calls**. One logical authority
@@ -163,6 +163,14 @@ stage, no approval, no Git or worktree operation, no model calls. **Off by defau
 - **Benchmark harness** (`bench/`): identical snapshots, same caps/model/tools for every arm, same endpoint (verified, nothing pushed), quality re-measured by the
   harness, failures kept, no ratio unless both arms completed with real costs. Safe by default (`--dry-run`, `--yes-spend`, per-call and per-task caps).
   Built and tested with a simulated `claude`; **never run against real models yet**, so no results exist. See bench/README.md.
+
+## Live workflow monitor (0.1.0-beta.6)
+- **Shape.** Claude Code's native multiline `statusLine` runs `statusline/esspi-statusline.mjs` (copied to `<state home>/statusline.mjs`) every 2 s (`refreshInterval`) with the session JSON on stdin and `COLUMNS`/`LINES` set. The renderer is read-only and imports nothing from the engine: it finds the task for the session's directory through `<state home>/monitor-index.json` (worktree to state folder and task id), reads `stages.json`, `agents.json`, `activity.json`, `tokens.json` under `<state>/monitor/<task>/`, formats and prints. No Git, no GitHub, no transcript scan, no state-document parse.
+- **Write side (`engine/livemon.ts`).** `stages.json` is a projection of the task: `deriveStages` maps the task's history, approvals, preview, PR and verification onto the fixed stage list; it is rewritten (only when something visible changed) by a post-commit hook in `Store.mutate`, so every coordinator change is reflected without a second workflow definition. Hooks add facts the coordinator cannot know: agent start/stop (keyed by `agent_id`, duplicates and untyped helper agents ignored, a session's end or a new session interrupts agents of a session that is no longer alive), the last tool as a sanitized phrase, and tokens (byte-offset incremental tally per transcript, message-id de-duplication, attributed by file: main transcript is the session, `subagents/agent-<id>.jsonl` is that agent).
+- **Isolation.** Everything is keyed by task id and found by the worktree prefix of the session's `cwd`; two teams, the main checkout and unrelated projects never share a view. Cleanup removes the view and the index entry.
+- **Installation.** A plugin cannot ship a `statusLine`; ESSPI writes one entry to the user-level settings (`engine/statusline-setup.ts`), chaining a custom one, refusing managed settings and unparsable files, restoring only if the entry is unchanged. Authorization: the setup request the developer typed, or a typed `/esspi-ai-dev:monitor enable|disable` (`statusline` action in `authorize.ts`).
+- **Terminal fit.** Visible rows were measured as floor((LINES-8)/2)-1 (Claude Code 2.1.340); the layout steps down (separators, folded finished stages, three lines, one line) to stay inside it, and widths are clipped to the columns.
+- **Cost (measured here, Node 24).** Renderer 32 ms per refresh in a team worktree (bare Node start 21 ms; the rendering itself 0.09 ms), 21 ms elsewhere; async hook 84 ms per tool call in a team worktree (never blocks), 19 ms elsewhere.
 
 ## Limits (be honest)
 - Hooks and string checks are **guardrails, not a security boundary**: a determined agent could disguise a shell command. Use GitHub branch protection,

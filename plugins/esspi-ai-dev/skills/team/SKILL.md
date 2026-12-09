@@ -119,4 +119,6 @@ approval" or "QA approval".
     Then run `esspi cleanup team<N>` and tell the developer the team is free. ESSPI itself notices the merge, tells the other teams ("Since you last looked: ..." appears in their sessions) and synchronizes the ones that are idle; yours and the
     others' orchestrators synchronize at their next checkpoint (steps 10 and 15).
 
+The developer sees the team's live workflow monitor under the prompt (when enabled with `/esspi-ai-dev:monitor enable` or setup); it is drawn from ESSPI's own state and hook events, so never report progress to it, never write to its files and do not describe its values as your own. If `esspi start` mentions it is not enabled, pass the tip on once.
+
 Never ask the developer to paste tokens, passwords or codes. Never run git push, gh pr, or branch/worktree commands yourself.

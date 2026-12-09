@@ -21,6 +21,8 @@ import { discover, formatReport } from "../scripts/setup-project.ts";
 import { checkBaseline } from "./blueprint.ts";
 import { applyLanding, formatLanding, landingBlockers, planLanding } from "./setup-landing.ts";
 import type { Store } from "./state.ts";
+import "./livemon.ts";                                                                // registers the projection that keeps the live monitor's stage file current after every state change
+import { applyStatusline, disableStatusline, formatStatuslinePlan, planStatusline, setMonitorMode, setupStatusline, statuslineStatus } from "./statusline-setup.ts";
 
 
 function flag(args: string[], name: string): string | undefined {
@@ -103,7 +105,7 @@ export function assertStatePresent(store: Store): void {
   throw new EsspiError("STATE_MISSING", `ESSPI's state for this repository is missing or hidden, but team worktrees exist (${names.join(", ")}). Most likely the state folder was deleted or moved, or 'esspi' is running inside a restricted environment that hides it (for example, your own Claude Code sandbox: exclude 'esspi *' there) (${store.ctx.stateDir}). Refusing to continue: working from an empty state could create duplicate teams or lose approvals.`);
 }
 
-const STATE_FREE_VERBS = new Set(["help", "setup-check", "setup-landing", "paths", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
+const STATE_FREE_VERBS = new Set(["help", "setup-check", "setup-landing", "statusline", "paths", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
 
 export function main(argv: string[]): number {
   const args = [...argv];
@@ -139,7 +141,8 @@ export function main(argv: string[]): number {
         const report = discover(store.ctx, { blueprintCli: !has(args, "--no-blueprint-cli") });
         const landing = planLanding(store);                         // read-only: fetches the remote, reads blueprint/ at the target
         report.blockers.push(...landingBlockers(landing));
-        print(json ? JSON.stringify({ ...report, landing }, null, 2) : `${formatReport(report)}\n\n${formatLanding(landing)}`);
+        const monitorPlan = planStatusline(store.ctx.repoRoot);                       // read-only: the live monitor's proposal (only the user-level statusLine entry)
+        print(json ? JSON.stringify({ ...report, landing, monitor: monitorPlan }, null, 2) : `${formatReport(report)}\n\n${formatLanding(landing)}\n\n${formatStatuslinePlan(monitorPlan)}`);
         if (apply) {
           if (report.blockers.length) { print("\nNot saving: blockers must be resolved first."); return 2; }
           const wantWs = has(args, "--enable-workspace");
@@ -147,6 +150,7 @@ export function main(argv: string[]): number {
           if (wantWs) print(wsEnable(store));
           store.mutate((s) => { if (s.repo) s.repo.validatedAt = new Date().toISOString(); });
           print(`\nSaved non-secret repository metadata (${meta.provider}, target ${meta.targetRef}). No remote changes were made.`);
+          try { print(`\n${setupStatusline(store.ctx.repoRoot)}`); } catch (e) { print(`\nLive workflow monitor not enabled: ${(e as Error).message}`); }    // covered by the same typed setup request; never blocks setup
         }
         return report.blockers.length ? 2 : 0;
       }
@@ -157,6 +161,15 @@ export function main(argv: string[]): number {
         const r = applyLanding(store);
         print([`Setup branch ${r.branch} pushed. ${r.created ? "Opened" : "Found"} setup PR #${r.pr.number}: ${r.pr.url}`, `Changed: ${r.changed.join(", ")}${r.upgraded ? "  (AI Blueprint upgraded to the pinned version)" : ""}`,
           "This is NOT a merge and nothing was pushed to the target branch. Review it and squash-merge it in GitHub; then run /esspi-ai-dev:setup again to confirm READY."].join("\n")); return 0;
+      }
+      case "statusline": {
+        const sub = args[0] ?? "status";
+        if (sub === "status") { print(statuslineStatus(store.ctx.repoRoot)); return 0; }
+        if (sub === "plan") { print(formatStatuslinePlan(planStatusline(store.ctx.repoRoot))); return 0; }
+        if (sub === "compact" || sub === "detailed") { setMonitorMode(sub); print(`Live monitor mode: ${sub}. It takes effect at the next refresh (about 2 seconds).`); return 0; }
+        if (sub === "enable") { consumeAuthorization(store, "statusline", "enable", []); const r = applyStatusline(store.ctx.repoRoot); print(`Live workflow monitor enabled${r.plan.chain ? " (your existing status line is kept above it)" : ""}. It appears under the prompt inside a team's worktree (restart or reload Claude Code sessions that are already open if it does not show). Turn off: /esspi-ai-dev:monitor disable`); return 0; }
+        if (sub === "disable") { consumeAuthorization(store, "statusline", "disable", []); print(disableStatusline().note); return 0; }
+        throw new EsspiError("BAD_ARGS", "esspi statusline [status|plan|enable|disable|compact|detailed]");
       }
       case "start": {
         const remote = flag(args, "--remote"); const target = flag(args, "--target"); const feature = flag(args, "--feature");
@@ -173,6 +186,7 @@ export function main(argv: string[]): number {
           `Team ${t.team} claimed task ${t.id}: ${t.title}`, `Branch:   ${t.branch}`, `Worktree: ${t.worktree}`, `Target:   ${t.targetRef} (${shortHash(t.baseSha)})`, `Run dir:  ${t.runDir}`,
           t.sync.state === "UNKNOWN" ? `Warning: ${t.sync.note}` : "",
           "", "Work ONLY inside the worktree. If this session is not already in it, run:", `  cd "${t.worktree}" && claude`,
+          ((): string => { try { const k = planStatusline(store.ctx.repoRoot).kind; return k === "install" || k === "update" ? "Tip: the live workflow monitor (every stage, timers, activity, tokens) is not enabled. Type /esspi-ai-dev:monitor enable, or run /esspi-ai-dev:setup." : ""; } catch { return ""; } })(),
         ].filter(Boolean).join("\n"));
         return 0;
       }

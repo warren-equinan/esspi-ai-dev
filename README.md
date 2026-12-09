@@ -1,6 +1,6 @@
 # ESSPI AI-Dev
 
-`0.1.0-beta.5` · Public Beta · GitHub
+`0.1.0-beta.6` · Public Beta · GitHub
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using [AI Blueprint](https://ai-blueprint.dev). Assign features and fixes to independent Claude sessions, manage their progress through a shared TypeScript coordinator, and review verified changes in local previews before publishing pull requests.
 
@@ -41,6 +41,7 @@ It automates the **workflow**, not the decision to develop or publish unapproved
 | Automatic monitoring | A background monitor tracks CI, reviews and merges, notifies the other teams and synchronizes safe ones, with no slash command needed. |
 | VS Code workspace | Optionally view the main project and team worktrees in one multi-root workspace. |
 | Recovery | Inspect worktree health, recover committed work and runtime files, and recover false spec-drift failures after Blueprint archives an approved specification. |
+| Live workflow monitor | A native Claude Code status line under the prompt shows every stage of the team's workflow, which one is running, what waits for you, per-stage times, the current activity, tokens, elapsed time and the Git branch, refreshed every 2 seconds in place. On by default through setup; off with one command. |
 | Metrics | Inspect actual task time, revision cycles, agent calls and available token totals. |
 
 ### Optimization benefits
@@ -252,7 +253,7 @@ Open your existing project in VS Code or a terminal and start Claude Code there.
 /esspi-ai-dev:setup
 ```
 
-Setup performs read-only discovery first, checks AI Blueprint and GitHub readiness, and applies only approved changes. Run it once per project; it is safe to run again when checking readiness.
+Setup performs read-only discovery first, checks AI Blueprint and GitHub readiness, and applies only approved changes. Its report ends with the proposed **live workflow monitor** (a single `statusLine` entry in your user settings; see [Live workflow monitor](#live-workflow-monitor)); typing the setup request also covers it, and `/esspi-ai-dev:monitor disable` turns it off for good. Run it once per project; it is safe to run again when checking readiness.
 
 **AI Blueprint pull-request landing is the standard.** Team Mode needs AI Blueprint **1.12.0 or later** (tested and recommended: **1.17.0**) with `git.landing: "pull-request"` on the branch every team starts from. Setup detects what is missing and shows a proposal with an id, for example:
 
@@ -378,6 +379,49 @@ To queue a dependent feature, ask the orchestrator to use `--after team1`. The d
 | `report` | Read the team's development and verification report. |
 | `metrics` | View recorded timing, agent calls, revision cycles and available de-duplicated token counts. Missing measurements are shown as `n/a`. |
 | `pr status` | Check the pull request's status. |
+
+### Live workflow monitor
+
+Inside a team's worktree, Claude Code's own status line shows the whole workflow under the prompt (this is the layout at 120 columns and 45 lines):
+
+```text
+ESSPI AI-DEV | TEAM 1                                                          ● LIVE
+Task: Add dark mode toggle to the settings page
+────────────────────────────────────────────────────────────────────────────────────
+✓ Code Scout                                                                     12s
+✓ Planning Agent                                                              01m 34s
+✓ Plan Approval                                                              Approved
+◐ Development Agent                                                           02m 34s
+○ Verification Agent                                                          Pending
+○ Advanced Review                                                         Conditional
+– Local Preview                                                          Not required
+○ PR Creation Approval                                                        Pending
+○ PR Creation                                                                 Pending
+○ Awaiting Merge                                                              Pending
+○ Task Completion                                                             Pending
+Activity: Editing Theme.tsx
+Tokens: 24,820 (in 23.0k · out 1,820) · session 53,000                 Elapsed: 03m 28s
+Branch: feature/add-dark-mode-toggle
+```
+
+Colours: green ✓ completed, blue (animated) running, yellow waiting for you (with the exact command to type), grey ○ pending, grey – skipped, red failed or interrupted. A step that needs your approval shows `Waiting for you: Plan Approval → /esspi-ai-dev:coordinator team1 approve plan`. When the task ends, the monitor shows a final summary.
+
+```text
+/esspi-ai-dev:monitor status       # is it on, which mode, what it would change
+/esspi-ai-dev:monitor enable       # typed by you: adds the statusLine entry to your Claude Code user settings
+/esspi-ai-dev:monitor disable      # typed by you: removes it and restores your previous status line exactly
+/esspi-ai-dev:monitor compact      # three lines instead of every stage
+/esspi-ai-dev:monitor detailed     # every stage (default)
+```
+
+- **Where the data comes from.** Stages and approvals are derived from ESSPI's own task state; agent start/stop times, the current activity (a tool name plus a file's base name or a command's first word, never prompts, code or arguments) and token counts come from events Claude Code already reports to hooks and from its own transcripts. Nothing is asked of any agent, nothing is estimated (a value ESSPI cannot know shows `n/a`), and no extra model request is made.
+- **Tokens.** The task total is read incrementally from the session and sub-agent transcripts linked to the task, de-duplicated by message id (the same rule as `esspi metrics`); the figure after "session" is Claude Code's own count for the current session; per-agent tokens appear beside a finished agent.
+- **Teams are isolated.** The monitor looks up the task for the directory the session runs in; a session outside a team's worktree shows nothing, and two teams never see each other.
+- **Adapts to the terminal.** It uses the terminal's width and height: full layout with separators, then without them, then finished stages folded into one row, then a three-line view, then one line. Claude Code reserves a few rows, so the monitor never exceeds what Claude Code will show (checked on 2.1.340: 45 lines show 17 rows, 30 show 10, 24 show 7).
+- **What it changes on your machine.** One `statusLine` entry in your **user-level** Claude Code settings (`~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR`), written when you approve setup or type `/esspi-ai-dev:monitor enable`. Nothing else in the file changes; a backup is saved as `settings.json.esspi-backup`. A status line you already had keeps working (shown above the monitor) and is restored exactly on `disable`. ESSPI never edits project or managed (company) settings, and it does not install the monitor where managed settings already set a status line or restrict hooks. A plugin cannot ship a status line itself, which is why this one entry is needed. `disable` is remembered: setup will not turn it back on.
+- **Limits.** A plugin uninstall cannot remove the settings entry, so run `/esspi-ai-dev:monitor disable` first. After an abrupt terminal close, resuming the same session marks its running agents interrupted at once; a different new session within 2 minutes still sees them as running until the first session's transcript goes quiet.
+- **Cost.** Drawing it runs a small script every 2 seconds (about 30 ms of Node start-up, outside a team worktree about 20 ms and no file reads beyond one small index). The hooks that record activity run asynchronously and never block a tool call; in sessions outside a team's worktree they exit before loading any ESSPI code.
+- **Naming.** `esspi statusline ...` is the command behind `/esspi-ai-dev:monitor`; the existing `esspi monitor` command is the background pull-request monitor.
 
 ### Approvals and revisions
 
@@ -532,6 +576,7 @@ Git worktrees give every team its own branch, files and runtime folder. That is 
 - Opening or changing the workspace view, applying setup and any preview beyond the plan need a request you typed. The signed request is single-use and limited to the action, team and flags you typed; it expires after 10 minutes (60 for setup). The one exception is the automatic preview, which uses the authorization recorded by your Plan Approval for that exact plan and nothing else.
 - Minor changes are bounded by the engine (paths, files, lines, cumulative budget), not by the model's own judgement; see [Approvals and revisions](#approvals-and-revisions).
 - ESSPI's own Git calls run with Git hooks disabled, files that agents name to `esspi` are read only from that team's folders, and `esspi doctor` warns if `esspi` does not come from a trusted location.
+- The live monitor is the one place ESSPI writes a Claude Code setting: a single `statusLine` entry in your user settings, with your consent (setup approval or a typed `/esspi-ai-dev:monitor enable`), reversible and never in project or managed settings (see [Live workflow monitor](#live-workflow-monitor)).
 - `esspi permissions` prints recommended Claude Code deny rules (credentials, ESSPI state, publishing commands). It prints only; you decide what to adopt.
 
 **What ESSPI does not do**
@@ -540,7 +585,7 @@ Git worktrees give every team its own branch, files and runtime folder. That is 
 - A preview runs the project's own dev command, which may be code an agent wrote. Approving a plan authorizes the preview shown in it, so read the Local preview block and the planned files before you approve.
 - Same-user signed files and hooks are best-effort protection, not a guarantee against a process that can tamper with local files.
 
-**Claude Code's own sandbox is your choice.** ESSPI never reads, enables, disables or changes it. If you use it, your policy applies to ESSPI's sessions too; allow `esspi *` to reach its state folder (otherwise ESSPI stops with a "state missing" error rather than starting from an empty state) and allow localhost binding for previews.
+**Claude Code's own sandbox is your choice.** ESSPI never reads, enables, disables or changes it (the only Claude Code setting it writes is the live monitor's `statusLine` entry described above). If you use it, your policy applies to ESSPI's sessions too; allow `esspi *` to reach its state folder (otherwise ESSPI stops with a "state missing" error rather than starting from an empty state) and allow localhost binding for previews.
 
 **Recommended for company use:** GitHub branch protection, required reviews and CI, least-privilege credentials, a disposable test repository for first trials, no production secrets in the project, and your security team's approval before wider rollout. An optional Claude Code setting, `permissions.blockWritesOutsideWorkingDirectories`, restricts the Write, Edit and NotebookEdit tools (not Bash); ESSPI does not enable it, and because run files live in `<worktree>/.esspi/run` it needs no extra directory.
 
@@ -561,7 +606,7 @@ Restart Claude Code to apply the update. Releases require a version bump in the 
 
 ### Uninstall
 
-First finish or cancel active teams and stop previews. If you want to remove local worktrees or state, follow the cleanup steps below **before** uninstalling.
+First finish or cancel active teams and stop previews. Type `/esspi-ai-dev:monitor disable` to remove the live monitor's `statusLine` entry from your Claude Code settings (it restores your previous status line); a plugin uninstall does not remove a settings entry. If you want to remove local worktrees or state, follow the cleanup steps below **before** uninstalling.
 
 Inside Claude Code:
 
@@ -665,4 +710,4 @@ Development dependencies are for tooling only. The supplied Beta.5 release repor
 | [Benchmarks](bench/README.md) | Measurement tooling and methodology |
 | [Changelog](CHANGELOG.md) | Release history |
 
-The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.5`. Confirm the current repository publication status and manifest version before distribution.
+The benchmark harness is development tooling, not part of the installed plugin. Release version: `0.1.0-beta.6`. Confirm the current repository publication status and manifest version before distribution.

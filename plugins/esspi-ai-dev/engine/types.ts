@@ -158,7 +158,7 @@ export interface SetupLanding { hash: string; branch: string; worktree: string; 
 
 /** A developer-typed request for an action that starts project code or changes the developer's environment (see authorize.ts). */
 export interface Authorization {
-  id: string; action: "preview" | "workspace" | "setup-apply"; scope: string; flags: string[];
+  id: string; action: "preview" | "workspace" | "setup-apply" | "statusline"; scope: string; flags: string[];
   at: string; expiresAt: string; consumedAt?: string; sig: string;
   /** Task-scoped authorization granted by approving a plan: bound to one task and one plan version, reusable until the plan changes or the task ends. */
   taskId?: string; planHash?: string;
