@@ -1,6 +1,6 @@
 # ESSPI AI-Dev
 
-`0.1.0-beta.10` · Beta · Claude Code
+`0.1.0-beta.11` · Beta · Claude Code
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using AI Blueprint. It supports specification-driven development, independent verification, parallel tasks, local previews and GitHub pull requests.
 
@@ -13,7 +13,7 @@ Each team runs in a separate Claude session with its own Git branch, worktree, s
 - **Parallel teams** — Work on independent tasks with isolated branches and worktrees, shared coordination and dependency tracking.
 - **Developer approvals** — Approve plans, substantive revisions and PR creation. ESSPI never merges pull requests.
 - **Automatic local previews** — Review verified changes before publishing. Supported frameworks: Next.js and Vite.
-- **GitHub integration** — Track PRs, CI and reviews; detect merges and synchronize eligible teams.
+- **GitHub integration** — Track PRs, CI and reviews every 15 seconds; detect merges, synchronize eligible teams and handle merge conflicts, including on open PRs.
 - **Live workflow monitor** — See running agents, workflow stages, approval requests, execution time and available token usage inside the Claude Code terminal.
 - **Recovery and editor support** — Resume interrupted tasks, recover eligible worktrees and optionally use a VS Code multi-root workspace.
 
@@ -71,6 +71,8 @@ flowchart TD
 **Build-plan registration:** A new feature gets its `blueprint/build-plan.md` entry when the plan is approved. ESSPI reserves the ID, shows the entry in the plan, and commits only that line after approval, so `/complete` checks off an existing item instead of adding one. If the target branch moved before `/complete`, ESSPI synchronizes first and asks for PR Creation Approval again.
 
 **Task history:** When a task starts, ESSPI looks up related earlier work and writes it to the task's run folder for the Code Scout and Planning agents. It combines this machine's earlier ESSPI tasks, with the team that ran them, and the Blueprint archives committed to the target branch, which hold other developers' merged work. Records are reference data only: they grant nothing, and only merged work counts as established. Each is checked against the current code. A matching build-plan ID alone is not treated as the same feature, and instruction-like or sensitive text is withheld. Reusing a team number never overwrites an earlier task. History is capped (6 records, 4,000 characters by default), uses no extra network, and never blocks a task. Search it with `/esspi-ai-dev:coordinator all history <terms>` (filters `--team`, `--ticket`, `--status`, `--since`, `--local`, `--shared`) or open one task by id. Start a task with `--jira KEY` to match by ticket.
+
+**Monitoring and conflicts:** One background monitor per repository fetches the target branch and reads each open PR every 15 seconds (both configurable, never below 5), reads a PR immediately when the target moves, and backs off when GitHub rate-limits or is unreachable. Each merge or conflict is announced once, including after a monitor restart. A conflict becomes exactly one job per task, branch head and target commit; a newer head or target replaces it. By default the job waits for the team's session to take it up at a safe checkpoint. A *minor* conflict (a few plain-text files inside the approved plan, never manifests, lockfiles, CI, configuration or security-sensitive files) skips Revision Approval only if the developer enabled `conflicts.autoMinor`; ESSPI then starts the merge itself, lets the Development Agent edit only the conflicted files, checks that both sides' changes survive, and commits. Verification always runs again and PR Creation Approval is always requested again before ESSPI pushes the update to the existing PR branch and PR (no new PR, no force-push) and posts one short comment. Everything else goes through Revision Approval as before.
 
 The task is marked `COMPLETED` only after GitHub confirms the merge. Revisions within the approved scope may be applied automatically within engine-enforced limits; material requirements changes require a new plan approval.
 
@@ -243,6 +245,26 @@ Run slash commands inside Claude Code. Replace `team1` with the intended team.
 /esspi-ai-dev:coordinator all conflicts
 ```
 
+Conflict jobs (queue mode by default; optional headless dispatch, see below):
+
+```text
+esspi conflict-job status team1
+esspi conflict-job doctor
+esspi conflict-job doctor --live team1
+```
+
+`conflict-job doctor` checks the Claude Code version, login and plugin without spending tokens; `--live` runs one tiny canary (about one cent) that proves the guard hooks load in a headless run.
+
+To let a background worker resolve eligible conflicts when a team is idle, set this in the repository's developer-only `config.json` (in the ESSPI state folder; agents cannot edit it):
+
+```json
+{ "conflicts": { "dispatch": "headless", "autoMinor": true,
+    "headless": { "maxBudgetUsd": 2, "timeoutMinutes": 20, "model": "optional" } },
+  "maxRepairAttempts": 2 }
+```
+
+The worker uses your own Claude login (no API key, no `--dangerously-skip-permissions`), the existing Development and Verification agents, bounded attempts, a per-run budget cap and a timeout. It refuses to start unless the guard hooks are proved to load, and it stops at the first human gate. `conflicts.syncOpenPrs` is `conflicts` (default: only conflicts are handled on open PRs), `always` or `never`.
+
 Cancellation preserves the branch and worktree. The background PR monitor starts automatically; manage it if necessary:
 
 ```text
@@ -336,6 +358,7 @@ Plugin uninstallation does not remove project files, Blueprint, branches, PRs, w
 - Git worktrees isolate development files, not operating-system access. Guard hooks are best-effort safeguards, not a sandbox or security boundary. Project scripts and preview servers run with the developer's access.
 - Approvals must be typed by the developer and are tied to the approved content. ESSPI does not automatically merge PRs.
 - Use branch protection, required reviews, least-privilege credentials and a disposable repository for initial testing. Avoid production secrets and follow company security policies.
+- Beta.11 conflict resolution was live-tested on a throwaway repository only; the budget cap is checked between turns, so a headless run can end slightly above it, and an idle interactive Claude session cannot be woken (queue mode waits for its next checkpoint). `claude plugin validate --strict` reports one claude.ai-directory-only warning about the `bin/` folder; Claude Code loads the plugin normally.
 - Beta.10 history, and Beta.9 completion and build-plan tests use Blueprint fixtures; live Blueprint/GitHub integration, multi-day and unattended workflows are not fully validated in this source README. Blueprint's own approval questions are skill instructions, not engine-enforced gates. ESSPI validates the Git result before publishing.
 - Requirements changes after archiving can require manual resolution; a late code or target change can invalidate Blueprint's optional recovery proof. Build-plan parent handling is limited to dotted-number prefixes.
 - Abrupt session closure may temporarily leave stale running indicators in a different session; resuming the original session corrects them. Disable the monitor before uninstalling to restore the previous status line.
