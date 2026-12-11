@@ -239,7 +239,7 @@ export function planFeature(files: BlueprintFiles, which: string | undefined, ta
 export function assertFeatureFree(tasks: Record<string, Task>, r: FeatureReservation): void {
   for (const t of Object.values(tasks)) {
     if (["COMPLETED", "CANCELLED", "FAILED"].includes(t.state)) continue;
-    if (t.feature?.key === r.key || (t.feature && kebab(t.feature.title) === kebab(r.title)) || t.branch === r.branch)
+    if (t.feature?.key === r.key || (t.feature && kebab(t.feature.title) === kebab(r.title)) || (r.id !== undefined && t.feature?.id === r.id) || t.branch === r.branch)
       throw new EsspiError("FEATURE_RESERVED", `"${r.title}" is already reserved by team ${t.team} (${t.id}). One work item per team; choose another.`);
   }
 }

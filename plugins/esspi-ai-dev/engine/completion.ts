@@ -16,6 +16,8 @@ import { isApproved } from "./approval.ts";
 import { BUILD_PLAN_PATH, kebab, parseBuildPlan, judge, filesInDir } from "./blueprint.ts";
 import { approvedSections, progressSections, specCheck } from "./coordinator.ts";
 import { codeIdentity, fetchRemote, git, headSha, isAncestor, isClean, revParse } from "./git.ts";
+import { applyMerge, planMerge } from "./planmerge.ts";
+import { describeVerdict, planAtHead, recoveryProcedure, restoreRegistration, verdictFor, type PlanVerdict } from "./registration.ts";
 import { needWorktree } from "./recover.ts";
 import { archivedSpecs, isResetStub, namesPrototypes, parseAnnotation, parseContract, readActiveSpec, specKind, splitArchive, type CompletionAnnotation } from "./spec.ts";
 import type { Store } from "./state.ts";
@@ -73,11 +75,12 @@ function gateEvidenceProblems(wt: string): string[] {
 function planProblems(task: Task, kind: "feature" | "fix" | null, text: string | null): string[] {
   if (kind !== "feature" || !task.feature) return [];
   if (text === null) return [`${BUILD_PLAN_PATH} is missing`];
-  const items = parseBuildPlan(text);
-  const f = task.feature;
-  const item = f.id !== undefined ? items.find((i) => i.id === f.id) : items.find((i) => kebab(i.title) === kebab(f.title));
-  if (!item) return [`the build-plan item for "${f.title}" cannot be found in ${BUILD_PLAN_PATH}`];
-  return item.done ? [] : [`build-plan item ${item.id} ("${item.title}") is not checked off`];
+  const reg = task.registration && task.registration.mode !== "not-required" ? task.registration : undefined;
+  const f = { id: reg?.id ?? task.feature.id, title: reg?.title ?? task.feature.title };
+  const v = verdictFor(f, text);
+  if (v.kind === "ok") return v.item.done ? [] : [`build-plan item ${v.item.id} ("${v.item.title}") is not checked off`];
+  if (v.kind === "missing") return [recoveryProcedure(task, reg, `the build-plan item for "${f.title}" cannot be found in ${BUILD_PLAN_PATH}`)];
+  return [`${describeVerdict(v, f, BUILD_PLAN_PATH)}; a duplicate or foreign entry is never accepted, and ESSPI does not renumber an approved feature`];
 }
 
 /** The engine's own reading of the task's completion, from Git and the files alone (never from what a session says it did). */
@@ -140,6 +143,65 @@ export function onPrApproved(store: Store, task: Task, approvalId: string): "COM
   return "COMPLETING";
 }
 
+// ---- precomplete: synchronize and validate the registration BEFORE /complete runs ----------------------------------------------------------------------------
+
+type Pre =
+  | { kind: "proceed" }
+  | { kind: "synced"; why: string }                                                       // the branch changed (target merged and/or registration restored): verify again, ask again
+  | { kind: "conflict"; files: string[]; why: string }                                     // goes to the existing conflict flow (conflict-propose + the developer's decision)
+  | { kind: "blocked"; why: string; transient: boolean };                                  // cannot be resolved automatically
+
+/**
+ * Runs inside complete-begin, while this session holds the completion lease and the state lock, and ONLY while /complete has not started (status "none"): so there is no archive
+ * or bookkeeping commit to duplicate. It (1) looks at the freshly fetched target, (2) when it moved, merges it at this safe checkpoint (clean worktree, conflict-free simulation)
+ * using the same git primitives as `esspi sync`, (3) validates the approved build-plan registration on the result, and (4) restores a missing line in its own commit. Anything it
+ * cannot do safely is reported, never forced; anything that changes the reviewed baseline invalidates the approval (the caller does that).
+ */
+function precomplete(store: Store, task: Task, rec: CompletionRecord): Pre {
+  const wt = task.worktree, root = store.ctx.repoRoot;
+  const reg = task.registration && task.registration.mode !== "not-required" ? task.registration : undefined;
+  const f = reg ? { id: reg.id, title: reg.title } : undefined;
+  const targetNow = revParse(root, task.targetRef);
+  if (!targetNow) return { kind: "blocked", transient: true, why: `${task.targetRef} does not resolve` };
+  const head = headSha(wt);
+  const moved = targetNow !== rec.targetSha;
+  const notes: string[] = [];
+  const restore = (): Pre | null => {
+    const r = restoreRegistration(wt, reg!);
+    if (!r.restored) return { kind: "blocked", transient: false, why: `build-plan item ${reg!.id} "${reg!.title}" is missing and cannot be restored automatically (its approved line is unknown)` };
+    notes.push(`restored the approved build-plan item ${reg!.id} "${reg!.title}" (its own commit, before /complete)`);
+    return null;
+  };
+
+  if (moved && !isAncestor(wt, targetNow, head)) {
+    // The same planner and applier as `esspi sync` and the monitor: a clean merge, an addition-only build-plan conflict settled by ESSPI, or a conflict for the conflict flow.
+    const plan = planMerge(root, targetNow, head);
+    if (plan.status === "unknown") return { kind: "blocked", transient: true, why: `the merge with ${task.targetRef} cannot be checked (${plan.reason})` };
+    if (plan.status === "conflict") return { kind: "conflict", files: plan.files, why: `${task.targetRef} moved and merging it conflicts in ${plan.files.join(", ")}${plan.why ? ` (${plan.why})` : ""}` };
+    let v: PlanVerdict | undefined;
+    if (reg) {
+      v = verdictFor(f!, plan.planText, { expectUnchecked: true });
+      if (v.kind !== "ok" && v.kind !== "missing") return { kind: "conflict", files: [BUILD_PLAN_PATH], why: `after merging ${task.targetRef}: ${describeVerdict(v, f!, `the merged ${BUILD_PLAN_PATH}`)}` };
+    }
+    const m = applyMerge(root, wt, plan, task.targetRef);
+    if (!m.ok) return { kind: "blocked", transient: true, why: `the merge with ${task.targetRef} did not complete (${m.reason}); nothing was changed` };
+    notes.push(`merged ${task.targetRef} (${shortHash(targetNow)}) into ${task.branch}`);
+    if (plan.status === "reconciled") {
+      notes.push(`reconciled blueprint/build-plan.md (addition-only): kept ${plan.kept.join(", ")}; no ID was changed`);
+      (task.reconciliations ??= []).push({ at: now(), via: "precomplete", kept: plan.kept, head: m.newHead, target: targetNow });
+    }
+    if (reg && v!.kind === "missing") { const b = restore(); if (b) return b; }
+    return { kind: "synced", why: notes.join("; ") };
+  }
+  if (reg) {
+    const v = verdictFor(f!, planAtHead(wt), { expectUnchecked: true });
+    if (v.kind === "missing") { const b = restore(); if (b) return b; return { kind: "synced", why: notes.join("; ") }; }
+    if (v.kind !== "ok") return { kind: "blocked", transient: false, why: `${describeVerdict(v, f!, "this branch")}. ESSPI never renumbers an approved feature, creates a duplicate entry or completes a feature someone else already completed; the developer decides (cancel the task, or revise the plan so the feature is registered afresh)` };
+  }
+  if (moved) return { kind: "synced", why: `${task.targetRef} moved after the report (the branch already contains it)` };
+  return { kind: "proceed" };
+}
+
 // ---- complete-begin / complete-status -------------------------------------------------------------------------------------------------------------------
 
 export interface BeginResult { token: string; run: boolean; phase: "not-started" | "archiving" | "committed" | "validated"; message: string }
@@ -183,16 +245,40 @@ export function beginCompletion(store: Store, teamArg: string, opts: { token?: s
     const head = headSha(task.worktree);
     if (status.kind === "invalid") { rec.failure = { at: now(), kind: "error", reason: status.reasons.join("; ") }; rec.lease = undefined; o.failure = new EsspiError("COMPLETION_BLOCKED", `Blueprint's /complete cannot run or be accepted: ${status.reasons.join("; ")}.`); return; }
     if (status.kind === "none") {
-      // Not started: the code must still be exactly what the developer reviewed.
+      // Not started: the code must still be exactly what the developer reviewed. (The target moving is handled below by precomplete, which synchronizes instead of just refusing.)
       if (head !== rec.reviewedHead) { o.stale = `the branch moved after the report (${shortHash(rec.reviewedHead)} -> ${shortHash(head)})`; return; }
       if (!isClean(task.worktree)) { o.stale = "the worktree has uncommitted changes"; return; }
       if (codeIdentity(task.worktree) !== rec.reviewedCodeId) { o.stale = "the code changed after the report"; return; }
-      const targetNow = revParse(store.ctx.repoRoot, task.targetRef);
-      if (targetNow !== rec.targetSha) { o.stale = `${task.targetRef} moved after the report`; return; }
     }
     const fresh = !rec.lease || !leaseLive(rec) || rec.lease.token !== opts.token;
     const token = fresh ? newId("L") : rec.lease!.token;
-    if (fresh) { rec.attempts += 1; rec.lease = { token, at: now(), heartbeatAt: now() }; } else rec.lease!.heartbeatAt = now();
+    if (fresh) rec.lease = { token, at: now(), heartbeatAt: now() }; else rec.lease!.heartbeatAt = now();
+    if (status.kind === "none") {
+      // Under this lease and the state lock: look at the latest target, synchronize when needed, validate (and if safe restore) the approved build-plan registration.
+      const pre = precomplete(store, task, rec);
+      if (pre.kind !== "proceed") {
+        rec.lease = undefined;                                                            // nothing was run: the lease and the attempt are not spent
+        if (pre.kind === "blocked") {
+          if (!pre.transient) rec.failure = { at: now(), kind: "error", reason: pre.why };
+          o.failure = new EsspiError(pre.transient ? "COMPLETION_RETRY" : "COMPLETION_BLOCKED", `Before Blueprint's /complete: ${pre.why}. ${pre.transient ? "Nothing was changed or run; try 'esspi complete-begin' again." : `Blueprint's /complete was NOT run and PR creation is blocked. Report this to the developer exactly; recovery is the revision loop ('esspi complete-fail team${task.team} --reason "<this>" --needs-changes') or cancelling the task.`}`);
+          return;
+        }
+        const newHead = headSha(task.worktree);
+        const patch: Partial<Task["sync"]> = pre.kind === "conflict"
+          ? { state: "CONFLICT", targetSha: revParse(store.ctx.repoRoot, task.targetRef) ?? undefined, headSha: head, note: pre.why, conflictFiles: pre.files }
+          : { state: "VERIFYING", targetSha: revParse(store.ctx.repoRoot, task.targetRef) ?? undefined, headSha: newHead, note: `${pre.why}; re-verification required`, conflictFiles: undefined };
+        task.report = undefined; task.completion = undefined;
+        task.sync = { ...task.sync, ...patch, checkedAt: now() };
+        if (pre.kind === "synced") task.verification = undefined;
+        transition(s, task, pre.kind === "synced" ? "VERIFYING" : "PREPARING_FINAL_REPORT", { store });
+        store.event("approval-invalidated", { task: task.id, why: `precomplete: ${pre.why.slice(0, 200)}`, before: "completion" });
+        o.failure = pre.kind === "synced"
+          ? new EsspiError("STALE_APPROVAL", `Before Blueprint's /complete, ESSPI checked the latest ${task.targetRef}: ${pre.why}. The branch changed, so the reviewed version and the PR Creation Approval no longer match. Blueprint's /complete was NOT run and nothing was pushed. The task is VERIFYING: verify independently again, prepare a new report and ask the developer again (PR Creation Approval).`)
+          : new EsspiError("COMPLETION_CONFLICT", `Before Blueprint's /complete: ${pre.why}. Nothing was merged, Blueprint's /complete was NOT run and nothing was pushed; the approval was invalidated and the conflict goes through the existing conflict flow: write the proposed resolution (it may need a fresh plan approval, because ESSPI never renumbers an approved feature) and run 'esspi conflict-propose team${task.team} <file>'. The developer decides.`);
+        return;
+      }
+    }
+    if (fresh) rec.attempts += 1;
     rec.failure = opts.retry ? undefined : rec.failure;
     store.event("completion-lease", { task: task.id, phase: status.kind, attempt: rec.attempts, renewed: !fresh });
     if (status.kind === "valid") { o.result = { token, run: false, phase: "committed", message: `Blueprint's work commit is already in place (${status.archive}). Do NOT run /complete again. Validate it: esspi complete-record team${task.team} --token ${token}` }; return; }
@@ -279,7 +365,13 @@ function deltaCheck(store: Store, task: Task, rec: CompletionRecord): Delta {
 function planDiffProblems(task: Task, kind: "feature" | "fix" | null, before: string | null, after: string | null): string[] {
   if (before === null || after === null) return ["the file is missing before or after"];
   const a = before.split("\n"), b = after.split("\n");
-  if (a.length !== b.length) return ["lines were added or removed (only checking off an item is part of completion)"];
+  if (a.length !== b.length) {
+    const r = task.registration;
+    const why = kind === "fix" ? "a fix is not a build-plan item"
+      : r && r.mode !== "not-required" ? `this feature was registered as item ${r.id} at Plan Approval, so /complete should only have checked it off`
+      : "this feature was never registered in the build plan before /complete (ESSPI registers the approved item at Plan Approval, so /complete only checks it off)";
+    return [`lines were added or removed (only checking off an item is part of completion); ${why}`];
+  }
   const CHECK = /^(\s*[-*]\s*)\[( |x|X)\](\s*)([\d.]+)?(.*)$/;
   const out: string[] = []; const toggled: string[] = [];
   for (let i = 0; i < a.length; i++) {
@@ -324,7 +416,11 @@ export function completeFail(store: Store, teamArg: string, token: string, reaso
   const t = store.activeTask(store.read(), teamKey(teamArg));
   if (t.state !== "COMPLETING" || !t.completion) throw new EsspiError("WRONG_STATE", `Nothing is being completed (task is ${t.state}).`);
   if (!reason.trim()) throw new EsspiError("NO_REASON", "Say exactly what Blueprint's /complete refused or why it stopped.");
-  if (!t.completion.lease || t.completion.lease.token !== token) throw new EsspiError("LEASE_MISMATCH", "This session does not hold the completion lease; it may not report on this run.");
+  // Reporting a failure only ever BLOCKS (or sends the task back to review), it can never advance anything: so once no live lease exists (the run failed validation, or its
+  // session is gone) any session may report it. While a lease is live, only its holder may.
+  const lease = t.completion.lease;
+  if (leaseLive(t.completion) && lease!.token !== token) throw new EsspiError("LEASE_MISMATCH", "This session does not hold the completion lease; it may not report on this run.");
+  if (!leaseLive(t.completion) && token && lease && lease.token !== token) throw new EsspiError("LEASE_MISMATCH", "That token is not this task's completion lease.");
   failRecord(store, t.id, "gate", reason.trim(), { revise: needsChanges });
   return needsChanges
     ? `Recorded. The approval was invalidated and the task is ${store.task(t.id).state}: the revision loop starts with this reason: ${reason.trim().slice(0, 120)}. Tell the developer exactly this. Nothing was pushed.`

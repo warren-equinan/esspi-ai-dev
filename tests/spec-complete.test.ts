@@ -17,7 +17,7 @@ import { advanceOrigin, commitIn, makeFixture, sh } from "./helpers.ts";
 
 const FEATURE = (name: string, last = "\n## Notes for the AI\n\n(none)\n") => `# Feature: ${name}
 
-**From build-plan:** feature 3
+**From build-plan:** feature 1
 **Build attempt:** 1
 **Status:** not started
 **Branch:** \`feature/x\`
@@ -72,7 +72,7 @@ interface Team { t: Task; spec: string }
 function bootTeam(store: Store, team: string, title: string, spec: string): Team {
   const t = startTeam(store, { team, title });
   mkdirSync(join(t.worktree, "blueprint", "context"), { recursive: true });
-  const text = spec.replaceAll("feature/x", t.branch); writeFileSync(specFile(t.worktree), text);
+  const text = spec.replaceAll("feature/x", t.branch).replace(/(\*\*From build-plan:\*\* feature )\d+/, `$1${t.feature!.id}`); writeFileSync(specFile(t.worktree), text);
   writeFileSync(join(t.runDir, "plan.md"), `# Plan\nBuild the ${title} test-first. Acceptance: nav renders 5 links.`);
   planSubmit(store, team, join(t.runDir, "plan.md"), [`components/${title}.tsx`]);
   recordDecision(store, { team, type: "plan", decision: "approve" });

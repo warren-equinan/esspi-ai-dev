@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.0-beta.9: private Beta (build-plan registration, completion recovery and deterministic build-plan reconciliation)
+
+Fixes the recurring completion failure `changes that are not Blueprint's completion bookkeeping: blueprint/build-plan.md: lines were added or removed (only checking off an item is part of completion)`: a new feature had never been registered in `blueprint/build-plan.md`, so Blueprint's `/complete` added a new, already checked line instead of checking one off. The strict completion validator is unchanged. No new workflow stage, agent, approval or manual command.
+
+### Plan Approval now guarantees the registration (`engine/registration.ts`)
+- `esspi start` reserves a free build-plan ID for a new feature under the state lock (above every ID on the target and every ID another active team holds), prints it, and a second team can never take it.
+- `plan-submit` computes the registration deterministically (existing item / new item / not required for a fix or a task without a feature spec), shows it as a read-only block in the plan (so it is part of the plan hash and of what the developer approves), and refuses a spec whose `From build-plan: feature <id>` disagrees with it. It also fetches, so a feature another developer registered on another machine is reused instead of duplicated.
+- Approving the plan makes the registration a fact before development: the engine commits the exact approved line, unchecked, in ONE path-limited commit (`git commit --only blueprint/build-plan.md`; staged, unstaged and untracked files and every existing entry are preserved). Other uncommitted build-plan edits, a taken ID or a conflicting entry refuse the approval (nothing recorded, nothing committed). The gate into DEVELOPING needs the registration ensured for exactly the approved plan hash.
+
+### COMPLETING checks the target first (precomplete)
+- `complete-begin`, while it holds the lease and only before `/complete` has started, fetches and compares the target. If it moved it merges it at the safe checkpoint (clean worktree, conflict-free simulation, same git primitives as `esspi sync`), validates the registration on the result, restores a missing line in its own commit (never inside `/complete`'s bookkeeping commit), and, because the branch changed, invalidates the approval: the task goes to VERIFYING and the existing report and PR Creation Approval path is used again. `/complete` is not run.
+- A text conflict, a feature ID another developer registered, or a feature already completed by someone else is never merged, renumbered or duplicated: it goes through the existing conflict flow (`conflict-propose`, the developer decides). What cannot be repaired blocks with the exact reason; blocked pre-checks spend no attempt, add no commit and need `--retry`.
+- Archived but the registration is missing: blocked with an exact diagnosis and a recovery procedure using existing mechanisms only (`complete-fail --needs-changes` now works without a token once no lease is live, one approved revision that restores the checked line, the normal gates; the completion is adopted from Git evidence). History is never rewritten and `/complete` is never repeated.
+- `report-prepare` and `publish` look at the freshly fetched target once more and refuse a feature that was registered under another ID, taken by another feature, or completed by someone else; the completion validator reports duplicate entries.
+
+### Deterministic build-plan reconciliation (`engine/planmerge.ts`)
+- Two teams that register different new features at the same place of `blueprint/build-plan.md` no longer collide: when that file is the only conflict, both entries are kept (unique IDs and titles, ordered by ascending ID, existing entries, formatting, titles and checkbox states untouched). It is never a union merge and never renumbers.
+- One implementation for `esspi sync`, the monitor's automatic sync and precomplete. Any other conflicted file, a duplicate ID or title, a modified or deleted entry or anything ambiguous routes the whole sync through the existing conflict flow.
+- Branch HEAD and the target SHA are explicitly revalidated before applying (and again right before the fast-forward); a failed apply rolls back. A reconciled merge invalidates the approval like any branch change and is recorded in the sync note, the event log, `task.reconciliations` and the final report.
+
+### Tests
+- `tests/planmerge.test.ts` (12 tests): safe reconciliation (CRLF, mid-plan insertions, three teams in a row, monitor auto-sync, precomplete) and every unsafe case, including a moved target or HEAD between planning and applying.
+- `tests/registration.test.ts` (23 tests), including the exact live failure. Existing tests were adjusted only where their fixtures encoded a spec ID that disagreed with the reserved build-plan item, and where "target moved before /complete" now synchronizes instead of only refusing.
+
 ## 0.1.0-beta.8: private Beta (Blueprint completion after PR Creation Approval)
 
 Blueprint's `/complete` now runs **after PR Creation Approval and before the branch is pushed and the PR created**. No new agent, no new approval gate: PR Creation Approval now explicitly covers Blueprint completion and PR creation.

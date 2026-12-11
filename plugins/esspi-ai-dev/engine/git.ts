@@ -81,8 +81,8 @@ export function createWorktree(repoRoot: string, path: string, branch: string, b
 }
 
 export type SimResult =
-  | { status: "clean"; targetSha: string; headSha: string }
-  | { status: "conflict"; targetSha: string; headSha: string; files: string[] }
+  | { status: "clean"; targetSha: string; headSha: string; tree: string }
+  | { status: "conflict"; targetSha: string; headSha: string; files: string[]; tree: string }
   | { status: "unknown"; reason: string };
 
 /**
@@ -95,11 +95,11 @@ export function simulateMerge(repoRoot: string, targetRef: string, headRef: stri
   const head = revParse(repoRoot, headRef);
   if (!targetSha || !head) return { status: "unknown", reason: `cannot resolve ${!targetSha ? targetRef : headRef}` };
   const r = git(repoRoot, ["merge-tree", "--write-tree", "--name-only", "--no-messages", targetSha, head]);
-  if (r.code === 0) return { status: "clean", targetSha, headSha: head };
+  if (r.code === 0) return { status: "clean", targetSha, headSha: head, tree: r.out.split("\n")[0]!.trim() };
   if (r.code === 1) {
     // Output: tree oid, then conflicted file names (one per line) after a blank line.
     const lines = r.out.split("\n").map((l) => l.trim()).filter(Boolean);
-    return { status: "conflict", targetSha, headSha: head, files: lines.slice(1) };
+    return { status: "conflict", targetSha, headSha: head, files: lines.slice(1), tree: lines[0] ?? "" };
   }
   return { status: "unknown", reason: r.err.trim() || `merge-tree exited ${String(r.code)}` };
 }

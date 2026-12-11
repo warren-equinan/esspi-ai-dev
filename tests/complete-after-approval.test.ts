@@ -274,7 +274,9 @@ test("the target moving before /complete starts invalidates the approval and /co
   const h = boot(); toReport(h); approve(h);
   advanceOrigin(h.f, "other.txt", "x\n"); sh(h.f.work, "fetch", "-q", "origin");
   throwsCode(() => beginCompletion(h.store, "1"), "STALE_APPROVAL", /was NOT run/);
-  assert.equal(task(h).state, "PREPARING_FINAL_REPORT"); assert.equal(task(h).completion, undefined); assert.equal(existsSync(join(h.t.worktree, "blueprint", "history", "features", "01-header.md")), false);
+  // Beta.9: ESSPI itself synchronizes at this safe checkpoint (clean worktree, conflict-free merge) instead of just refusing; verification and the approval are renewed.
+  assert.equal(task(h).state, "VERIFYING"); assert.equal(task(h).completion, undefined); assert.equal(task(h).report, undefined);
+  assert.ok(sh(h.t.worktree, "merge-base", "--is-ancestor", "origin/main", "HEAD") === "", "the branch now contains the new target"); assert.equal(existsSync(join(h.t.worktree, "blueprint", "history", "features", "01-header.md")), false);
 
   const g = boot(); toReport(g); approve(g); const a = beginCompletion(g.store, "1");
   simulateComplete(g);

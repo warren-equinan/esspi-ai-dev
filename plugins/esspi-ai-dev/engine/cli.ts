@@ -201,7 +201,7 @@ export function main(argv: string[]): number {
           return 0;
         }
         print(json ? JSON.stringify(t, null, 2) : [
-          `Team ${t.team} claimed task ${t.id}: ${t.title}`, `Branch:   ${t.branch}`, `Worktree: ${t.worktree}`, `Target:   ${t.targetRef} (${shortHash(t.baseSha)})`, `Run dir:  ${t.runDir}`,
+          `Team ${t.team} claimed task ${t.id}: ${t.title}`, `Branch:   ${t.branch}`, ...(t.feature?.id !== undefined ? [`Build-plan ID: ${t.feature.id}${t.feature.planned ? " (existing item)" : " (NEW feature: reserved for this team; the spec's \"From build-plan: feature\" line must use this ID)"}`] : []), `Worktree: ${t.worktree}`, `Target:   ${t.targetRef} (${shortHash(t.baseSha)})`, `Run dir:  ${t.runDir}`,
           t.sync.state === "UNKNOWN" ? `Warning: ${t.sync.note}` : "",
           "", "Work ONLY inside the worktree. If this session is not already in it, run:", `  cd "${t.worktree}" && claude`,
           ((): string => { try { const k = planStatusline(store.ctx.repoRoot).kind; return k === "install" || k === "update" ? "Tip: the live workflow monitor (every stage, timers, activity, tokens) is not enabled. Type /esspi-ai-dev:monitor enable, or run /esspi-ai-dev:setup." : ""; } catch { return ""; } })(),

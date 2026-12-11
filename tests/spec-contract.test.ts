@@ -13,7 +13,7 @@ import { commitIn, makeFixture, sh } from "./helpers.ts";
 // A faithful copy of the structure of Blueprint's feature-spec-template.md, filled in.
 const SPEC = `# Feature: Header
 
-**From build-plan:** feature 3
+**From build-plan:** feature 1
 **Build attempt:** 1
 **Status:** not started
 **Branch:** \`feature/header\`
@@ -79,7 +79,7 @@ test("parser: Blueprint's own progress edits never change the contract; scope, a
     ["In scope added", SPEC.replace("- Responsive nav with 5 links.", "- Responsive nav with 5 links.\n- A mega menu.")], ["Out of scope removed", SPEC.replace("- The footer.", "")],
     ["Done-when changed", SPEC.replace("5 links", "3 links")], ["new step", SPEC.replace("## Files / areas", "- [ ] **Step 2 - Search** - add search. *Done when:* works.\n\n## Files / areas")],
     ["step removed", SPEC.replace(/- \[ \] \*\*Step 1[^\n]*\n/, "")], ["files/areas", SPEC.replace("components/Header.tsx", "components/Header.tsx, package.json")], ["goal", SPEC.replace("responsive header", "sticky header")],
-    ["data contract", SPEC.replace("- none yet", "- adds a Navigation schema")], ["testing", SPEC.replace("unit test for the nav links.", "no tests")], ["feature identity", SPEC.replace("feature 3", "feature 4")],
+    ["data contract", SPEC.replace("- none yet", "- adds a Navigation schema")], ["testing", SPEC.replace("unit test for the nav links.", "no tests")], ["feature identity", SPEC.replace("feature 1", "feature 4")],
     ["unknown new section (fail closed)", SPEC + "\n## Review packet\n\nMust support RTL.\n"], ["section removed", SPEC.replace(/## Testing[\s\S]*?(?=## Notes)/, "")],
   ] as const;
   for (const [n, md] of changed) assert.notEqual(parseContract(md).hash, base, `${n} must change the contract`);
@@ -164,11 +164,12 @@ test("a task approved with NO Blueprint spec is reported as 'not protected' (hon
 
 test("isolation + concurrency: a spec change in team 1 never affects team 2; extra progress sections can be configured", () => {
   const f = makeFixture(); const store = openStore(f.work);
-  const mk = (n: string) => { const t = startTeam(store, { team: n, title: `Part ${n}` }); mkdirSync(join(t.worktree, "blueprint", "context"), { recursive: true }); writeFileSync(specFile(t.worktree), SPEC.replace("Header", `Part ${n}`).replace("feature/header", `feature/part-${n}`)); writeFileSync(join(t.runDir, "plan.md"), `# Plan ${n}\nBuild part ${n} test-first. Acceptance: renders.`); planSubmit(store, n, join(t.runDir, "plan.md"), []); recordDecision(store, { team: n, type: "plan", decision: "approve" }); return t; };
+  const forTeam = (t: { feature?: { id?: number } }, n: string) => SPEC.replace("Header", `Part ${n}`).replace("feature/header", `feature/part-${n}`).replace("feature 1", `feature ${t.feature!.id}`);   // the spec names the build-plan ID ESSPI reserved for the team
+  const mk = (n: string) => { const t = startTeam(store, { team: n, title: `Part ${n}` }); mkdirSync(join(t.worktree, "blueprint", "context"), { recursive: true }); writeFileSync(specFile(t.worktree), forTeam(t, n)); writeFileSync(join(t.runDir, "plan.md"), `# Plan ${n}\nBuild part ${n} test-first. Acceptance: renders.`); planSubmit(store, n, join(t.runDir, "plan.md"), []); recordDecision(store, { team: n, type: "plan", decision: "approve" }); return t; };
   const t1 = mk("1"), t2 = mk("2");
-  writeFileSync(specFile(t1.worktree), SPEC.replace("5 links", "9 links").replace("Header", "Part 1").replace("feature/header", "feature/part-1"));
+  writeFileSync(specFile(t1.worktree), forTeam(t1, "1").replace("5 links", "9 links"));
   assert.equal(specCheck(store, store.task(t1.id)).kind, "drift"); assert.equal(specCheck(store, store.task(t2.id)).kind, "ok");
-  writeFileSync(specFile(t2.worktree), SPEC.replace("Header", "Part 2").replace("feature/header", "feature/part-2") + "\n## Review packet\n\nprogress notes\n");
+  writeFileSync(specFile(t2.worktree), forTeam(t2, "2") + "\n## Review packet\n\nprogress notes\n");
   assert.equal(specCheck(store, store.task(t2.id)).kind, "drift", "unknown section: fail closed");
   writeFileSync(store.configFile, JSON.stringify({ specProgressSections: ["Review packet"] }));
   assert.equal(specCheck(store, store.task(t2.id)).kind, "ok", "once the developer declares it progress bookkeeping");

@@ -13,7 +13,9 @@ You are the **Planning Agent** (analyst + planner + designer + spec writer combi
 - AI Blueprint skills are user-invocable only. Read `<worktree>/.claude/skills/feature/SKILL.md` and follow it as if
   the developer had typed `/feature <number>` for the build-plan item your prompt reserves for this team (or `/feature "<exact reserved title>"` for a new one). Never run a bare `/feature`: it would take the next unchecked item, which may belong
   to another team. The spec's feature title must be the reserved title so Blueprint plans the branch this worktree is on (`**Branch:**` is checked at plan-submit). `blueprint/build-plan.md` is the one canonical roadmap shared by all teams: change it only
-  through Blueprint's own flow, and describe the change in the plan for approval. Produce Blueprint's own spec format (`blueprint/context/current-feature.md`);
+  through Blueprint's own flow, and describe the change in the plan for approval. For a NEW feature your prompt gives the build-plan ID ESSPI reserved for this team: the spec's `**From build-plan:** feature <id>` must use exactly that ID (plan-submit refuses another one,
+  and never renumber an approved feature). ESSPI computes the registration itself, shows it in the plan and commits the approved line when the developer approves the plan, so do not commit it and do not rely on `/complete` to add an entry (it only checks one off).
+  A fix needs no build-plan entry. Produce Blueprint's own spec format (`blueprint/context/current-feature.md`);
   do not create a second, parallel plan format.
 - Also write a plain **plan summary** to `<runDir>/plan.md` for the developer's approval gate: requirements,
   acceptance criteria, affected files (list them), proposed solution, architecture and dependencies (flag any new

@@ -6,7 +6,7 @@ import { budgetLeft, evaluateCycle, isRoutineFailure } from "./minor.ts";
 import { ensureDir, atomicWrite } from "./fsx.ts";
 import {
   changedFiles, codeIdentity, createWorktree, diffStat, excludeLocally, fetchRemote, forbiddenCommitted, git, gitOk, hasConflictMarkers,
-  headSha, isAncestor, isClean, mergeTargetInto, prHash, remoteUrlRaw, remotes, revParse, simulateMerge, treeDiff, uncoveredFiles,
+  headSha, isAncestor, isClean, prHash, remoteUrlRaw, remotes, revParse, treeDiff, uncoveredFiles,
 } from "./git.ts";
 import { resolveRepo, realish, isInside } from "./paths.ts";
 import { parseRemote, providerFor, providerIdFor, type Provider, type RepoRef } from "./provider.ts";
@@ -16,6 +16,8 @@ import { EsspiError, newId, now, redact, sha256, shortHash, slugify } from "./ut
 import { canTransition, isTerminal, markState, transition, WRITE_STATES } from "./workflow.ts";
 import { planPreview, PREVIEW_BEGIN, PREVIEW_END, previewBlock, previewGate, stopOwnedPreview } from "./preview.ts";
 import { alignLocalDefault, assertBaselineReady, assertFeatureFree, checkBaseline, filesAtRef, planFeature, specBranch } from "./blueprint.ts";
+import { applyMerge, planMerge } from "./planmerge.ts";
+import { assertRegistrationFreeOnTarget, nextFreeId, planAtRef, planInWorktree, proposeRegistration, registrationBlock, stripRegistrationBlock } from "./registration.ts";
 import { archiveRunDir, checkpointRunDir, prepareRunDir } from "./rundir.ts";
 import { needWorktree } from "./recover.ts";
 import { contractDiff, namesPrototypes, parseContract, readActiveSpec, specKind, specStatus, DEFAULT_PROGRESS_SECTIONS } from "./spec.ts";
@@ -121,6 +123,11 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
     let id = newId("T");
     while (s.tasks[id]) id = newId("T");
     const slug = slugify(args.title);
+    // A feature the build plan does not have yet gets its ID reserved HERE, under the state lock, above every ID on the target and every ID another active team holds,
+    // so two teams can never register the same number. (Another developer's laptop is checked later, against Git: at plan-submit, plan approval and COMPLETING.)
+    if (!reservation.planned && reservation.id === undefined) {
+      reservation.id = nextFreeId([filesAtRef(store.ctx.repoRoot, meta.targetRef).buildPlan], Object.values(s.tasks).filter((x) => !isTerminal(x.state)).map((x) => x.feature?.id));
+    }
     assertFeatureFree(s.tasks, reservation);
     const branch = reservation.branch;
     const worktree = join(store.ctx.worktreesDir, `team${team}-${id.slice(-8)}`);
@@ -248,6 +255,9 @@ function archive(store: Store, task: Task, name: string, content: string): strin
 
 // ---- planning gate ------------------------------------------------------------------------------------
 export function planSubmit(store: Store, teamArg: string, file: string, files: string[] = [], opts: { noPreview?: string } = {}): { version: number; hash: string; warnings: string[] } {
+  // Best effort, outside the state lock: the registration is proposed against the freshest target (a feature another developer registered on another machine included).
+  const repo0 = store.read().repo;
+  if (repo0) fetchRemote(store.ctx.repoRoot, repo0.remote);
   return store.mutate((s) => {
     const task = lookup(store, s, teamArg);
     mustBeIn(task, ["INITIALIZING", "ANALYZING", "PLANNING", "DEVELOPING", "REVISING"], "Submitting a plan");
@@ -259,8 +269,16 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
     // Blueprint records the branch it planned in the spec; it must be the branch this worktree is on, or /feature and /complete would disagree with ESSPI about it.
     const planned = specBranch(task.worktree);
     if (planned && planned !== task.branch) throw new EsspiError("BRANCH_MISMATCH", `Blueprint's spec plans branch "${planned}" but this team's reserved branch is "${task.branch}". Re-run /feature with the exact reserved feature title "${task.feature?.title ?? task.title}" so Blueprint derives the same branch. Nothing was submitted.`);
-    const stripped = submitted.replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").trimEnd();
-    const text = `${stripped}\n\n${previewBlock(preview, store.config().autoPreview, store.config().previewRetries)}\n`;
+    // The build-plan registration is computed by the engine from the spec, the reservation and the build plans on the target and in the worktree; it is shown in the plan
+    // (and so is part of its hash), and a plan whose spec disagrees with it is refused before anything is submitted.
+    const spec0 = readActiveSpec(task.worktree);
+    const proposed = proposeRegistration(task, spec0, {
+      targetText: planAtRef(store.ctx.repoRoot, task.targetRef), wcText: planInWorktree(task.worktree),
+      others: Object.values(s.tasks).filter((o) => o.id !== task.id && !isTerminal(o.state)),
+    });
+    if (proposed.problems.length) throw new EsspiError("REGISTRATION_INVALID", `The build-plan registration for "${task.feature?.title ?? task.title}" is not valid, so the plan was NOT submitted: ${proposed.problems.join("; ")}.`);
+    const stripped = stripRegistrationBlock(submitted.replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").trimEnd());
+    const text = `${stripped}\n\n${registrationBlock(proposed.reg, task.targetRef)}\n\n${previewBlock(preview, store.config().autoPreview, store.config().previewRetries)}\n`;
     if (isInside(realish(file), task.runDir)) atomicWrite(realish(file), text);                 // the developer reads this file: show the block there too
     const version = (task.plan?.version ?? 0) + 1;
     // The approval covers the plan AND Blueprint's feature specification: change either and the hash changes, so the old approval no longer matches.
@@ -269,6 +287,8 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
     const hash = sha256(text + "\n#files:" + files.join(",") + "\n#spec-contract:" + (contract?.hash ?? "none"));
     const archived = archive(store, task, `plan.v${version}.md`, text);
     if (spec !== null) { archive(store, task, `spec.v${version}.md`, spec); archive(store, task, `spec-contract.v${version}.json`, JSON.stringify(contract!.sections, null, 1)); }
+    task.registration = { ...proposed.reg, planVersion: version };                              // a new plan version is a new proposal: it is ensured again at its approval
+    if (task.feature && proposed.reg.id !== undefined && task.feature.id !== proposed.reg.id) task.feature = { ...task.feature, id: proposed.reg.id };   // still unapproved, so this is not a renumbering of an approved feature
     task.plan = { version, hash, file: archived, submittedAt: now(), files, specHash: spec === null ? undefined : sha256(spec), specContract: contract && { hash: contract.hash, names: contract.names, unclassified: contract.unclassified }, preview };
     task.minor = undefined; task.feedback = undefined; task.autoRevision = undefined; task.clarification = undefined;   // a new plan version starts a new baseline
     if (contract?.unclassified.length) store.event("spec-unclassified-sections", { task: task.id, sections: contract.unclassified });
@@ -541,6 +561,7 @@ export function revisionsSubmit(store: Store, teamArg: string, file: string): { 
 function approvalPlan(store: Store, task: Task, targetSha: string): string[] {
   const cs: CompletionStatus = completionStatus(store, task);
   const out: string[] = [];
+  if (task.reconciliations?.length) out.push(`- Build plan: while synchronizing with ${task.targetRef}, ESSPI settled an addition-only conflict in blueprint/build-plan.md by keeping BOTH sides' new entries (${task.reconciliations.flatMap((r) => r.kept).join("; ")}). No ID was renumbered and no entry was changed or removed; the branch was verified again after it.`);
   if (cs.kind === "not-applicable") out.push(`- Blueprint's /complete will NOT run: ${cs.why}.`);
   else if (cs.kind === "valid") {
     const since = task.completion?.finalHead ? git(task.worktree, ["rev-list", "--count", `${task.completion.finalHead}..HEAD`]).out.trim() : "?";
@@ -583,7 +604,8 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
     if (!isAncestor(task.worktree, targetSha, head)) {
       throw new EsspiError("NEEDS_SYNC", `The branch does not contain the latest ${task.targetRef} (${shortHash(targetSha)}). Run 'esspi sync team${task.team}' first, then re-verify.`);
     }
-    const forbidden = forbiddenCommitted(task.worktree, task.targetRef);
+    assertRegistrationFreeOnTarget(store, task, "Refusing to prepare the report");
+  const forbidden = forbiddenCommitted(task.worktree, task.targetRef);
     if (forbidden.length) throw new EsspiError("RUNTIME_FILES_COMMITTED", `The branch contains ESSPI runtime files that must never be published: ${forbidden.slice(0, 5).join(", ")}${forbidden.length > 5 ? ", ..." : ""}. Remove them from the commit (git rm --cached <file>) and commit again.`);
     const uncovered = uncoveredFiles(task.worktree, task.targetRef);
     const body = readSubmitted(task, args.bodyFile);
@@ -666,6 +688,8 @@ export function publish(store: Store, teamArg: string): PublishResult {
   if (nowHash !== report.hash) return invalidate(targetSha !== report.targetSha ? `${task.targetRef} moved` : "plan, metadata or head changed");
   if (!isApproved(store.read(), task, "pr", report.hash, store)) throw new EsspiError("NOT_APPROVED", "No valid PR Creation Approval for this exact version.");
 
+  // Last look at the freshly fetched target: a feature ID or title that another developer (any machine) registered or completed since must never be published as a duplicate.
+  assertRegistrationFreeOnTarget(store, task, "Refusing to publish");
   const forbidden = forbiddenCommitted(task.worktree, task.targetRef);
   if (forbidden.length) throw new EsspiError("RUNTIME_FILES_COMMITTED", `Refusing to publish: the branch contains ESSPI runtime files (${forbidden.slice(0, 3).join(", ")}). Nothing was pushed.`);
   const bare = task.branch;
@@ -798,29 +822,33 @@ export function syncTask(store: Store, teamArg: string): SyncOutcome {
   if (BUSY_STATES.includes(task.state)) { mark("QUEUED", `waiting for a safe checkpoint (task is ${task.state})`, { targetSha }); return { team, result: "DEFERRED", detail: `Task is ${task.state}; sync is queued for the next safe checkpoint.` }; }
   if (!isClean(task.worktree)) { mark("BLOCKED", "uncommitted changes in worktree", { targetSha }); return { team, result: "BLOCKED", detail: "Worktree has uncommitted changes. Commit or checkpoint them, then sync again. Nothing was discarded." }; }
 
-  const sim = simulateMerge(store.ctx.repoRoot, targetSha, head);
-  if (sim.status === "unknown") { mark("UNKNOWN", sim.reason, { targetSha }); return { team, result: "UNKNOWN", detail: `Merge simulation unavailable: ${sim.reason}.` }; }
-  if (sim.status === "conflict") {
-    mark("CONFLICT", `${sim.files.length} conflicted file(s)`, { targetSha, headSha: head, conflictFiles: sim.files });
-    store.event("sync-conflict", { task: task.id, files: sim.files });
-    return { team, result: "CONFLICT", detail: `Conflicts in: ${sim.files.join(", ")}. Propose a resolution with 'conflict-propose'; no files were changed.` };
+  // One implementation for every synchronization (this, the monitor's automatic sync and COMPLETING's precomplete): a clean Git merge, or a merge in which ESSPI itself settled an
+  // addition-only build-plan conflict, or a conflict that goes through the existing conflict flow.
+  const plan = planMerge(store.ctx.repoRoot, targetSha, head);
+  if (plan.status === "unknown") { mark("UNKNOWN", plan.reason, { targetSha }); return { team, result: "UNKNOWN", detail: `Merge simulation unavailable: ${plan.reason}.` }; }
+  if (plan.status === "conflict") {
+    mark("CONFLICT", `${plan.files.length} conflicted file(s)${plan.why ? ` (${plan.why})` : ""}`, { targetSha, headSha: head, conflictFiles: plan.files });
+    store.event("sync-conflict", { task: task.id, files: plan.files, why: plan.why });
+    return { team, result: "CONFLICT", detail: `Conflicts in: ${plan.files.join(", ")}${plan.why && plan.files.length === 1 ? ` (${plan.why})` : ""}. Propose a resolution with 'conflict-propose'; no files were changed.` };
   }
 
-  const m = mergeTargetInto(task.worktree, targetSha);
-  if (!m.ok) { mark("UNKNOWN", m.err, { targetSha }); return { team, result: "UNKNOWN", detail: `Merge did not complete cleanly: ${m.err}` }; }
-  const newHead = headSha(task.worktree);
+  const m = applyMerge(store.ctx.repoRoot, task.worktree, plan, task.targetRef);
+  if (!m.ok) { mark("UNKNOWN", m.reason, { targetSha }); return { team, result: "UNKNOWN", detail: `Merge did not complete: ${m.reason}. Nothing was changed.` }; }
+  const newHead = m.newHead;
+  const reconciledNote = plan.status === "reconciled" ? `blueprint/build-plan.md reconciled (addition-only): kept ${plan.kept.join(", ")}` : "";
   store.mutate((s) => {
     const t = s.tasks[task.id]!;
     const touched = changedFiles(t.worktree, `${head}`);
     const planHit = (t.plan?.files ?? []).filter((f) => touched.includes(f));
-    t.sync = { state: "VERIFYING", targetSha, headSha: newHead, checkedAt: now(), note: "synced cleanly; re-verification required" };
+    t.sync = { state: "VERIFYING", targetSha, headSha: newHead, checkedAt: now(), note: `synced cleanly; re-verification required${reconciledNote ? `; ${reconciledNote}` : ""}` };
+    if (plan.status === "reconciled") (t.reconciliations ??= []).push({ at: now(), via: "sync", kept: plan.kept, head: newHead, target: targetSha });
     t.report = undefined; // any change to head/target invalidates publishing approval
     if (t.verification) t.verification = undefined;
     if (["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PUBLISHING"].includes(t.state)) transition(s, t, "VERIFYING", { store });
     else if (planHit.length && (t.state === "WAITING_PLAN_APPROVAL")) { transition(s, t, "PLANNING", { store }); t.planFeedback = `Target changed files in your plan (${planHit.join(", ")}); replan.`; }
-    store.event("sync-merged", { task: t.id, newHead: shortHash(newHead), target: shortHash(targetSha) });
+    store.event("sync-merged", { task: t.id, newHead: shortHash(newHead), target: shortHash(targetSha), reconciled: plan.status === "reconciled" ? plan.kept : undefined });
   });
-  return { team, result: "SYNCED", detail: `Merged ${task.targetRef} (${shortHash(targetSha)}) into ${task.branch}. Re-verification is required and publishing approval was invalidated.` };
+  return { team, result: "SYNCED", detail: `Merged ${task.targetRef} (${shortHash(targetSha)}) into ${task.branch}.${reconciledNote ? ` ${reconciledNote}; no ID was changed.` : ""} Re-verification is required and publishing approval was invalidated.` };
 }
 
 export function conflictPropose(store: Store, teamArg: string, file: string): { hash: string } {

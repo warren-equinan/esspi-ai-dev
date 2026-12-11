@@ -66,6 +66,8 @@ test("three teams start at once from three terminals and work independently: own
   const tasks = Object.values(store.read().tasks).sort((a, b) => Number(a.team) - Number(b.team));
   assert.deepEqual(tasks.map((t) => t.team), ["1", "2", "3"]);
   for (const key of ["id", "branch", "worktree", "runDir"] as const) assert.equal(new Set(tasks.map((t) => t[key])).size, 3, `${key} is unique per team`);
+  assert.equal(new Set(tasks.map((t) => t.feature!.id)).size, 3, "three teams starting at once from three processes each reserved a DIFFERENT new build-plan ID (allocated under the state lock)");
+  assert.deepEqual(tasks.map((t) => t.feature!.id).sort(), [5, 6, 7], "above every ID already in the plan (1-4), never reused");
   const mainBranch = sh(f.work, "rev-parse", "--abbrev-ref", "HEAD");
   for (const t of tasks) {
     assert.match(t.branch, /^feature\/[a-z0-9-]+$/);                       // Blueprint's own naming: prefix + kebab-case feature title (the team binding lives in ESSPI's state)
@@ -79,7 +81,7 @@ test("three teams start at once from three terminals and work independently: own
   // Each team has its OWN feature specification (Blueprint's current-feature.md in its own worktree) and its own plan.
   for (const [i, t] of tasks.entries()) {
     mkdirSync(join(t.worktree, "blueprint", "context"), { recursive: true });
-    writeFileSync(join(t.worktree, "blueprint", "context", "current-feature.md"), spec(names[i]!, i + 3));
+    writeFileSync(join(t.worktree, "blueprint", "context", "current-feature.md"), spec(names[i]!, t.feature!.id!));
     writeFileSync(join(t.runDir, "plan.md"), `# Plan\nBuild the ${names[i]} test-first. Acceptance: it renders.`);
     planSubmit(store, t.team, join(t.runDir, "plan.md"), [`components/${names[i]}.tsx`]);
   }

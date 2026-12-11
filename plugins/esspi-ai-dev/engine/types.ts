@@ -111,6 +111,10 @@ export interface Task {
   pr?: PrRecord;
   preview?: PreviewRecord;
   feature?: FeatureReservation;
+  /** The build-plan registration approved WITH the plan (Beta.9): computed at plan-submit, shown in the plan text, ensured by the engine when the developer approves the plan. */
+  registration?: Registration;
+  /** Every time ESSPI itself settled an addition-only build-plan conflict while synchronizing (kept both sides' new entries, renumbered nothing). Append-only; shown in the report. */
+  reconciliations?: Array<{ at: string; via: "sync" | "precomplete"; kept: string[]; head: string; target: string }>;
   previewAttempts?: { codeId: string; n: number };
   /** Blueprint's /complete for this task (Beta.8): authorized by PR Creation Approval, run once, validated by the engine before anything is pushed. Absent on tasks started under the older order (completion came before the report). */
   completion?: CompletionRecord;
@@ -134,6 +138,24 @@ export interface CompletionRecord {
   // set when validated
   finalHead?: string; finalCodeId?: string; archive?: string; archiveSha256?: string; validatedAt?: string;
   adopted?: boolean;                 // validated from Git evidence alone (an earlier order, or work that was re-reviewed after a material change)
+}
+
+/**
+ * Whether and how this task's feature is registered in blueprint/build-plan.md. `existing` = the item is already in the plan; `new` = ESSPI adds the exact `line`
+ * (unchecked) in its own path-limited commit when the plan is approved; `not-required` = a fix or a task without a Blueprint feature spec. /complete only ever CHECKS OFF
+ * this item; it never adds one.
+ */
+export interface Registration {
+  mode: "existing" | "new" | "not-required";
+  id?: number;
+  title: string;
+  line?: string;                     // the exact build-plan line (unchecked) that is registered, or restored when it goes missing
+  reason?: string;                   // why no registration is required
+  planVersion?: number;
+  registeredFor?: string;            // the plan hash the registration was ensured for (set at Plan Approval; the gate to DEVELOPING needs it to match the approved plan)
+  registeredHead?: string;           // the head that carries the registration
+  committed?: boolean;               // ESSPI made the registration commit (false = the item was already committed)
+  registeredAt?: string;
 }
 
 export interface PlanPreview {

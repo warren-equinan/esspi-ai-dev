@@ -132,7 +132,8 @@ export function tick(store: Store, opts: { force?: boolean } = {}): TickReport {
 
 /** Only a team that is idle at a safe checkpoint WITHOUT a pending decision on its code is merged automatically: its plan awaits approval, nothing is being edited, and the
  * worktree is clean. Teams that are working, verifying, or waiting for the developer's decision on a report keep their code as they are; they are told, and their
- * orchestrator synchronizes them at the next checkpoint (before verification and before the report). Conflicts are never resolved here. */
+ * orchestrator synchronizes them at the next checkpoint (before verification and before the report). Real conflicts are never resolved here; only the deterministic, addition-only
+ * build-plan case is settled (engine/planmerge.ts, the same implementation as `esspi sync` and COMPLETING). */
 const AUTO_SYNC_STATES = ["WAITING_PLAN_APPROVAL"];
 function autoSync(store: Store): string[] {
   const out: string[] = [];

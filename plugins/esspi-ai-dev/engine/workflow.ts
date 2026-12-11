@@ -75,6 +75,12 @@ export function transition(s: State, task: Task, to: TaskState, opts: { store?: 
     if (!task.plan || !isApproved(s, task, "plan", task.plan.hash, opts.store)) {
       throw new EsspiError("GATE_PLAN", "Implementation requires an approved plan for the exact current plan version.");
     }
+    // The feature the plan builds must be registered in the build plan (ensured by the engine when the plan was approved), bound to THIS plan version. A plan with no
+    // registration record at all predates Beta.9 and is not blocked here.
+    const reg = task.registration;
+    if (reg && reg.mode !== "not-required" && reg.registeredFor !== task.plan.hash) {
+      throw new EsspiError("GATE_REGISTRATION", `Development cannot start: the build-plan registration of "${reg.title}" has not been ensured for the approved plan (the engine does that when the plan is approved). Nothing was changed.`);
+    }
   }
   if (to === "REVISING" && from !== "REVISING") {
     // Two ways in, and nothing else: the developer approved THIS revision proposal, or an authorized-minor cycle was opened (a signed typed
