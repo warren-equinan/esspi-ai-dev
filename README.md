@@ -1,6 +1,6 @@
 # ESSPI AI-Dev
 
-`0.1.0-beta.8` · Beta · Claude Code
+`0.1.0-beta.9` · Beta · Claude Code
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using AI Blueprint. It supports specification-driven development, independent verification, parallel tasks, local previews and GitHub pull requests.
 
@@ -67,6 +67,8 @@ flowchart TD
 | PR Creation Approval | After reviewing the final report and preview, where applicable. Authorizes completion and PR creation, not merging. |
 
 **Blueprint completion:** The active specification remains available during development, preview and revisions. Only after PR Creation Approval does ESSPI run `/complete`, validate its archive, work commit and allowed bookkeeping changes, then publish the PR. If completion fails, publishing is blocked. Changes to the reviewed implementation or target branch invalidate approval. A valid completion is not repeated. Tasks without a Blueprint spec skip completion.
+
+**Build-plan registration:** A new feature gets its `blueprint/build-plan.md` entry when the plan is approved. ESSPI reserves the ID, shows the entry in the plan, and commits only that line after approval, so `/complete` checks off an existing item instead of adding one. If the target branch moved before `/complete`, ESSPI synchronizes first and asks for PR Creation Approval again.
 
 The task is marked `COMPLETED` only after GitHub confirms the merge. Revisions within the approved scope may be applied automatically within engine-enforced limits; material requirements changes require a new plan approval.
 
@@ -163,7 +165,7 @@ Open the local preview URL and review the final report. Choose one of the follow
 
 Approving runs Blueprint completion, validates the result and opens the PR. Revision requests restart the appropriate development and verification steps and produce a new report and approval request.
 
-Review CI and required approvals in GitHub, then merge the PR manually. ESSPI detects the merge, updates the task and notifies other teams. Synchronization happens automatically at safe checkpoints; conflicts require approval.
+Review CI and required approvals in GitHub, then merge the PR manually. ESSPI detects the merge, updates the task and notifies other teams. Synchronization happens automatically at safe checkpoints. When two teams add different features at the same place in `blueprint/build-plan.md` and nothing else conflicts, ESSPI keeps both entries in ascending ID order without renumbering; any other conflict requires approval.
 
 ## Live workflow monitor
 
@@ -329,7 +331,7 @@ Plugin uninstallation does not remove project files, Blueprint, branches, PRs, w
 - Git worktrees isolate development files, not operating-system access. Guard hooks are best-effort safeguards, not a sandbox or security boundary. Project scripts and preview servers run with the developer's access.
 - Approvals must be typed by the developer and are tied to the approved content. ESSPI does not automatically merge PRs.
 - Use branch protection, required reviews, least-privilege credentials and a disposable repository for initial testing. Avoid production secrets and follow company security policies.
-- Beta.8 completion tests use Blueprint fixtures; live Blueprint/GitHub integration, multi-day and unattended workflows are not fully validated in this source README. Blueprint's own approval questions are skill instructions, not engine-enforced gates. ESSPI validates the Git result before publishing.
+- Beta.9 completion and build-plan tests use Blueprint fixtures; live Blueprint/GitHub integration, multi-day and unattended workflows are not fully validated in this source README. Blueprint's own approval questions are skill instructions, not engine-enforced gates. ESSPI validates the Git result before publishing.
 - Requirements changes after archiving can require manual resolution; a late code or target change can invalidate Blueprint's optional recovery proof. Build-plan parent handling is limited to dotted-number prefixes.
 - Abrupt session closure may temporarily leave stale running indicators in a different session; resuming the original session corrects them. Disable the monitor before uninstalling to restore the previous status line.
 - Parallel work may reduce elapsed time but increase token usage. Performance and cost savings are not established benchmarks.
