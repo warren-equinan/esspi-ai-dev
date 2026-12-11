@@ -1,6 +1,6 @@
 # ESSPI AI-Dev
 
-`0.1.0-beta.9` · Beta · Claude Code
+`0.1.0-beta.10` · Beta · Claude Code
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using AI Blueprint. It supports specification-driven development, independent verification, parallel tasks, local previews and GitHub pull requests.
 
@@ -69,6 +69,8 @@ flowchart TD
 **Blueprint completion:** The active specification remains available during development, preview and revisions. Only after PR Creation Approval does ESSPI run `/complete`, validate its archive, work commit and allowed bookkeeping changes, then publish the PR. If completion fails, publishing is blocked. Changes to the reviewed implementation or target branch invalidate approval. A valid completion is not repeated. Tasks without a Blueprint spec skip completion.
 
 **Build-plan registration:** A new feature gets its `blueprint/build-plan.md` entry when the plan is approved. ESSPI reserves the ID, shows the entry in the plan, and commits only that line after approval, so `/complete` checks off an existing item instead of adding one. If the target branch moved before `/complete`, ESSPI synchronizes first and asks for PR Creation Approval again.
+
+**Task history:** When a task starts, ESSPI looks up related earlier work and writes it to the task's run folder for the Code Scout and Planning agents. It combines this machine's earlier ESSPI tasks, with the team that ran them, and the Blueprint archives committed to the target branch, which hold other developers' merged work. Records are reference data only: they grant nothing, and only merged work counts as established. Each is checked against the current code. A matching build-plan ID alone is not treated as the same feature, and instruction-like or sensitive text is withheld. Reusing a team number never overwrites an earlier task. History is capped (6 records, 4,000 characters by default), uses no extra network, and never blocks a task. Search it with `/esspi-ai-dev:coordinator all history <terms>` (filters `--team`, `--ticket`, `--status`, `--since`, `--local`, `--shared`) or open one task by id. Start a task with `--jira KEY` to match by ticket.
 
 The task is marked `COMPLETED` only after GitHub confirms the merge. Revisions within the approved scope may be applied automatically within engine-enforced limits; material requirements changes require a new plan approval.
 
@@ -220,6 +222,9 @@ Run slash commands inside Claude Code. Replace `team1` with the intended team.
 /esspi-ai-dev:coordinator team1 logs
 /esspi-ai-dev:coordinator team1 report
 /esspi-ai-dev:coordinator team1 metrics
+/esspi-ai-dev:coordinator all history header navigation
+/esspi-ai-dev:coordinator all history --ticket ABC-123 --status established
+/esspi-ai-dev:coordinator all history T-20261209-d7d62990
 /esspi-ai-dev:coordinator team1 pr status
 /esspi-ai-dev:coordinator team1 approve plan
 /esspi-ai-dev:coordinator team1 approve revisions
@@ -331,7 +336,7 @@ Plugin uninstallation does not remove project files, Blueprint, branches, PRs, w
 - Git worktrees isolate development files, not operating-system access. Guard hooks are best-effort safeguards, not a sandbox or security boundary. Project scripts and preview servers run with the developer's access.
 - Approvals must be typed by the developer and are tied to the approved content. ESSPI does not automatically merge PRs.
 - Use branch protection, required reviews, least-privilege credentials and a disposable repository for initial testing. Avoid production secrets and follow company security policies.
-- Beta.9 completion and build-plan tests use Blueprint fixtures; live Blueprint/GitHub integration, multi-day and unattended workflows are not fully validated in this source README. Blueprint's own approval questions are skill instructions, not engine-enforced gates. ESSPI validates the Git result before publishing.
+- Beta.10 history, and Beta.9 completion and build-plan tests use Blueprint fixtures; live Blueprint/GitHub integration, multi-day and unattended workflows are not fully validated in this source README. Blueprint's own approval questions are skill instructions, not engine-enforced gates. ESSPI validates the Git result before publishing.
 - Requirements changes after archiving can require manual resolution; a late code or target change can invalidate Blueprint's optional recovery proof. Build-plan parent handling is limited to dotted-number prefixes.
 - Abrupt session closure may temporarily leave stale running indicators in a different session; resuming the original session corrects them. Disable the monitor before uninstalling to restore the previous status line.
 - Parallel work may reduce elapsed time but increase token usage. Performance and cost savings are not established benchmarks.
