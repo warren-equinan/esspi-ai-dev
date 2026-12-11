@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0-beta.11 (candidate, NOT released): PR monitoring and proactive conflict resolution
+## 0.1.0-beta.11: private Beta (PR monitoring and proactive conflict resolution)
 
-No new agent, workflow stage, approval gate, server or database. Version and README are unchanged until the developer approves the results.
+No new agent, workflow stage, approval gate, server or database.
 
 ### Monitoring (`engine/monitor.ts`, `engine/watcher.ts`, `engine/provider.ts`)
 - `git fetch` and `gh pr view` both default to **15 s** (`pollIntervalSeconds`, `prPollSeconds`, floor 5 s); the separate 60 s PR poll is removed. One monitor per repository, never overlapping cycles; the Live Workflow Monitor's 2 s refresh is unchanged.

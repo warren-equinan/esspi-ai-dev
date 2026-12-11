@@ -1,4 +1,4 @@
-# ESSPI AI-Dev: architecture (as built, 0.1.0-beta.8; Beta.11 candidate section below)
+# ESSPI AI-Dev: architecture (as built, 0.1.0-beta.8; Beta.11 section below)
 
 ## Ownership
 - **Main Coordinator** = the `esspi` CLI (`engine/*.ts`) + hooks. Deterministic TypeScript, **no model calls**. One logical authority
@@ -87,7 +87,7 @@ merges the target into the branch (no rebase, no force), and invalidates report/
 `monitorStatus` always reports ACTIVE or INACTIVE with a reason (disabled, not running, stopped, GitHub unreachable); `status` and SessionStart print it and the ambient hook warns when monitoring is inactive.
 On a merge or target move, `monitor.tick` records notifications (`state.notifications`, delivered once per recipient, a team number or `main`, shown as "Since you last looked" in `status` and in hook context) and, when `autoSyncOnMerge` is on, merges the target only into teams in WAITING_PLAN_APPROVAL with a clean worktree. All other teams are notified and their orchestrators synchronize at the checkpoints before verification and before the report. **Limit:** an idle model session cannot be woken; ESSPI says so instead of claiming otherwise.
 
-## Pull-request monitoring and conflict jobs (0.1.0-beta.11 candidate)
+## Pull-request monitoring and conflict jobs (0.1.0-beta.11)
 - **One shared monitor per repository**, one cycle at a time (`tryLock(monitor)`), every 15 s by default for BOTH `git fetch` and `gh pr view` (`pollIntervalSeconds`, `prPollSeconds`). The old separate 60 s PR poll is gone. A PR is read when its schedule is due, when the target moved (immediate check), or when a GitHub back-off ends; never twice in a cycle, and a read made a moment ago by another process is reused. A rate limit stops further PR requests in that cycle and backs off exponentially (60 s base, 15 min cap); git keeps going. The Live Workflow Monitor's 2 s redraw reads local files only.
 - **Notification dedupe** is deterministic: event keys (`moved:<task>:<sha>`, `merged:<task>:<pr>`, `conflict:<jobkey>`, ...) are kept in `state.monitor.seen` (bounded, persisted), so a monitor restart or session recovery re-announces nothing; only a new target SHA, PR or job is announced.
 - **Conflict jobs** (`engine/conflictjob.ts`): one `ConflictJob` per task with key `taskId:branchHead:targetSha`. A new head or target supersedes it (kept in `conflictLog`). Detection reuses the merge simulation (`assessMerge`, cached per head/target pair) and `classifyConflict` (deterministic path, scope and size rules; manifests, lockfiles, CI, configuration and security-sensitive paths are never minor).
