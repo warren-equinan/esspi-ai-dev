@@ -24,6 +24,9 @@ import { contractDiff, namesPrototypes, parseContract, readActiveSpec, specKind,
 import { completionStatus, type CompletionStatus } from "./completion.ts";
 import { safeReconcile } from "./workspace.ts";
 import { removeView } from "./livemon.ts";
+import { writeOutcome } from "./outcome.ts";
+import { writeHistoryContext } from "./history.ts";
+import { jiraKeys, okJira } from "./historytext.ts";
 
 // ---- provider injection (tests use a fake; production uses the registry) -------------------------------
 let providerOverride: Provider | null = null;
@@ -95,8 +98,11 @@ function resolveDependencies(s: State, team: string, tokens: string[]): Task[] {
   return out;
 }
 
-export function startTeam(store: Store, args: { team: string; title: string; remote?: string; target?: string; after?: string[]; feature?: string }): Task {
+export function startTeam(store: Store, args: { team: string; title: string; remote?: string; target?: string; after?: string[]; feature?: string; jira?: string[] }): Task {
   const team = teamKey(args.team);
+  const badKey = (args.jira ?? []).find((k) => !okJira(k));
+  if (badKey) throw new EsspiError("BAD_TICKET", `'${badKey}' is not a Jira key such as ABC-123.`);
+  const jira = [...new Set([...(args.jira ?? []), ...jiraKeys(args.title)])].slice(0, 5);
   if (!/^\d+$/.test(team)) throw new EsspiError("BAD_TEAM", "Team must be a number, for example 1 or team1.");
   if (!args.title.trim()) throw new EsspiError("BAD_TITLE", "A task title is required.");
   const meta = connectRepo(store, { remote: args.remote, target: args.target });
@@ -136,7 +142,7 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
       // Queued: claim the team slot but create nothing on disk; the worktree is made when every dependency is merged.
       const q: Task = {
         id, team, title: args.title.trim(), slug, state: "QUEUED", history: [{ state: "QUEUED", at: now() }], dependsOn: waitingFor.map((d) => d.id), branch, worktree: realish(worktree), runDir: realish(runDir),
-        remote: meta.remote, targetRef: meta.targetRef, baseSha: "", createdAt: now(), updatedAt: now(), retries: 0, feature: reservation,
+        remote: meta.remote, targetRef: meta.targetRef, baseSha: "", createdAt: now(), updatedAt: now(), retries: 0, feature: reservation, ...(jira.length ? { jira } : {}),
         sync: { state: "UNKNOWN", note: `queued behind ${waitingFor.map((d) => `team ${d.team}`).join(", ")}` },
       };
       s.tasks[id] = q;
@@ -151,7 +157,7 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
     prepareRunDir(runDir);
     const t: Task = {
       id, team, title: args.title.trim(), slug, state: "INITIALIZING", history: [{ state: "INITIALIZING", at: now() }], branch, worktree: realish(worktree), runDir: realish(runDir),
-      remote: meta.remote, targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0, feature: reservation,
+      remote: meta.remote, targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0, feature: reservation, ...(jira.length ? { jira } : {}),
       sync: { state: fetched.ok ? "UP_TO_DATE" : "UNKNOWN", targetSha: baseSha, headSha: baseSha, checkedAt: now(), note: fetched.ok ? undefined : `fetch failed: ${fetched.err}` },
     };
     s.tasks[id] = t;
@@ -160,7 +166,17 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
     return t;
   });
   safeReconcile(store); // editor view only; a workspace problem never blocks the team
-  return created;
+  return created.state === "QUEUED" ? created : attachHistory(store, created);
+}
+
+/**
+ * Related earlier work for the agents (Beta.10): written to <runDir>/history-context.md and recorded on the task. Deterministic, read-only on Git, no extra network (the start
+ * just fetched), and best effort: it never throws and never delays or blocks the task.
+ */
+function attachHistory(store: Store, task: Task): Task {
+  const info = writeHistoryContext(store, task);
+  try { store.mutate((s) => { const t = s.tasks[task.id]; if (t) t.historyContext = info; }); } catch { /* the context file is already written; the record is informational */ }
+  return { ...task, historyContext: info };
 }
 
 export interface ActivationResult { team: string; result: "ACTIVATED" | "WAITING" | "BLOCKED" | "ERROR"; detail: string }
@@ -218,6 +234,7 @@ export function activateQueued(store: Store): ActivationResult[] {
     }
   });
   if (out.some((o) => o.result === "ACTIVATED")) safeReconcile(store);
+  for (const o of out) if (o.result === "ACTIVATED") { const t = Object.values(store.read().tasks).find((x) => x.team === o.team && x.state === "INITIALIZING"); if (t) attachHistory(store, t); }
   return out;
 }
 
@@ -446,6 +463,7 @@ export function advance(store: Store, teamArg: string, to: TaskState): Task {
         task.retries += 1;
         if (task.retries > store.config().maxRepairAttempts) {
           transition(s, task, "FAILED", { store });
+          writeOutcome(store.ctx.stateDir, task);
           task.blockedReason = `retry limit (${store.config().maxRepairAttempts}) reached; report and stop`;
           store.event("retries-exhausted", { task: task.id });
           return task;
@@ -927,6 +945,7 @@ export function cleanup(store: Store, taskId: string): { removed: boolean; detai
   if (!isTerminal(task.state)) throw new EsspiError("NOT_FINISHED", `Task is ${task.state}; only COMPLETED or CANCELLED tasks can be cleaned up.`);
   if (!existsSync(task.worktree)) return { removed: false, detail: "Worktree is already gone." };
   if (!isClean(task.worktree)) return { removed: false, detail: `Worktree has uncommitted changes; kept untouched at ${task.worktree}. Nothing was discarded.` };
+  writeOutcome(store.ctx.stateDir, task);                                             // agents / tokens / final facts first: removing the worktree removes the monitor view
   let archived: ReturnType<typeof archiveRunDir> = null;
   try { archived = archiveRunDir(store, task); } catch { /* best effort */ }          // preserve runtime files BEFORE the worktree goes away
   store.mutate((st) => { const t = st.tasks[task.id]; if (t) stopOwnedPreview(t); }); // owned server first, then the worktree

@@ -9,6 +9,7 @@ import { ensureDir } from "./fsx.ts";
 import type { Store } from "./state.ts";
 import type { Task } from "./types.ts";
 import { now } from "./util.ts";
+import { writeOutcome } from "./outcome.ts";
 
 const META = ".archive-meta.json";
 
@@ -54,6 +55,7 @@ export function archiveRunDir(store: Store, task: Task): ArchiveResult | null {
 
 /** Best-effort checkpoint: never lets a recovery-copy problem block the workflow. */
 export function checkpointRunDir(store: Store, task: Task): void {
+  writeOutcome(store.ctx.stateDir, task);                                                // the agents / tokens / final facts of the task, saved before a worktree or monitor view can go (best effort)
   try { archiveRunDir(store, task); } catch { /* recovery copy is best effort */ }
 }
 

@@ -12,7 +12,7 @@ repository name appears in the install commands, the `plugin.json` homepage/repo
 - [ ] Every phase you care about is implemented and `npm test` passes, and `npm run validate` passes (strict manifest/skill/agent validation + portability, packaging and hygiene checks).
 - [ ] A **paid pilot** has confirmed the parts that need a live model (see "Not yet verified live" below).
 - [ ] You have reviewed `docs/ARCHITECTURE.md` limits and accept them.
-- [x] Version is `0.1.0-beta.9` in `plugins/esspi-ai-dev/.claude-plugin/plugin.json` (users only get updates when the version changes); `CHANGELOG.md` written. The `v0.1.0-beta.1` to `v0.1.0-beta.3` tags are kept as history; tag `v0.1.0-beta.5` only after you approve the release.
+- [x] Version is `0.1.0-beta.10` in `plugins/esspi-ai-dev/.claude-plugin/plugin.json` (users only get updates when the version changes); `CHANGELOG.md` written. The `v0.1.0-beta.1` to `v0.1.0-beta.3` tags are kept as history; tag `v0.1.0-beta.5` only after you approve the release.
 - [ ] Blockers in `docs/RELEASE-READINESS.md` resolved or accepted by you.
 
 ## Local development and testing (what you can do now, touching nothing real)

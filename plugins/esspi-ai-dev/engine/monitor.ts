@@ -11,6 +11,7 @@ import type { PrRecord, Task } from "./types.ts";
 import { markState, transition, isTerminal } from "./workflow.ts";
 import { now, shortHash } from "./util.ts";
 import { checkpointRunDir } from "./rundir.ts";
+import { writeOutcome } from "./outcome.ts";
 import { safeReconcile } from "./workspace.ts";
 import { cleanupSetup } from "./setup-cleanup.ts";
 
@@ -92,6 +93,7 @@ export function tick(store: Store, opts: { force?: boolean } = {}): TickReport {
           checkpointRunDir(store, t);                         // keep the run files centrally before anything can remove the worktree
           markState(t, "COMPLETED"); // provider evidence of the merge: mergedAt + MERGED state
           releaseSlot(s, t);
+          writeOutcome(store.ctx.stateDir, t);                  // final facts (merge SHA, PR, agents, tokens) before cleanup can remove the monitor view
           changes.push(`team ${t.team}: PR #${u.pr.number} MERGED (confirmed by GitHub)`);
           store.event("pr-merged", { task: t.id, pr: u.pr.number, mergeCommit: u.pr.mergeCommit });
           continue;

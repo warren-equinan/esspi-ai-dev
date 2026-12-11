@@ -19,6 +19,7 @@ import { setCommitHook } from "./state.ts";
 import type { Store } from "./state.ts";
 import type { State, Task, TaskState } from "./types.ts";
 import { sha256 } from "./util.ts";
+import { writeOutcome } from "./outcome.ts";
 
 // ---- locations ---------------------------------------------------------------------------------------------------------------------------------------
 export const indexFile = (): string => join(stateHome(), "monitor-index.json");
@@ -308,6 +309,7 @@ export function taskForCwd(cwd: string): { stateDir: string; taskId: string } | 
   return best ? { stateDir: best.v.stateDir, taskId: best.v.taskId } : null;
 }
 export function removeView(stateDir: string, task: Task): void {
+  writeOutcome(stateDir, task);                                                      // the agent and token data of this view are saved BEFORE the view is deleted (never throws)
   try { unregisterWorktree(task.worktree); rmSync(viewDirOf(stateDir, task.id), { recursive: true, force: true }); } catch { /* ignore */ }
 }
 

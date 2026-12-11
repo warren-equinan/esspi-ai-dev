@@ -53,7 +53,7 @@ test("recover (rm -rf case): worktree rebuilt from the branch, committed work ba
   assert.ok(!existsSync(join(t.worktree, "uncommitted.ts")));                                    // honestly gone...
   assert.ok(r.unrecoverable.some((u) => /uncommitted changes/.test(u)), "...and reported as unrecoverable");
   assert.ok(readFileSync(join(t.runDir, "plan.md"), "utf8").startsWith(PLAN));                           // from the checkpoint taken at plan-submit
-  assert.deepEqual(r.restored, ["plan.md"]);
+  assert.deepEqual([...r.restored].sort(), ["history-context.md", "plan.md"]);        // Beta.10: the related-history context is a run file too
   assert.match(formatRecover(r), /checkpoint taken at/);
   const task = store.task(t.id);
   assert.equal(task.state, "PAUSED"); assert.equal(task.resumeTo, "DEVELOPING");
@@ -107,7 +107,7 @@ test("restore never overwrites an existing run file", () => {
   const { store, t } = boot();
   writeFileSync(join(t.runDir, "plan.md"), "NEWER local content");
   const r = restoreRunDir(store, store.task(t.id));
-  assert.deepEqual(r.restored, []); assert.deepEqual(r.keptExisting, ["plan.md"]);
+  assert.deepEqual(r.restored, []); assert.deepEqual([...r.keptExisting].sort(), ["history-context.md", "plan.md"]);
   assert.equal(readFileSync(join(t.runDir, "plan.md"), "utf8"), "NEWER local content");
 });
 

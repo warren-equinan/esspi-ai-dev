@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.0-beta.10: private Beta (task history and context retrieval)
+
+Agents now start a task knowing what was already built here. No new agent, workflow stage, approval gate, server or database: the Main Coordinator retrieves it deterministically (no model call, no extra network) and hands it to the existing Code Scout and Planning agents.
+
+### Related earlier work at start (`engine/history.ts`, `engine/historytext.ts`)
+- `esspi start` (and the activation of a queued team) writes `<runDir>/history-context.md` and prints a `History:` line. Two sources, always labelled: **LOCAL** (this machine's ESSPI tasks of this repository, with the team that ran them) and **SHARED** (Blueprint's committed `blueprint/history/{features,fixes}` archives on the target branch, i.e. other developers' merged work; Git is the transport). A local task and the archive of the same branch are one record.
+- History is **task-based**: a team number is reused freely; every task keeps its own unique id, record and artifacts (the team is only an attribute), so Team 1's Task A and Task B are both always retrievable.
+- Ranking is deterministic: same ticket, same files, a **verified** feature identity (a matching build-plan ID counts only when the title, ticket or files agree; an ID alone is flagged "not verified" and never selects a record), shared words, then merged status and recency. Only merged work is `ESTABLISHED`; `UNMERGED`, `IN_PROGRESS`, `ABANDONED` and `FAILED` are labelled and never presented as decisions.
+- Every record is validated against the **current** target (do its files exist, did later commits touch them: `CURRENT` / `CHANGED_SINCE` / `OUTDATED` / `UNKNOWN`).
+- Bounded and best effort: default 6 records and 4,000 characters (`history.maxRecords`, `history.maxChars`, `history.maxCandidates`, `history.enabled` in the repo config, clamped), 6 s budget, any failure becomes a note and `start` carries on. It reads only refs the start's own fetch already updated.
+- **Untrusted by construction**: identifiers (ticket, path, SHA, branch, PR, feature id) are re-validated against strict grammars; free text appears only in three short fields, is normalized (NFKC, invisible/bidi characters, markup, links, e-mail, local paths, credentials) and is **withheld entirely** when it reads like an instruction, an ESSPI command or a decision marker; each record is one JSON-encoded line. The fixed notice and the agents' own definitions say it is reference data, but nothing relies on that alone.
+- Agent definitions and `skills/team` tell the Code Scout and Planning agents to read it as reference data, verify it against the code, and state whether the task extends, modifies or fixes earlier work.
+
+### Commands
+- `esspi history [terms]` with `--team N`, `--ticket KEY`, `--status established|unmerged|in-progress|abandoned|failed`, `--since YYYY-MM-DD`, `--local` / `--shared`, `--limit N`, `--json`, `--fetch` (explicit opt-in, reuses the existing fetch); `esspi history <task id|prefix|archive file>` shows one record in full; `esspi history context teamN [--files a,b] [--print]` refreshes the agents' file. Available from Claude Code as `/esspi-ai-dev:coordinator all|teamN history ...`.
+- `esspi start --jira KEY` (keys in the title are detected too); `report`, `logs` and `status` accept a task id; `team1 report|logs` falls back to the team's latest task; **`logs history` now shows the latest task (it returned the oldest)**.
+
+### `outcome.json` (`engine/outcome.ts`)
+- `tasks/<id>/outcome.json` keeps what is otherwise lost when a worktree is cleaned up: agent roles and counts, token totals, duration, PR and merge SHAs, plan files, verification and revision counts. No transcripts, paths or free text. Saved before the monitor view can be deleted (`removeView`, `cleanup`, `checkpointRunDir`, merge detection, cancel, plan rejection, retry exhaustion); idempotent, atomic, never downgraded from final to open, validated on read.
+
+### Tests
+- `tests/history.test.ts` (26 tests): retrieval, team reuse, cross-team, shared archives, status honesty, identity, freshness, corrupt and missing records, limits, isolation, secrets, prompt injection, outcome, concurrency, cleanup survival, commands, queue and Beta.9 compatibility. Two recovery assertions now expect `history-context.md` among the run files.
+
 ## 0.1.0-beta.9: private Beta (build-plan registration, completion recovery and deterministic build-plan reconciliation)
 
 Fixes the recurring completion failure `changes that are not Blueprint's completion bookkeeping: blueprint/build-plan.md: lines were added or removed (only checking off an item is part of completion)`: a new feature had never been registered in `blueprint/build-plan.md`, so Blueprint's `/complete` added a new, already checked line instead of checking one off. The strict completion validator is unchanged. No new workflow stage, agent, approval or manual command.

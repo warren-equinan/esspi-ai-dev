@@ -22,6 +22,7 @@ import { discover, formatReport } from "../scripts/setup-project.ts";
 import { checkBaseline } from "./blueprint.ts";
 import { applyLanding, finishSetup, formatLanding, formatSetupPlan, planLanding, planSetup, prepareSetup, recordVerifyException, setupBlockers } from "./setup-landing.ts";
 import { cleanupSetup } from "./setup-cleanup.ts";
+import { historyCommand, resolveTaskRef } from "./history.ts";
 import type { Store } from "./state.ts";
 import "./livemon.ts";                                                                // registers the projection that keeps the live monitor's stage file current after every state change
 import { applyStatusline, disableStatusline, formatStatuslinePlan, planStatusline, setMonitorMode, setupStatusline, statuslineStatus } from "./statusline-setup.ts";
@@ -43,10 +44,24 @@ function table(rows: string[][]): string {
 
 function scopeTasks(store: Store, scope: string): Task[] {
   const s = store.read();
+  const byId = resolveTaskRef(s, scope);                                           // a task id (or an unambiguous prefix) names that one task, finished or not
+  if (byId) return [byId];
   const all = Object.values(s.tasks).filter((t) => !(TERMINAL_STATES as readonly string[]).includes(t.state) || scope === "history");
   if (scope === "all" || scope === "history") return all;
   const team = teamKey(scope);
   return all.filter((t) => t.team === team);
+}
+
+/** One task for `logs` and `report`: an id; `history` = the most recently updated task (it used to return the OLDEST); a team = its active task, else its latest one. */
+function pickTask(store: Store, scope: string): Task | undefined {
+  const s = store.read();
+  const latest = (ts: Task[]): Task | undefined => [...ts].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+  const byId = resolveTaskRef(s, scope); if (byId) return byId;
+  if (scope === "history") return latest(Object.values(s.tasks));
+  const open = scopeTasks(store, scope)[0]; if (open) return open;
+  const team = teamKey(scope);
+  if (/^\d+$/.test(team)) { const last = s.teams[team]?.lastTaskId ? s.tasks[s.teams[team]!.lastTaskId!] : undefined; return last ?? latest(Object.values(s.tasks).filter((t) => t.team === team)); }
+  return scope === "all" ? latest(Object.values(s.tasks)) : undefined;
 }
 
 function previewCell(t: Task): string {
@@ -84,7 +99,8 @@ function statusText(store: Store, scope: string): string {
 }
 
 function reportText(store: Store, scope: string): string {
-  const tasks = scopeTasks(store, scope);
+  let tasks = scopeTasks(store, scope);
+  if (!tasks.length) { const last = /^(team)?\d+$/i.test(scope) ? pickTask(store, scope) : undefined; if (last) tasks = [last]; }   // a team with no active task shows its latest one
   if (!tasks.length) return "No active task.";
   return tasks.map((t) => [
     `Task ${t.id} — team ${t.team}: ${t.title}`, `  state: ${t.state}  sync: ${t.sync.state}  retries: ${t.retries}`,
@@ -130,7 +146,7 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--after <team>] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs teamN | report teamN | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-status, complete-record, complete-fail, advance, feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs <teamN|task id> | report <teamN|task id> | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-status, complete-record, complete-fail, advance, feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
@@ -191,9 +207,10 @@ export function main(argv: string[]): number {
       }
       case "start": {
         const remote = flag(args, "--remote"); const target = flag(args, "--target"); const feature = flag(args, "--feature");
+        const jira = (flag(args, "--jira") ?? "").split(",").map((x) => x.trim().toUpperCase()).filter(Boolean);
         const after = (flag(args, "--after") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
         const team = args.shift() ?? "";
-        const t = startTeam(store, { team, title: args.join(" "), remote, target, after, feature });
+        const t = startTeam(store, { team, title: args.join(" "), remote, target, after, feature, jira });
         ensureWatcher(store);                                                          // monitoring is automatic while a team is active
         if (t.state === "QUEUED") {
           print(json ? JSON.stringify(t, null, 2) : [`Team ${t.team} QUEUED task ${t.id}: ${t.title}`, `It waits for: ${(t.dependsOn ?? []).map((id) => { const d = store.read().tasks[id]; return d ? `team ${d.team} (${d.title})` : id; }).join(", ")}.`,
@@ -203,11 +220,14 @@ export function main(argv: string[]): number {
         print(json ? JSON.stringify(t, null, 2) : [
           `Team ${t.team} claimed task ${t.id}: ${t.title}`, `Branch:   ${t.branch}`, ...(t.feature?.id !== undefined ? [`Build-plan ID: ${t.feature.id}${t.feature.planned ? " (existing item)" : " (NEW feature: reserved for this team; the spec's \"From build-plan: feature\" line must use this ID)"}`] : []), `Worktree: ${t.worktree}`, `Target:   ${t.targetRef} (${shortHash(t.baseSha)})`, `Run dir:  ${t.runDir}`,
           t.sync.state === "UNKNOWN" ? `Warning: ${t.sync.note}` : "",
+          ...(t.jira?.length ? [`Ticket:   ${t.jira.join(", ")}`] : []),
+          t.historyContext ? (t.historyContext.ok ? `History:  ${t.historyContext.records ? `${t.historyContext.records} related earlier task(s) -> ${t.historyContext.file} (${t.historyContext.chars} characters, reference only)` : "no related earlier tasks found"}` : `History:  unavailable (${t.historyContext.note ?? "unknown"}); continuing without it`) : "",
           "", "Work ONLY inside the worktree. If this session is not already in it, run:", `  cd "${t.worktree}" && claude`,
           ((): string => { try { const k = planStatusline(store.ctx.repoRoot).kind; return k === "install" || k === "update" ? "Tip: the live workflow monitor (every stage, timers, activity, tokens) is not enabled. Type /esspi-ai-dev:monitor enable, or run /esspi-ai-dev:setup." : ""; } catch { return ""; } })(),
         ].filter(Boolean).join("\n"));
         return 0;
       }
+      case "history": { print(historyCommand(store, args, json)); return 0; }
       case "activate": { tick(store, { force: true }); const r = activateQueued(store); print(r.map((a) => `team${a.team}: ${a.result} — ${a.detail}`).join("\n") || "No queued tasks."); return 0; }
       case "status": { if (!has(args, "--no-refresh")) tick(store); print(json ? JSON.stringify(scopeTasks(store, args[0] ?? "all"), null, 2) : statusText(store, args[0] ?? "all")); return 0; }
       case "metrics": {
@@ -224,7 +244,7 @@ export function main(argv: string[]): number {
         print(lines.join("\n\n") || "Nothing is waiting for you."); return 0;
       }
       case "logs": {
-        const n = Number(flag(args, "-n") ?? 50); const t = scopeTasks(store, args[0] ?? "all")[0];
+        const n = Number(flag(args, "-n") ?? 50); const t = pickTask(store, args[0] ?? "all");
         print(t ? logsFor(store, t.id, n).join("\n") || "(no events)" : "No task."); return 0;
       }
       case "permissions": {

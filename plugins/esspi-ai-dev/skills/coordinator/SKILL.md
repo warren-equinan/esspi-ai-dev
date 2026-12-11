@@ -1,6 +1,6 @@
 ---
 name: coordinator
-description: Status, pending approvals, logs, reports, stop/resume/cancel, PR status and branch sync across teams. Approvals are typed here too. Usage /esspi-ai-dev:coordinator <all|teamN> <status|pending|logs|report|stop|resume|cancel|sync|conflicts|pr status|approve ...|revise ...|reject ...>.
+description: Status, pending approvals, logs, reports, stop/resume/cancel, PR status and branch sync across teams. Approvals are typed here too. Usage /esspi-ai-dev:coordinator <all|teamN> <status|pending|logs|report|history|stop|resume|cancel|sync|conflicts|pr status|approve ...|revise ...|reject ...>.
 argument-hint: <all|teamN> <command> [plan|revisions|pr|conflicts] ["feedback"]
 disable-model-invocation: true
 allowed-tools: Bash(esspi *)
@@ -26,7 +26,7 @@ to type another command to continue. A conflict resolution is decided with `appr
 
 `esspi coordinator $ARGUMENTS`
 
-Examples: `all status`, `all pending`, `team1 logs`, `team1 report`, `team1 stop`, `team1 resume`, `team1 cancel`,
+Examples: `all status`, `all pending`, `team1 logs`, `team1 report`, `all history header`, `team1 history`, `all history T-20261209-d7d62990`, `all history --ticket ABC-123 --status established`, `team1 stop`, `team1 resume`, `team1 cancel`,
 `team1 pr status`, `all sync`, `all conflicts`, `team2 sync`. `team1 preview`, `team1 preview status`, `team1 preview stop`, `all preview status`. A preview starts only when the developer
 asked, shows the **verified** code on `127.0.0.1` (refused if unverified; add `--live` only if they ask for an explicitly
 unstable view of work in progress), and never installs packages unless they ask for `--install`. If it reports a possibly
@@ -34,6 +34,10 @@ production endpoint, relay that and do NOT add `--allow-shared-services` on your
 `all doctor` checks every team's worktree health; `team1 recover` (try `--dry-run` first) rebuilds a worktree that was removed by hand from its branch, restores archived run files, never forces or overwrites anything, lists what cannot be recovered, and leaves the team PAUSED for you to resume. Run recover from the main checkout.
 `monitor status` says whether the background monitor is ACTIVE or INACTIVE and why; `monitor start` / `monitor stop` control it. Monitoring starts by itself while teams are active, so these are for
 troubleshooting only. `status` also lists what happened since the developer last looked (merges, automatic syncs, conflicts).
+`history` is read-only and answers "what did we already build here?": `all history [terms]` ranks earlier tasks by relevance (`--ticket KEY`, `--team N`, `--status established|unmerged|in-progress|abandoned|failed`, `--since YYYY-MM-DD`,
+`--local` or `--shared`, `--limit N`, `--json`), `all history <task id>` shows one task in full (team, branch, PR, merge commit, verification, agents, tokens, report path), and `team1 history context --files a,b` refreshes the
+related-history file the agents read. LOCAL records are this machine's ESSPI tasks (with their team; a team number is reused, the task id is the key); SHARED records are Blueprint archives committed to the target branch.
+`logs` and `report` also accept a task id (`team1 logs` now falls back to that team's latest task, and `logs history` shows the latest task, not the oldest).
 `all activate` starts queued teams whose dependencies have merged (it also happens automatically on each status/monitor poll).
 `team1 metrics` / `all metrics` show real measurements for a task: elapsed split into active vs waiting, approvals, revision cycles, agent calls, and
 tokens from the linked session transcripts. Anything not measured prints `n/a`; cost is never estimated.

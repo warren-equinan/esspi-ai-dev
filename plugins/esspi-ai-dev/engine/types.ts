@@ -116,6 +116,10 @@ export interface Task {
   /** Every time ESSPI itself settled an addition-only build-plan conflict while synchronizing (kept both sides' new entries, renumbered nothing). Append-only; shown in the report. */
   reconciliations?: Array<{ at: string; via: "sync" | "precomplete"; kept: string[]; head: string; target: string }>;
   previewAttempts?: { codeId: string; n: number };
+  /** Jira ticket keys this task is about (from `--jira` or the title). Validated; used only to find related earlier work. */
+  jira?: string[];
+  /** The related-history context written for the agents at start (Beta.10): where it is, how big, how long it took. Reference data only. */
+  historyContext?: { at: string; ok: boolean; file?: string; records: number; chars: number; ms: number; target?: string; note?: string };
   /** Blueprint's /complete for this task (Beta.8): authorized by PR Creation Approval, run once, validated by the engine before anything is pushed. Absent on tasks started under the older order (completion came before the report). */
   completion?: CompletionRecord;
 }
@@ -259,6 +263,8 @@ export interface Config {
   fastForwardDefault: boolean; // fast-forward the LOCAL default branch to the target when it is merely behind (Blueprint requires them equal); never resets
   previewRetries: number; // automatic preview start attempts per verified code version before the PR request is blocked
   minorChange: { maxFiles: number; maxLines: number; totalFiles: number; totalLines: number; excludePatterns: string[] };
+  /** Related-task history handed to the Code Scout and Planning agents at start (Beta.10). Best effort; never blocks a task. */
+  history: { enabled: boolean; maxRecords: number; maxChars: number; maxCandidates: number };
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -282,6 +288,7 @@ export const DEFAULT_CONFIG: Config = {
   // Per-cycle limits, plus cumulative limits since the last human-approved baseline so a substantive change cannot be split into many small ones.
   // These are only UPPER bounds: scope, security, dependency, spec and verification checks always apply as well.
   minorChange: { maxFiles: 5, maxLines: 150, totalFiles: 10, totalLines: 300, excludePatterns: [] },
+  history: { enabled: true, maxRecords: 6, maxChars: 4000, maxCandidates: 24 },
 };
 
 export const teamKey = (n: string | number): string => String(n).replace(/^team/i, "");

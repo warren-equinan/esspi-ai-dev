@@ -11,6 +11,7 @@ import type { Store } from "./state.ts";
 import { markState, transition } from "./workflow.ts";
 import { onPrApproved } from "./completion.ts";
 import { ensureRegistration } from "./registration.ts";
+import { writeOutcome } from "./outcome.ts";
 import type { Approval, ApprovalType, Decision, State, Task, TaskState } from "./types.ts";
 import { newId, now, shortHash } from "./util.ts";
 
@@ -126,7 +127,7 @@ function applyConsequence(s: State, store: Store, task: Task, type: ApprovalType
   if (type === "plan") {
     if (decision === "approve") { ensureRegistration(store, s, task); go("DEVELOPING"); }       // the approved registration becomes a fact in the committed baseline first (it throws, and nothing is recorded, when that is not safe)
     else if (decision === "revise") { task.planFeedback = feedback; go("PLANNING"); }
-    else { markState(task, "CANCELLED"); task.blockedReason = "plan rejected"; releaseSlot(s, task); }
+    else { markState(task, "CANCELLED"); task.blockedReason = "plan rejected"; releaseSlot(s, task); writeOutcome(store.ctx.stateDir, task); }
   } else if (type === "revisions") {
     const conflict = task.revisions?.kind === "conflict";
     if (decision === "approve") { if (conflict) task.sync.state = "SYNCING"; go("REVISING"); }
