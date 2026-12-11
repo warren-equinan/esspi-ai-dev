@@ -162,7 +162,9 @@ function enrichLocal(store: Store, t: Task, r: HRecord): void {
   }
   if (t.verification) r.verification = `${t.verification.passed ? "passed" : "NOT passed"}, ${t.verification.requiredCount} required check(s), ${t.verification.findings.length} finding(s)`;
   const fb = t.feedbackCycles ?? 0; const rep = t.retries;
-  if (fb || rep || t.revisionLog?.length) r.revisions = `${t.revisionLog?.length ?? 0} revision cycle(s): ${fb} developer feedback, ${rep} automatic repair`;
+  const cf = (t.conflictLog ?? []).filter((x) => x.state === "resolved");                  // significant conflict resolutions are history too: which files, and whether the developer decided or the engine's minor rules did
+  const cfFiles = [...new Set(cf.flatMap((x) => x.files).filter(okPath))].slice(0, 6);
+  if (fb || rep || t.revisionLog?.length) r.revisions = `${t.revisionLog?.length ?? 0} revision cycle(s): ${fb} developer feedback, ${rep} automatic repair${cf.length ? `; ${cf.length} merge conflict resolution(s) (${cf.map((x) => x.via ?? "approved").join(", ")}) in ${cfFiles.join(", ")}` : ""}`;
 }
 
 // ---- shared records (Blueprint archives on the target branch) ----------------------------------------------------------------------------------------
@@ -493,6 +495,7 @@ export function formatTaskDetail(store: Store, t: Task): string {
     `  plan:      ${t.plan ? `v${t.plan.version}, ${t.plan.files.length} file(s): ${t.plan.files.slice(0, 8).join(", ")}${t.plan.files.length > 8 ? ", ..." : ""}` : "none"}`,
     `  verified:  ${t.verification ? `${t.verification.passed ? "PASSED" : "NOT PASSED"}, ${t.verification.requiredCount} required check(s), ${t.verification.findings.length} finding(s) (${t.verification.at})` : "none recorded"}`,
     `  revisions: ${t.revisionLog?.length ?? 0} cycle(s), ${t.feedbackCycles ?? 0} developer feedback, ${t.retries} automatic repair`,
+    ...(o?.conflicts?.length ? [`  conflicts: ${o.conflicts.map((c) => `${c.via ?? "approved"} ${c.kind} in ${c.files.join(", ")}`).join("; ")}`] : []),
     `  agents:    ${o?.agentsRecorded && o.agents ? o.agents.map((a) => `${a.role} x${a.count}${a.tokens ? ` (${a.tokens.toLocaleString("en-US")} tokens)` : ""}`).join(", ") || "none" : "not recorded (the live monitor view was gone before this task was saved)"}`,
     `  tokens:    ${o?.tokens ? `${(o.tokens.input + o.tokens.output).toLocaleString("en-US")} in+out over ${o.sessions ?? "?"} session(s)` : "not recorded"}`,
     `  files:     ${dir}`,

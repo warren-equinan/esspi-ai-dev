@@ -120,9 +120,47 @@ export interface Task {
   jira?: string[];
   /** The related-history context written for the agents at start (Beta.10): where it is, how big, how long it took. Reference data only. */
   historyContext?: { at: string; ok: boolean; file?: string; records: number; chars: number; ms: number; target?: string; note?: string };
+  /** What a read-only merge simulation said about merging the target into this branch, for ONE (branch head, target) pair. Cached so the monitor simulates each pair once, not every poll. */
+  mergeCheck?: MergeCheck;
+  /** The one conflict-resolution job for this task's current (branch head, target) pair (Beta.11). Bookkeeping, not a workflow stage: it reuses the existing conflict, revision and verification flow. */
+  conflictJob?: ConflictJob;
+  /** Settled or superseded conflict jobs, newest last (bounded). Resolved ones are also written to outcome.json for the history. */
+  conflictLog?: ConflictRecord[];
   /** Blueprint's /complete for this task (Beta.8): authorized by PR Creation Approval, run once, validated by the engine before anything is pushed. Absent on tasks started under the older order (completion came before the report). */
   completion?: CompletionRecord;
 }
+
+export interface MergeCheck { targetSha: string; headSha: string; status: "clean" | "reconciled" | "conflict" | "unknown"; files?: string[]; why?: string; at: string; kind?: "minor" | "substantive"; reasons?: string[] }
+
+export const JOB_STATES = ["queued", "running", "needs-approval", "proposed", "resolved", "published", "failed", "superseded"] as const;
+export type JobState = (typeof JOB_STATES)[number];
+
+/**
+ * ONE job per (task, branch head, target SHA): the key is that triple, so repeated polling, a manual sync and a second coordinator all arrive at the same record and nothing
+ * is created twice. A new head or target supersedes it. The lease says who is working on it; a lease is a claim with a fencing token, never proof that nobody else is working.
+ */
+export interface ConflictJob {
+  key: string;
+  targetSha: string; headSha: string; files: string[];
+  kind: "minor" | "substantive"; reasons: string[];            // the engine's deterministic classification (path, scope and size rules)
+  state: JobState;
+  attempts: number;
+  createdAt: string; updatedAt: string;
+  lease?: { token: string; mode: "interactive" | "headless"; pid?: number; pidStart?: string; at: string; heartbeatAt: string; expiresAt: string };
+  origState?: TaskState;                                        // the task state the job started from (restored if the job is given up before anything was committed)
+  startHead?: string;                                           // the branch head when the engine started the merge: only a merge that provably started here is ever aborted by ESSPI
+  merging?: boolean;                                            // the engine started a merge that is not committed yet
+  prMeta?: { title: string; bodyFile: string };                 // the report title/body of the work being updated, so a new report can be prepared without asking the model
+  via?: "auto" | "approved"; newHead?: string; resolvedAt?: string;
+  failure?: { at: string; reason: string };
+  runs?: Array<{ role: string; at: string; ms: number; ok: boolean; costUsd?: number }>;
+  dispatchedAt?: string;
+  comment?: { postedAt: string; pr: number };                   // the one PR comment for this job (never posted twice)
+  commentClaim?: string; commentTries?: number;                  // a process that is posting it right now (so two never do), and how many times posting failed
+  published?: { at: string; head: string };
+}
+
+export interface ConflictRecord { at: string; key: string; state: JobState; kind: "minor" | "substantive"; via?: "auto" | "approved"; files: string[]; targetSha: string; headSha: string; newHead?: string; note?: string }
 
 /**
  * The record of Blueprint's /complete. `claimed` is created atomically by the developer's PR Creation Approval (so two sessions cannot both start it); the lease says which
@@ -174,7 +212,7 @@ export interface PlanPreview {
 }
 
 export interface PreviewFeedback { approvalId: string; text: string; reportHash: string; codeId: string; at: string; routed?: "minor" | "substantive" | "material" }
-export interface AutoRevision { kind: "feedback" | "routine"; baseCodeId: string; at: string; approvalId?: string }
+export interface AutoRevision { kind: "feedback" | "routine" | "conflict"; baseCodeId: string; at: string; approvalId?: string }
 export interface RevisionEntry {
   n: number; at: string; source: "feedback" | "routine" | "revisions" | "conflict"; class: "minor" | "routine" | "substantive" | "conflict";
   feedback?: string; baseCodeId: string; codeId: string; files: string[]; lines: number;
@@ -237,7 +275,15 @@ export interface State {
   tasks: Record<string, Task>;
   approvals: Approval[];
   authorizations?: Authorization[];
-  monitor: { lastTickAt?: string; nextTickAfter?: string; failures: number; targets: Record<string, string>; watcher?: WatcherRecord };
+  monitor: {
+    lastTickAt?: string; nextTickAfter?: string; failures: number; targets: Record<string, string>; watcher?: WatcherRecord;
+    /** GitHub (gh) health, separate from git fetch: consecutive failures and when the next scheduled attempt is allowed. Absent = healthy. */
+    gh?: { failures: number; kind: string; lastError: string; nextAfter: string; since: string };
+    /** Keys of events already announced (a merge seen by a team, a conflict found), kept across restarts so nothing is announced twice. Bounded. */
+    seen?: string[];
+    /** Real request counts since `since` (git fetches, `gh pr view` calls, PR reads reused instead of requested again, scheduled checks that were not due). */
+    calls?: { fetch: number; prView: number; prReused: number; prNotDue: number; since: string };
+  };
   notifications?: Notification[];
   setup?: SetupLanding;
 }
@@ -246,7 +292,8 @@ export interface WatcherRecord { pid: number; pidStart?: string; startedAt: stri
 
 export interface Config {
   maxRepairAttempts: number;
-  pollIntervalSeconds: number;
+  pollIntervalSeconds: number; // how often the target branch is fetched (git fetch). Default 15, minimum 5
+  prPollSeconds: number; // how often each tracked PR is read from GitHub (gh pr view). Default 15, minimum 5; also read at once when the target moves
   previewPortStart: number;
   protectedBranches: string[];
   mergeStrategy: "merge";
@@ -265,11 +312,23 @@ export interface Config {
   minorChange: { maxFiles: number; maxLines: number; totalFiles: number; totalLines: number; excludePatterns: string[] };
   /** Related-task history handed to the Code Scout and Planning agents at start (Beta.10). Best effort; never blocks a task. */
   history: { enabled: boolean; maxRecords: number; maxChars: number; maxCandidates: number };
+  /** Proactive conflict handling (Beta.11). */
+  conflicts: ConflictConfig;
+}
+
+export interface ConflictConfig {
+  detect: boolean;                                    // simulate the merge for every active team when the target moves (read only, no tokens)
+  dispatch: "queue" | "headless";                     // queue: announced to the session at its next prompt (default). headless: ESSPI starts a bounded `claude -p` worker when the team is idle
+  autoMinor: boolean;                                 // the developer's explicit authorization: an engine-classified MINOR conflict may be resolved without Revision Approval (always re-verified, never published without PR Creation Approval)
+  syncOpenPrs: "conflicts" | "always" | "never";      // teams whose PR is already open: act on conflicts only (default), also merge clean target updates, or only notify
+  comment: boolean;                                   // post one short comment on the PR after an authorized update that resolved a conflict
+  headless: { maxBudgetUsd: number; timeoutMinutes: number; quietSeconds: number; allowedTools: string[]; model?: string };
 }
 
 export const DEFAULT_CONFIG: Config = {
   maxRepairAttempts: 2,
-  pollIntervalSeconds: 60,
+  pollIntervalSeconds: 15,
+  prPollSeconds: 15,
   previewPortStart: 3001,
   protectedBranches: ["main", "master", "develop", "release"],
   mergeStrategy: "merge",
@@ -289,6 +348,7 @@ export const DEFAULT_CONFIG: Config = {
   // These are only UPPER bounds: scope, security, dependency, spec and verification checks always apply as well.
   minorChange: { maxFiles: 5, maxLines: 150, totalFiles: 10, totalLines: 300, excludePatterns: [] },
   history: { enabled: true, maxRecords: 6, maxChars: 4000, maxCandidates: 24 },
+  conflicts: { detect: true, dispatch: "queue", autoMinor: false, syncOpenPrs: "conflicts", comment: true, headless: { maxBudgetUsd: 2, timeoutMinutes: 20, quietSeconds: 120, allowedTools: ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash"] } },
 };
 
 export const teamKey = (n: string | number): string => String(n).replace(/^team/i, "");

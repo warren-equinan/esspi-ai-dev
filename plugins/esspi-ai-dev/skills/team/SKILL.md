@@ -74,7 +74,7 @@ approval" or "QA approval".
       `approve revisions`, `revise revisions "..."`, or `reject revisions`. **STOP and wait.** After approval, have the development agent apply ONLY approved items, commit
       locally, `esspi advance team<N> VERIFYING`, and verify again. When the retries are exhausted the task FAILS: report and stop.
 13. The routine repair and the revision loop both end in a fresh verification of the whole change. Never skip it.
-14. **Conflicts.** If `esspi sync` (or the monitor) reports a conflict, write a short resolution proposal and run `esspi conflict-propose team<N> <file>`. The developer decides
+14. **Conflicts.** The monitor already queued ONE conflict job for this branch and target (`esspi conflict-job status team<N>`; the SessionStart hint names it). At a safe checkpoint run `esspi conflict-job begin team<N>`: if the developer authorized automatic minor resolution (`conflicts.autoMinor`) and the conflict is minor, ESSPI starts the merge itself; edit only the conflicted files it lists, keep both sides, then run `esspi conflict-job finish team<N> --token <token>` (ESSPI checks and commits it, and the task goes to verification; if it is rejected, follow the proposal below). If `begin` says to propose, or `esspi sync` (or the monitor) reports a conflict you cannot resolve that way, write a short resolution proposal and run `esspi conflict-propose team<N> <file>`. The developer decides
     it as a **revision**: `approve revisions` (the older `approve conflicts` still works). **STOP and wait.** After approval apply only that resolution, commit, run
     `esspi sync-complete team<N>`, then verify again (step 12). A clean, conflict-free sync never needs a decision.
 

@@ -257,6 +257,7 @@ function gitVerdict(args: string[], c: ShellCtx, bound: Task | null, own: (p: st
       if (nonFlags(rest).length >= 2 || rest.includes("--unset") || rest.includes("--add") || rest.includes("--replace-all")) return "Changing git configuration (aliases, hooks, credentials, remotes, global settings) needs developer approval.";
     }
   }
+  if (bound?.conflictJob?.merging && ["commit", "merge", "reset", "revert", "cherry-pick", "am", "stash", "restore"].includes(sub)) return "ESSPI started this merge and commits it itself, after it has checked the resolution ('esspi conflict-job finish'). Edit the conflicted files only; do not run git commit, merge, reset or stash.";
   if (sub === "merge" && !c.syncing) return "Merging is done by 'esspi sync' (or, after 'approve conflicts', inside the task worktree).";
   if (all.some((a) => /^--(git-dir|work-tree)(=|$)/.test(a)) && bound) return "Redirecting git to another repository or work tree is not allowed.";
   return null;

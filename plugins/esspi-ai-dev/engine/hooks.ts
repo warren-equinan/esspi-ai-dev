@@ -6,12 +6,14 @@ import { recordDecision } from "./approval.ts";
 import { recordAuthorization, recordTaskPreviewAuth, ttlMinutes } from "./authorize.ts";
 import { describePending } from "./coordinator.ts";
 import { resolveRepo } from "./paths.ts";
+import { markHook } from "./conflictlease.ts";
 import { Store } from "./state.ts";
 import { tick } from "./monitor.ts";
 import { ensureWatcher } from "./watcher.ts";
 import { formatNotes, markDelivered, notify, unseenFor } from "./notify.ts";
 import { isInside } from "./paths.ts";
 import { isTerminal } from "./workflow.ts";
+import { jobLine } from "./conflictjob.ts";
 import type { ApprovalType, Decision } from "./types.ts";
 import { existsSync } from "node:fs";
 
@@ -93,8 +95,20 @@ export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: 
   }
 }
 
+/** One line for a team's open conflict job: what it is and what to do (queue mode: the session takes it up at its checkpoint). */
+function jobHint(task: import("./types.ts").Task): string {
+  const j = task.conflictJob;
+  if (!j || ["resolved", "published", "superseded", "failed"].includes(j.state)) return "";
+  const line = jobLine(task);
+  return line ? ` — ${line}${j.state === "queued" || j.state === "needs-approval" ? `; at a safe checkpoint run: esspi conflict-job begin team${task.team}` : ""}` : "";
+}
+
 /** SessionStart: lazily reconcile with GitHub and tell the session what is waiting. */
 export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
+  if (process.env.ESSPI_JOB_TOKEN) {
+    try { markHook(new Store(resolveRepo(input.cwd ?? process.cwd())).ctx.stateDir, process.env.ESSPI_JOB_TOKEN, "session"); } catch { /* no repository: nothing to prove */ }
+    return {};
+  }
   let store: Store;
   try {
     store = new Store(resolveRepo(input.cwd ?? process.cwd()));
@@ -110,7 +124,7 @@ export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
     for (const task of Object.values(store.read().tasks)) {
       if (isTerminal(task.state)) continue;
       const p = describePending(task);
-      lines.push(`team ${task.team} [${task.state}] ${task.title}${p ? ` — ${p.what}` : ""}${task.sync.state === "STALE" ? " — target branch moved (sync stale)" : ""}${task.state === "COMPLETING" ? ` — Blueprint's /complete is authorized and in progress (or interrupted): run 'esspi complete-status team${task.team}', then 'esspi complete-begin team${task.team}'; never start /complete without it` : ""}`);
+      lines.push(`team ${task.team} [${task.state}] ${task.title}${p ? ` — ${p.what}` : ""}${task.sync.state === "STALE" ? " — target branch moved (sync stale)" : ""}${jobHint(task)}${task.state === "COMPLETING" ? ` — Blueprint's /complete is authorized and in progress (or interrupted): run 'esspi complete-status team${task.team}', then 'esspi complete-begin team${task.team}'; never start /complete without it` : ""}`);
     }
     if (lines.length) { const st = ensureWatcher(store); lines.push(st.line); }
     const amb = ambient(input.cwd ?? process.cwd()).additionalContext;
@@ -126,6 +140,7 @@ export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
  * has not seen (a merged PR, an automatic sync, a conflict). A session in a team's worktree hears about its own team; the developer's own checkout hears about all.
  */
 export function ambient(cwd: string): PromptHookResult {
+  if (process.env.ESSPI_JOB_TOKEN) return {};
   try {
     const store = new Store(resolveRepo(cwd));
     if (!existsSync(store.stateFile)) return {};

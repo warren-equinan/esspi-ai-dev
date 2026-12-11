@@ -11,11 +11,12 @@ import { fileURLToPath } from "node:url";
 import { sleepSync } from "./fsx.ts";
 import { procInfo } from "./preview.ts";
 import type { Store } from "./state.ts";
-import { tick } from "./monitor.ts";
+import { intervals, tick } from "./monitor.ts";
+import { dispatchHeadless } from "./conflictrun.ts";
 import { isTerminal } from "./workflow.ts";
 import { now } from "./util.ts";
 
-const intervalMs = (store: Store): number => Number(process.env.ESSPI_WATCH_INTERVAL_MS) || Math.max(store.config().pollIntervalSeconds, 15) * 1000;
+const intervalMs = (store: Store): number => intervals(store.config()).fetchMs;      // 15 s by default (pollIntervalSeconds, minimum 5); ESSPI_WATCH_INTERVAL_MS overrides it for tests
 const activeTasks = (store: Store) => Object.values(store.read().tasks).filter((t) => !isTerminal(t.state));
 const disabledWhy = (store: Store): string | null =>
   process.env.ESSPI_NO_WATCHER === "1" ? "disabled by ESSPI_NO_WATCHER=1" : !store.config().monitorWatcher ? "disabled in the ESSPI config (monitorWatcher=false)" : null;
@@ -37,7 +38,9 @@ export function monitorStatus(store: Store): MonitorStatus {
   const sameProc = p.alive && (!w.pidStart || !p.start || p.start === w.pidStart);      // a reused pid is not our watcher
   if (!sameProc || age > Math.max(w.intervalSeconds * 3, 120)) return { active: false, why: "stopped", line: `Monitoring: INACTIVE (the background watcher stopped ${age}s ago). It restarts on the next esspi command or Claude session here, or run: esspi monitor start. ${lazy}` };
   const off2 = s.monitor.failures > 0 ? ` GitHub is currently unreachable (${s.monitor.failures} failed poll(s)); status is stale/unknown until it recovers.` : "";
-  return { active: true, line: `Monitoring: ACTIVE (background watcher pid ${w.pid}, last heartbeat ${age}s ago, polling every ${w.intervalSeconds}s).${off2}` };
+  const gh = s.monitor.gh ? ` GitHub requests are backing off after ${s.monitor.gh.failures} ${s.monitor.gh.kind} failure(s) (next try ${s.monitor.gh.nextAfter}); PR status is stale/unknown until then.` : "";
+  const iv = intervals(store.config());
+  return { active: true, line: `Monitoring: ACTIVE (background watcher pid ${w.pid}, last heartbeat ${age}s ago, target fetched every ${w.intervalSeconds}s, PRs read every ${Math.round(iv.prMs / 1000)}s and at once when the target moves).${off2}${gh}` };
 }
 
 /** Start the watcher when it should be running and is not. Never throws: monitoring trouble must not break a command. */
@@ -78,14 +81,17 @@ export function runWatcher(store: Store): number {
   const maxMs = (Number(process.env.ESSPI_WATCH_MAX_MINUTES) || 12 * 60) * 60_000;
   const t0 = Date.now(); let idle = 0;
   for (;;) {
-    try { tick(store, { force: true }); } catch (e) { store.event("watcher-error", { err: String((e as Error).message).slice(0, 200) }); }
+    const cycleStart = Date.now();                                                           // the interval is start-to-start: a slow cycle (network) must not stretch it
+    try { tick(store, { force: true, scheduled: true }); } catch (e) { store.event("watcher-error", { err: String((e as Error).message).slice(0, 200) }); }
+    try { for (const line of dispatchHeadless(store)) store.event("watcher-dispatch", { line: line.slice(0, 200) }); } catch (e) { store.event("watcher-error", { err: String((e as Error).message).slice(0, 200) }); }
     const w = store.read().monitor.watcher;
     if (!w || w.pid !== process.pid || w.stoppedAt) break;                                    // replaced or asked to stop
     idle = activeTasks(store).length ? 0 : idle + 1;
     if (idle >= 2 || Date.now() - t0 > maxMs || !existsSync(store.stateFile)) break;
     store.mutate((s) => { if (s.monitor.watcher?.pid === process.pid) s.monitor.watcher.heartbeatAt = now(); });
-    for (let waited = 0; waited < every; waited += 500) {
-      sleepSync(Math.min(500, every - waited));
+    const next = Math.max(cycleStart + every, Date.now() + 1000);                            // never sooner than 1 s after a cycle that overran
+    while (Date.now() < next) {
+      sleepSync(Math.min(500, next - Date.now()));
       const cur = store.read().monitor.watcher;
       if (!cur || cur.pid !== process.pid || cur.stoppedAt) break;
     }

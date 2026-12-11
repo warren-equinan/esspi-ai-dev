@@ -42,6 +42,11 @@ export function baselineFiles(task: Task, store: Store, tree: string): Set<strin
 export function writeProblem(task: Task, store: Store, rel: string): string | null {
   const base = task.autoRevision?.baseCodeId;
   if (!base) return null;
+  if (task.autoRevision?.kind === "conflict") {                                   // an engine-started conflict resolution: the conflicted files, and only those (their paths were judged when the conflict was classified)
+    const p = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+    const files = task.conflictJob?.files ?? [];
+    return files.includes(p) ? null : `${p} is not one of the conflicted files (${files.join(", ") || "none"}); only those may be edited`;
+  }
   return pathProblem(task, store, rel, baselineFiles(task, store, base));
 }
 

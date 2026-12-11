@@ -33,6 +33,8 @@ export interface Outcome {
   planFiles: string[];
   verification?: { passed: boolean; requiredCount: number; findings: number; at: string };
   revisions: { feedbackCycles: number; repairCycles: number; entries: number };
+  /** Merge conflicts that were resolved (Beta.11): which files, whether the developer approved the resolution or the engine's minor rules plus the config allowed it, and the SHAs. */
+  conflicts?: Array<{ at: string; via?: "auto" | "approved"; kind: "minor" | "substantive"; files: string[]; targetSha?: string; newHead?: string }>;
   agents?: Array<{ role: string; count: number; tokens?: number }>;
   tokens?: { input: number; output: number; cacheRead: number; cacheCreate: number; messages: number };
   sessions?: number;
@@ -63,6 +65,7 @@ export function readOutcome(stateDir: string, taskId: string): Outcome | null {
     planFiles: Array.isArray(o.planFiles) ? o.planFiles.filter(okPath).slice(0, 60) : [],
     verification: o.verification && typeof o.verification === "object" ? { passed: o.verification.passed === true, requiredCount: num(o.verification.requiredCount), findings: num(o.verification.findings), at: String(o.verification.at ?? "") } : undefined,
     revisions: { feedbackCycles: num(o.revisions?.feedbackCycles), repairCycles: num(o.revisions?.repairCycles), entries: num(o.revisions?.entries) },
+    conflicts: Array.isArray(o.conflicts) ? o.conflicts.filter((c) => c && typeof c.at === "string").slice(0, 10).map((c) => ({ at: c.at.slice(0, 40), via: c.via === "auto" ? "auto" as const : c.via === "approved" ? "approved" as const : undefined, kind: c.kind === "minor" ? "minor" as const : "substantive" as const, files: Array.isArray(c.files) ? c.files.filter(okPath).slice(0, 12) : [], targetSha: okSha(c.targetSha) ? c.targetSha : undefined, newHead: okSha(c.newHead) ? c.newHead : undefined })) : undefined,
     agents, tokens: o.tokens ? { input: num(o.tokens.input), output: num(o.tokens.output), cacheRead: num(o.tokens.cacheRead), cacheCreate: num(o.tokens.cacheCreate), messages: num(o.tokens.messages) } : undefined,
     sessions: o.sessions === undefined ? undefined : num(o.sessions), agentsRecorded: o.agentsRecorded === true,
   };
@@ -105,6 +108,7 @@ export function buildOutcome(stateDir: string, task: Task, prev: Outcome | null 
     planFiles: (task.plan?.files ?? []).filter(okPath).slice(0, 60),
     verification: v ? { passed: v.passed, requiredCount: v.requiredCount, findings: v.findings.length, at: v.at } : undefined,
     revisions: { feedbackCycles: task.feedbackCycles ?? 0, repairCycles: task.retries, entries: task.revisionLog?.length ?? 0 },
+    conflicts: (task.conflictLog ?? []).filter((c) => c.state === "resolved").slice(-10).map((c) => ({ at: c.at, via: c.via, kind: c.kind, files: c.files.filter(okPath).slice(0, 12), targetSha: okSha(c.targetSha) ? c.targetSha : undefined, newHead: okSha(c.newHead) ? c.newHead : undefined })),
     agents, tokens, sessions, agentsRecorded: recorded,
   };
   return out;

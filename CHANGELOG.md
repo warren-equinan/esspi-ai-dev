@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.0-beta.11 (candidate, NOT released): PR monitoring and proactive conflict resolution
+
+No new agent, workflow stage, approval gate, server or database. Version and README are unchanged until the developer approves the results.
+
+### Monitoring (`engine/monitor.ts`, `engine/watcher.ts`, `engine/provider.ts`)
+- `git fetch` and `gh pr view` both default to **15 s** (`pollIntervalSeconds`, `prPollSeconds`, floor 5 s); the separate 60 s PR poll is removed. One monitor per repository, never overlapping cycles; the Live Workflow Monitor's 2 s refresh is unchanged.
+- One `gh pr view` per PR per cycle (shared across teams), reuse of a read another process just made, an immediate read when the target moves, failed reads retried, GitHub failures classified (rate limit / network / auth) with exponential back-off (cap 15 min) while git monitoring continues, and one notice on loss and one on recovery.
+- Persistent notification dedupe (`monitor.seen`) across monitor restarts and session recovery; request counters in `esspi monitor status`.
+- Fixed: a conflict was erased from a team's sync state on every cycle because the same target was re-marked STALE.
+
+### Conflict jobs (`engine/conflictjob.ts`, `conflictcheck.ts`, `conflictlease.ts`, `conflictrun.ts`)
+- One job per (task, branch head, target SHA); supersede on change; history in `conflictLog` and `outcome.json` (`conflicts`).
+- `conflicts.dispatch`: `queue` (default) or `headless`; `conflicts.autoMinor` (default false); `conflicts.syncOpenPrs`: `conflicts` (default) | `always` | `never`; `conflicts.comment`; `conflicts.headless.{maxBudgetUsd, timeoutMinutes, quietSeconds, allowedTools, model}`; `maxRepairAttempts` bounds retries.
+- Commands: `esspi conflict-job status|begin|finish|fail|abort|run|doctor|dispatch|comment [teamN]`.
+- Publishing is hardened (`REMOTE_DIVERGED`, push skipped when already on the remote, publish lock, one idempotent PR comment).
+
+### Found and fixed during live testing (throwaway repository, Enterprise login)
+- **Guard hooks are proved, not assumed.** Before any job work the headless worker runs a one-call canary (about $0.006); the session-start and guard hooks each leave evidence for the canary's token (`jobhooks/`). No evidence: nothing is started, the job goes to the developer (`needs-approval`), one notice, no re-dispatch. After every agent run the worker also requires that the guard ran during it. `esspi conflict-job doctor --live [teamN]` runs the canary on demand.
+- The worker passes `--plugin-dir` (this plugin's own folder), so engine, guard hooks, agents and the `esspi` command always match the coordinator that started it.
+- The watcher's interval is now start-to-start (it was measured from the end of a cycle, so a 15 s setting behaved like about 20 s); a PR's "last read" time is the time it was read (a slow cycle made every second read look not due: reads drifted to 30 s); a network or login failure stops the cycle's remaining PR requests.
+- When a headless worker dies, the leftovers of its process group (an orphaned agent run) are stopped before the merge is aborted; stale evidence files are swept after a day.
+- Plugin icon added (`.claude-plugin/icon.png`).
+
+### Known validation limitation (not a Claude Code compatibility problem)
+`claude plugin validate plugins/esspi-ai-dev --strict` exits 1 because of one warning: `bin: claude.ai refuses a plugin with files in its bin/ folder, though Claude Code loads it`. It concerns only publishing to the claude.ai plugin directory; Claude Code loads the plugin and its `esspi` command normally (verified live). The directory profile also reports a missing LICENSE, which is a licensing and ownership decision that has not been made. `bin/esspi` and the CLI architecture are intentionally unchanged; the marketplace manifest, skills and agents validate cleanly.
+
+### Tests
+- `tests/conflict-polling.test.ts` (10), `tests/conflict-jobs.test.ts` (17), `tests/conflict-headless.test.ts` (11, against the stub `tests/fake-claude-conflict.mjs`: no model, no tokens).
+
 ## 0.1.0-beta.10: private Beta (task history and context retrieval)
 
 Agents now start a task knowing what was already built here. No new agent, workflow stage, approval gate, server or database: the Main Coordinator retrieves it deterministically (no model call, no extra network) and hands it to the existing Code Scout and Planning agents.

@@ -49,7 +49,7 @@ export class Store {
   config(): Config {
     const c = readJson<Partial<Config> & { sandbox?: unknown }>(this.configFile, {});
     delete c.sandbox;                                                                 // legacy Beta.1 key: ESSPI no longer manages a sandbox; ignored
-    return { ...DEFAULT_CONFIG, ...c, workspaceManager: { ...DEFAULT_CONFIG.workspaceManager, ...(c.workspaceManager ?? {}) }, minorChange: { ...DEFAULT_CONFIG.minorChange, ...(c.minorChange ?? {}) }, history: { ...DEFAULT_CONFIG.history, ...(c.history ?? {}) } };
+    return { ...DEFAULT_CONFIG, ...c, workspaceManager: { ...DEFAULT_CONFIG.workspaceManager, ...(c.workspaceManager ?? {}) }, minorChange: { ...DEFAULT_CONFIG.minorChange, ...(c.minorChange ?? {}) }, history: { ...DEFAULT_CONFIG.history, ...(c.history ?? {}) }, conflicts: { ...DEFAULT_CONFIG.conflicts, ...(c.conflicts ?? {}), headless: { ...DEFAULT_CONFIG.conflicts.headless, ...(c.conflicts?.headless ?? {}) } } };
   }
 
   event(kind: string, data: Record<string, unknown> = {}): void {

@@ -8,7 +8,9 @@ import type { PrRecord } from "./types.ts";
 import { redact, run } from "./util.ts";
 
 export interface RepoRef { host: string; owner: string; repo: string }
-export interface ProviderResult<T = Record<string, never>> { ok: boolean; detail: string; data?: T }
+/** Why a GitHub request failed, so the monitor can back off the right way: a rate limit waits longer than a network blip, and neither is ever reported as "clean". */
+export type FailureKind = "rate-limit" | "network" | "auth" | "error";
+export interface ProviderResult<T = Record<string, never>> { ok: boolean; detail: string; data?: T; kind?: FailureKind }
 
 export interface Provider {
   id: "github";
@@ -19,6 +21,17 @@ export interface Provider {
   getPr(ref: RepoRef, number: number): ProviderResult<PrRecord>;
   findPrByBranch(ref: RepoRef, branch: string): ProviderResult<PrRecord | null>;
   createPr(ref: RepoRef, args: { head: string; base: string; title: string; body: string }): ProviderResult<{ number: number; url: string }>;
+  /** Post ONE comment on an existing PR, identified by a hidden marker: when a comment with the marker is already there nothing is posted (idempotent across retries and recovery). */
+  commentPr?(ref: RepoRef, number: number, body: string, marker: string): ProviderResult<{ posted: boolean }>;
+}
+
+/** Classify the text of a failed `gh` call. Pure. */
+export function classifyGhFailure(text: string, timedOut = false): FailureKind {
+  if (timedOut) return "network";
+  if (/rate limit|secondary rate|abuse detection|HTTP 429|retry[- ]after/i.test(text)) return "rate-limit";
+  if (/HTTP 40[13]|bad credentials|authentication|auth login|requires authentication|not logged in/i.test(text)) return /rate limit/i.test(text) ? "rate-limit" : "auth";
+  if (/could not resolve host|no such host|connection (refused|reset|timed out)|timed? ?out|network is unreachable|temporary failure|dial tcp|\bEOF\b|TLS|HTTP 5\d\d|bad gateway|service unavailable|gateway time-?out/i.test(text)) return "network";
+  return "error";
 }
 
 /** Parse https, ssh (scp-like) and ssh:// remote URLs. Credentials are discarded. */
@@ -105,7 +118,7 @@ export const github: Provider = {
   },
   getPr(ref, number) {
     const r = run(ghBin(), ["pr", "view", String(number), "--repo", slug(ref), "--json", PR_FIELDS], { timeoutMs: 30_000 });
-    if (r.code !== 0) return { ok: false, detail: `PR status unknown: ${r.err.trim().split("\n")[0] ?? "gh failed"}` };
+    if (r.code !== 0) return { ok: false, kind: classifyGhFailure(r.err, r.timedOut), detail: `PR status unknown: ${r.err.trim().split("\n")[0] ?? "gh failed"}` };
     try {
       return { ok: true, detail: "ok", data: normalizePr(JSON.parse(r.out) as Record<string, unknown>) };
     } catch {
@@ -114,7 +127,7 @@ export const github: Provider = {
   },
   findPrByBranch(ref, branch) {
     const r = run(ghBin(), ["pr", "list", "--repo", slug(ref), "--head", branch, "--state", "all", "--json", PR_FIELDS, "--limit", "1"], { timeoutMs: 30_000 });
-    if (r.code !== 0) return { ok: false, detail: `PR lookup failed: ${r.err.trim().split("\n")[0] ?? "gh failed"}` };
+    if (r.code !== 0) return { ok: false, kind: classifyGhFailure(r.err, r.timedOut), detail: `PR lookup failed: ${r.err.trim().split("\n")[0] ?? "gh failed"}` };
     try {
       const arr = JSON.parse(r.out) as Array<Record<string, unknown>>;
       return { ok: true, detail: "ok", data: arr[0] ? normalizePr(arr[0]) : null };
@@ -128,6 +141,17 @@ export const github: Provider = {
     const url = /https?:\/\/\S+\/pull\/(\d+)/.exec(r.out);
     if (!url) return { ok: false, detail: "PR may have been created but its URL could not be read; check GitHub before retrying." };
     return { ok: true, detail: "created", data: { number: Number(url[1]), url: url[0] } };
+  },
+  commentPr(ref, number, body, marker) {
+    const l = run(ghBin(), ["pr", "view", String(number), "--repo", slug(ref), "--json", "comments"], { timeoutMs: 30_000 });
+    if (l.code !== 0) return { ok: false, kind: classifyGhFailure(l.err, l.timedOut), detail: `PR comments unreadable: ${l.err.trim().split("\n")[0] ?? "gh failed"}` };
+    try {
+      const j = JSON.parse(l.out) as { comments?: Array<{ body?: string }> };
+      if ((j.comments ?? []).some((c) => String(c.body ?? "").includes(marker))) return { ok: true, detail: "already posted", data: { posted: false } };
+    } catch { return { ok: false, kind: "error", detail: "PR comments unreadable: unparsable gh output" }; }
+    const r = run(ghBin(), ["pr", "comment", String(number), "--repo", slug(ref), "--body", `${body}\n\n${marker}`], { timeoutMs: 30_000 });
+    if (r.code !== 0) return { ok: false, kind: classifyGhFailure(r.err, r.timedOut), detail: `PR comment failed: ${r.err.trim().split("\n")[0] ?? "gh failed"}` };
+    return { ok: true, detail: "posted", data: { posted: true } };
   },
 };
 

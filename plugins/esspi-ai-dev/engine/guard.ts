@@ -6,6 +6,7 @@
 import { existsSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { writeProblem } from "./minor.ts";
+import { exclusiveDeny, markHook } from "./conflictlease.ts";
 import { CorruptStateError } from "./fsx.ts";
 import { isInside, realish, resolveRepo } from "./paths.ts";
 import { expandHome, globRoot, isCredentialPath, searchReaches, credentialPaths, userClaudeSettings } from "./protect.ts";
@@ -99,6 +100,13 @@ export function decide(input: HookInput): Verdict {
   const { store, state } = loaded;
   const ctx = store.ctx;
   const session = taskForCwd(state, cwd);
+  if (process.env.ESSPI_JOB_TOKEN) markHook(ctx.stateDir, process.env.ESSPI_JOB_TOKEN, "guard");   // evidence for the headless worker's parent that this hook ran
+
+  // While a headless conflict worker holds a worktree, nobody else edits it, runs commands in it or starts agents in it (the worker carries the lease token in its environment).
+  if (session && (FILE_TOOLS.includes(tool) || tool === "Bash" || tool === "Agent" || tool === "Task")) {
+    const lock = exclusiveDeny(session);
+    if (lock && !(tool === "Bash" && /^\s*esspi\s/.test(String(ti.command ?? "")))) return deny(lock);
+  }
 
   // ---- sub-agent start gating ----
   if (tool === "Agent" || tool === "Task") {

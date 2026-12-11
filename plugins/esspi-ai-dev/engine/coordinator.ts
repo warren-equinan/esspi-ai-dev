@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { genuineDecision, isApproved, releaseSlot } from "./approval.ts";
 import { budgetLeft, evaluateCycle, isRoutineFailure } from "./minor.ts";
-import { ensureDir, atomicWrite } from "./fsx.ts";
+import { ensureDir, atomicWrite, tryLock } from "./fsx.ts";
 import {
   changedFiles, codeIdentity, createWorktree, diffStat, excludeLocally, fetchRemote, forbiddenCommitted, git, gitOk, hasConflictMarkers,
   headSha, isAncestor, isClean, prHash, remoteUrlRaw, remotes, revParse, treeDiff, uncoveredFiles,
@@ -27,6 +27,9 @@ import { removeView } from "./livemon.ts";
 import { writeOutcome } from "./outcome.ts";
 import { writeHistoryContext } from "./history.ts";
 import { jiraKeys, okJira } from "./historytext.ts";
+import { classifyConflict } from "./conflictcheck.ts";
+import { ensureJob, markResolvedByApproval, postPendingComments, supersedeJob } from "./conflictjob.ts";
+import { jobKey } from "./conflictlease.ts";
 
 // ---- provider injection (tests use a fake; production uses the registry) -------------------------------
 let providerOverride: Provider | null = null;
@@ -657,6 +660,14 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
 export interface PublishResult { pr: { number: number; url: string }; created: boolean }
 
 export function publish(store: Store, teamArg: string): PublishResult {
+  const id = lookup(store, store.read(), teamArg).id;
+  // One publish at a time per task: a second process (a retry after an interruption, a second session) finds the lock held and stops instead of pushing or commenting twice.
+  const r = tryLock(store.lockPath(`publish-${id}`), () => publishInner(store, teamArg), { leaseMs: 120_000 });
+  if (!r) throw new EsspiError("PUBLISH_BUSY", "Another process is publishing this task right now. Nothing was pushed twice; check 'esspi status' in a moment.");
+  return r;
+}
+
+function publishInner(store: Store, teamArg: string): PublishResult {
   const s0 = store.read();
   const t0 = lookup(store, s0, teamArg);
   const meta = s0.repo;
@@ -714,8 +725,15 @@ export function publish(store: Store, teamArg: string): PublishResult {
   if (store.config().protectedBranches.includes(bare) || `${meta.remote}/${bare}` === task.targetRef) {
     throw new EsspiError("PROTECTED", `Refusing to push to protected/target branch ${bare}.`);
   }
-  const push = git(task.worktree, ["push", "--set-upstream", meta.remote, `${bare}:${bare}`], 120_000); // never --force
-  if (push.code !== 0) throw new EsspiError("PUSH_FAILED", `Push failed (nothing was force-pushed): ${redact(push.err.trim())}. Fix the cause and run publish again.`);
+  // The remote branch was fetched a moment ago. If somebody else pushed to it, that is not ours to overwrite or to guess about; if it already IS this head, there is nothing to push.
+  const remoteTip = revParse(store.ctx.repoRoot, `${meta.remote}/${bare}`);
+  if (remoteTip && remoteTip !== head && !isAncestor(task.worktree, remoteTip, head)) {
+    throw new EsspiError("REMOTE_DIVERGED", `${meta.remote}/${bare} (${shortHash(remoteTip)}) holds commits that this branch (${shortHash(head)}) does not contain: someone else pushed to it. Nothing was pushed and nothing was forced. Look at those commits first (git log ${head.slice(0, 8)}..${remoteTip.slice(0, 8)}); ESSPI will not overwrite them.`);
+  }
+  if (remoteTip !== head) {
+    const push = git(task.worktree, ["push", "--set-upstream", meta.remote, `${bare}:${bare}`], 120_000); // never --force
+    if (push.code !== 0) throw new EsspiError("PUSH_FAILED", `Push failed (nothing was force-pushed): ${redact(push.err.trim())}. Fix the cause and run publish again.`);
+  } else store.event("publish-push-skipped", { task: task.id, head: shortHash(head) });                 // the exact commit is already on the remote branch
 
   let pr = task.pr?.number ? { number: task.pr.number, url: task.pr.url ?? "" } : null;
   let created = false;
@@ -733,10 +751,12 @@ export function publish(store: Store, teamArg: string): PublishResult {
   store.mutate((s) => {
     const t = s.tasks[task.id]!;
     t.pr = { ...(t.pr ?? {}), number: pr!.number, url: pr!.url, state: "OPEN", headSha: head, lastCheckedAt: now() };
+    if (t.conflictJob?.state === "resolved" && t.conflictJob.newHead && isAncestor(t.worktree, t.conflictJob.newHead, head)) { t.conflictJob.state = "published"; t.conflictJob.published = { at: now(), head }; t.conflictJob.updatedAt = now(); }
     transition(s, t, "PR_CREATED", { store });
     transition(s, t, "WAITING_CI", { store });
     store.event("published", { task: t.id, pr: pr!.number, created });
   });
+  try { postPendingComments(store, provider, ref); } catch { /* the comment is a courtesy; the publish already succeeded */ }
   return { pr: pr!, created };
 }
 
@@ -846,6 +866,8 @@ export function syncTask(store: Store, teamArg: string): SyncOutcome {
   if (plan.status === "unknown") { mark("UNKNOWN", plan.reason, { targetSha }); return { team, result: "UNKNOWN", detail: `Merge simulation unavailable: ${plan.reason}.` }; }
   if (plan.status === "conflict") {
     mark("CONFLICT", `${plan.files.length} conflicted file(s)${plan.why ? ` (${plan.why})` : ""}`, { targetSha, headSha: head, conflictFiles: plan.files });
+    const cls = classifyConflict(store, task, plan.files, head, targetSha);
+    store.mutate((s) => { const t = s.tasks[task.id]!; ensureJob(t, { targetSha, headSha: head, status: "conflict", files: plan.files, why: plan.why, at: now(), kind: cls.kind, reasons: cls.reasons }); });   // the same ONE job the monitor created, or it is created now
     store.event("sync-conflict", { task: task.id, files: plan.files, why: plan.why });
     return { team, result: "CONFLICT", detail: `Conflicts in: ${plan.files.join(", ")}${plan.why && plan.files.length === 1 ? ` (${plan.why})` : ""}. Propose a resolution with 'conflict-propose'; no files were changed.` };
   }
@@ -888,6 +910,8 @@ export function conflictPropose(store: Store, teamArg: string, file: string): { 
       task.revisions = { version: (task.revisions?.version ?? 0) + 1, hash, file: task.conflict.file, codeId: codeIdentity(task.worktree), submittedAt: now(), kind: "conflict" };
       transition(s, task, "WAITING_REVISION_APPROVAL", { store });
     }
+    const job = task.conflictJob;
+    if (job && job.key === jobKey(task.id, head, targetSha) && !["resolved", "published", "superseded"].includes(job.state)) { job.state = "proposed"; job.lease = undefined; job.updatedAt = now(); }   // the decision is the developer's now; nobody works on it meanwhile
     store.event("conflict-proposed", { task: task.id, hash: shortHash(hash), viaRevisions: task.state === "WAITING_REVISION_APPROVAL" });
     return { hash };
   });
@@ -903,6 +927,7 @@ export function syncComplete(store: Store, teamArg: string): SyncOutcome {
     if (!target || target !== task.conflict?.targetSha) {
       task.sync = { ...task.sync, state: "STALE", note: "target moved during resolution; approval no longer applies" };
       task.conflict = undefined;
+      supersedeJob(task, "the target moved after the resolution was approved");
       return { team: task.team, result: "BLOCKED" as const, detail: "The target branch moved after the resolution was approved. Sync again and get a fresh proposal approved." };
     }
     const head = headSha(task.worktree);
@@ -910,6 +935,7 @@ export function syncComplete(store: Store, teamArg: string): SyncOutcome {
     if (!isAncestor(task.worktree, target, head)) throw new EsspiError("NOT_MERGED", `The branch does not yet contain ${task.targetRef}; finish the merge.`);
     if (hasConflictMarkers(task.worktree)) throw new EsspiError("MARKERS", "Conflict markers are still present in the code.");
     task.sync = { state: "VERIFYING", targetSha: target, headSha: head, checkedAt: now(), note: "resolution applied; re-verification required" };
+    markResolvedByApproval(task, head);
     task.report = undefined;
     task.verification = undefined;
     if (task.state === "REVISING" && task.revisions?.kind === "conflict") {

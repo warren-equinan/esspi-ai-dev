@@ -2,6 +2,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  providerOf, repoRef,
   activateQueued, advance, cancel, cleanup, specCheck, specRecover, conflictPropose, pendingKind, requestChanges, connectRepo, describePending, logsFor, openStore, planSubmit, publish, reportPrepare,
   feedbackRoute, readTaskFile, resume, revisionsSubmit, startTeam, stop, syncComplete, syncTask, verifyRecord,
 } from "./coordinator.ts";
@@ -23,6 +24,8 @@ import { checkBaseline } from "./blueprint.ts";
 import { applyLanding, finishSetup, formatLanding, formatSetupPlan, planLanding, planSetup, prepareSetup, recordVerifyException, setupBlockers } from "./setup-landing.ts";
 import { cleanupSetup } from "./setup-cleanup.ts";
 import { historyCommand, resolveTaskRef } from "./history.ts";
+import { abortJob, beginJob, failJob, finishJob, jobLine, jobStatusText, postPendingComments } from "./conflictjob.ts";
+import { dispatchHeadless, hookCanary, preflight, runJob } from "./conflictrun.ts";
 import type { Store } from "./state.ts";
 import "./livemon.ts";                                                                // registers the projection that keeps the live monitor's stage file current after every state change
 import { applyStatusline, disableStatusline, formatStatuslinePlan, planStatusline, setMonitorMode, setupStatusline, statuslineStatus } from "./statusline-setup.ts";
@@ -85,6 +88,7 @@ function statusText(store: Store, scope: string): string {
     if (t.state === "QUEUED") out.push(`\nteam${t.team} is queued: ${t.sync.note ?? "waiting for another team's merge"}`);
     if (t.blockedReason) out.push(`team${t.team} ${t.state}: ${t.blockedReason}`);
     if (t.pr?.lastError) out.push(`team${t.team} GitHub status is UNKNOWN (${t.pr.lastError}); publishing is blocked until it can be verified.`);
+    const jl = jobLine(t); if (jl && !["published", "superseded"].includes(t.conflictJob!.state)) out.push(`team${t.team} ${jl}`);
   }
   for (const t of tasks) if (t.state !== "QUEUED" && !existsSync(t.worktree)) out.push(`\nteam${t.team} WORKTREE MISSING (${t.worktree}). Committed work is safe on ${t.branch}. Run from the main checkout: esspi recover team${t.team} --dry-run`);
   out.push(`\n${monitorStatus(store).line} (last poll: ${s.monitor.lastTickAt ?? "never"})`);
@@ -146,7 +150,7 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs <teamN|task id> | report <teamN|task id> | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-status, complete-record, complete-fail, advance, feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs <teamN|task id> | report <teamN|task id> | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-status, complete-record, complete-fail, advance, feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
@@ -355,7 +359,11 @@ export function main(argv: string[]): number {
         const r = feedbackRoute(store, args[0] ?? "", cls); print(`Team ${teamKey(args[0] ?? "")}: ${r.state}. ${r.detail}`); return 0;
       }
       case "monitor": {
-        if (args[0] === "status") { print(monitorStatus(store).line); return 0; }
+        if (args[0] === "status") {
+          const c = store.read().monitor.calls;
+          print([monitorStatus(store).line, ...(c ? [`Requests since ${c.since}: git fetch ${c.fetch}, gh pr view ${c.prView}; PR reads reused instead of requested again ${c.prReused}; scheduled PR checks that were not due ${c.prNotDue}.`] : [])].join("\n"));
+          return 0;
+        }
         if (args[0] === "start") { print(ensureWatcher(store).line); return 0; }
         if (args[0] === "stop") { print(stopWatcher(store)); return 0; }
         if (args.includes("--daemon")) return runWatcher(store);
@@ -368,6 +376,31 @@ export function main(argv: string[]): number {
       case "conflicts": {
         const tasks = scopeTasks(store, args[0] ?? "all").filter((t) => ["CONFLICT", "WAITING_CONFLICT_APPROVAL", "SYNCING"].includes(t.sync.state));
         print(tasks.map((t) => `team${t.team}: ${t.sync.state} — ${(t.sync.conflictFiles ?? t.conflict?.files ?? []).join(", ")}${describePending(t) ? "\n  " + describePending(t)!.how.join("\n  ") : ""}`).join("\n") || "No conflicts."); return 0;
+      }
+      case "conflict-job": {
+        const sub = args.shift() ?? "status";
+        const token = flag(args, "--token"); const reason = flag(args, "--reason");
+        const team = args[0] ?? "all";
+        if (sub === "status") { print(jobStatusText(store, team)); return 0; }
+        if (sub === "doctor" && args.includes("--live")) {
+          const tm = args.filter((a) => a !== "--live")[0];
+          const t = store.activeTask(store.read(), tm ? teamKey(tm) : Object.values(store.read().tasks).find((x) => !(TERMINAL_STATES as readonly string[]).includes(x.state))?.team ?? "");
+          const c = hookCanary(store, t);
+          print(`${c.ok ? "ok" : "PROBLEM"}: ${c.note}${c.costUsd !== undefined ? ` (cost $${c.costUsd.toFixed(4)})` : ""}`); return c.ok ? 0 : 3;
+        }
+        if (sub === "doctor") { const p = preflight(true); print([`Headless conflict dispatch: ${store.config().conflicts.dispatch === "headless" ? "ON" : "off (queue mode)"}; minor conflicts without Revision Approval (autoMinor): ${store.config().conflicts.autoMinor ? "authorized" : "not authorized"}.`, ...p.info.map((x) => `  ok: ${x}`), ...p.problems.map((x) => `  PROBLEM: ${x}`), p.ok ? "A headless worker can run here." : "A headless worker cannot run until the problems above are fixed; conflicts stay queued for the session."].join("\n")); return p.ok ? 0 : 3; }
+        if (sub === "run") { print(runJob(store, team)); return 0; }
+        if (sub === "dispatch") { print(dispatchHeadless(store).join("\n") || "Nothing to dispatch (headless dispatch is off, or no team is ready)."); return 0; }
+        if (sub === "comment") { const prov = providerOf(store.read().repo); print(prov ? postPendingComments(store, prov, repoRef(store.read().repo!)).join("\n") || "No conflict comment is pending." : "No provider."); return 0; }
+        if (sub === "begin") {
+          const r = beginJob(store, team, { mode: "interactive", token });
+          print(`${r.phase.toUpperCase()}: ${r.message}${r.token ? `\nLease token: ${r.token} (renew by passing it again; it expires 15 minutes after the last use)` : ""}`);
+          return r.phase === "resolve" || r.phase === "propose" ? 0 : 2;
+        }
+        if (sub === "finish") { const r = finishJob(store, team, token ?? ""); print(r.message); return r.ok ? 0 : 2; }
+        if (sub === "fail") { print(failJob(store, team, token ?? null, reason ?? "reported by the session")); return 0; }
+        if (sub === "abort") { print(abortJob(store, team)); return 0; }
+        throw new EsspiError("BAD_ARGS", "esspi conflict-job [status|begin|finish --token T|fail --token T --reason R|abort|run|doctor|dispatch|comment] [teamN]");
       }
       case "request-changes": { const team = args.shift() ?? ""; const t = requestChanges(store, team, args.join(" ")); print(`Team ${t.team}: changes requested; a revision proposal is needed (state ${t.state}). The existing PR is unchanged until a fresh PR update approval.`); return 0; }
       case "cleanup": { const r = cleanup(store, args[0] ?? ""); print(r.detail); return 0; }
