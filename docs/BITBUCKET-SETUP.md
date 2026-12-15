@@ -99,14 +99,19 @@ Bitbucket Cloud limits the authenticated user, roughly 1,000 API requests per ro
 Settings (developer-only `config.json`, `esspi paths` shows where): `rateBudgetPerHour`, `prPollSeconds`, `ciRefreshSeconds`, `pollIntervalSeconds`; `provider` / `providerHosts` to name a company host explicitly, for example `{"providerHosts": {"git.corp.example.com": "bitbucket-cloud"}}` (ESSPI never guesses a host that merely looks like Bitbucket).
 
 ## Installing and updating the plugin from a Bitbucket marketplace
-The plugin's hosting is independent of the Git provider your projects use. When ESSPI AI-Dev itself moves to Bitbucket (after Beta.12 is validated):
+The plugin's hosting is independent of the Git provider your projects use. ESSPI AI-Dev itself is distributed from Bitbucket Cloud (`eye-clinic-practice-env/esspi-ai-dev`, copied from GitHub on 15 December 2026 with all commits and tags unchanged; Beta.12 is `9c970bd`). Install, once per developer (SSH, with your own key registered in Bitbucket Personal settings):
 ```
-claude plugin marketplace add https://bitbucket.org/<workspace>/esspi-ai-dev.git
+claude plugin marketplace add git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git
 claude plugin install esspi-ai-dev@esspi-marketplace
+```
+Update whenever a new version is published:
+```
 claude plugin marketplace update esspi-marketplace
 claude plugin update esspi-ai-dev@esspi-marketplace
 ```
-The GitHub forms stay valid. Claude Code uses your own Git credentials for a private marketplace; whether its background auto-update works for a private Bitbucket marketplace is **not confirmed**, so update manually with the two commands above until verified.
+The HTTPS form `https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git` also works; a private repository then needs a credential helper. A developer who installed from GitHub first runs `claude plugin marketplace remove esspi-marketplace`, because both sources share the marketplace name. Claude Code uses your own Git credentials for a private marketplace. Whether its background auto-update works for a private Bitbucket marketplace is **not confirmed**, so update manually with the two commands above until verified.
+
+**Verified:** SSH install (by the maintainer); HTTPS install, marketplace update and plugin update in an isolated Claude configuration; the full test suite and strict validation on a clean Bitbucket clone. **Not yet observed:** an actual upgrade to a newer version over Bitbucket (the first one will be after Beta.12).
 
 ## Verification status of Beta.12 on Bitbucket Cloud
 Details and the dated record are in `docs/BITBUCKET-LIVE-TEST.md` (results section). Read this before relying on a feature.

@@ -1,12 +1,17 @@
-# Publishing checklist (NOT executed; waits for your explicit approval)
+# Publishing checklist
 
-Nothing has been published, pushed or installed into your real Claude Code config. This is the plan for when you decide to publish to your
-company's private GitHub marketplace.
+The company distribution repository is **Bitbucket Cloud**: `https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev`
+(SSH: `git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git`). On 15 December 2026 the full history (23 commits) and all 10 tags
+(`v0.1.0-beta.1`-`3`, `v0.1.0-beta.6`-`12`) were copied there from `https://github.com/warren-equinan/esspi-ai-dev` without changes; the Beta.12
+release commit is `9c970bddc924b3909f39452bf3967fc03252f9d6` on both. The GitHub repository stays as an identical backup copy.
 
-## Target repository
-`https://github.com/warren-equinan/esspi-ai-dev` (named by you). **Nothing has been created, pushed or contacted.** Note: you earlier described a
-*company-owned* private marketplace; this URL is under a personal account name. Confirm which owner is intended before the first push, because the
-repository name appears in the install commands, the `plugin.json` homepage/repository fields and the README snippets (a one-line change if it moves).
+## Target repositories
+- **Bitbucket (distribution, used by developers):** `eye-clinic-practice-env/esspi-ai-dev`.
+- **GitHub (backup copy):** `warren-equinan/esspi-ai-dev`. The maintainer's working clone keeps `origin` with push URL `x`, so nothing can push to it by accident.
+- **Releasing:** each release is the same commit and tag pushed by the maintainer, by hand, to both remotes (fast-forward only, never force, never commit
+  directly on Bitbucket). The agent guards deny `git push` by design.
+- The repository name appears in the install commands, the `plugin.json` homepage/repository fields (still the GitHub URL; change them with the next version)
+  and the README, so moving again is a small, reviewable change.
 
 ## Preconditions (all must be true before you are asked to approve)
 - [ ] Every phase you care about is implemented and `npm test` passes, and `npm run validate` passes (strict manifest/skill/agent validation + portability, packaging and hygiene checks).
@@ -26,24 +31,34 @@ claude plugin marketplace add "$PWD" && claude plugin install esspi-ai-dev@esspi
 Verified on this machine: that flow adds the marketplace, installs, enables, and the installed copy runs on its own (the plugin folder is self-contained).
 
 ## Publishing steps (each needs your approval when we get there)
-1. Create a **private** repository in the company GitHub organization (you choose owner/name). ESSPI will not create it.
-2. `git init`, review `git status` (the `.gitignore` already excludes secrets, local state, worktrees and benchmark output; `npm run validate` checks that), commit, add the remote, push. (Not done: this folder is not a git repo yet.)
-3. Each developer, once: `claude plugin marketplace add <org>/<repo>` then `claude plugin install esspi-ai-dev@esspi-marketplace`. Private repos use the developer's own
-   GitHub credentials (`gh auth login` or a git credential helper); Claude Code's background auto-update needs a token in the environment
-   (`GITHUB_TOKEN`/`GH_TOKEN`) for private marketplaces; otherwise update manually with `claude plugin update`.
-4. Per repo (optional, so teammates get it automatically): commit the `extraKnownMarketplaces` + `enabledPlugins` snippet from README.md to `.claude/settings.json`.
-   For a company-wide rollout, the same keys can go in managed settings (admin console).
+1. The Bitbucket repository `eye-clinic-practice-env/esspi-ai-dev` exists (created by you; ESSPI never creates repositories). Its visibility is set in Bitbucket
+   Repository settings; make it private when the rollout needs it, and re-check that an anonymous `git ls-remote` over HTTPS then fails.
+2. Release by hand, from a clean clone: review `git status` (the `.gitignore` already excludes secrets, local state, worktrees and benchmark output; `npm run validate`
+   checks that), then push the same commit and tag to **both** remotes. No force pushes, no `--mirror`; example for Bitbucket:
+   `git push bitbucket main && git push bitbucket 'refs/tags/*:refs/tags/*'`. Compare `git ls-remote origin` with `git ls-remote bitbucket` afterwards.
+3. Each developer, once: the install commands in "Distribution on Bitbucket" below. They use the developer's own Git credentials (an SSH key registered
+   in Bitbucket Personal settings, or a credential helper). Update manually with the two update commands.
+4. Per repo (optional, so teammates get it automatically): commit the `extraKnownMarketplaces` + `enabledPlugins` snippet to `.claude/settings.json`, using the
+   Bitbucket source. For a company-wide rollout, the same keys can go in managed settings (admin console). Neither form has been tested for this source.
 5. Rollback: `claude plugin disable`/`uninstall`, or pin a previous version by publishing a patch; state in `~/.esspi-ai-dev/` is separate from the plugin and survives upgrades.
 
-## Hosting the plugin on Bitbucket instead (after Beta.12 is validated; nothing here has been done)
-The plugin's hosting is independent of which Git provider your projects use. To publish the marketplace repository to a private Bitbucket Cloud repository you create yourself:
+## Distribution on Bitbucket (live since 15 December 2026)
+The plugin's hosting is independent of which Git provider your projects use. Developers, once (SSH is the recommended form):
 ```sh
-claude plugin marketplace add https://bitbucket.org/<workspace>/esspi-ai-dev.git     # each developer, once (uses their own Git credentials)
+claude plugin marketplace add git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git
 claude plugin install esspi-ai-dev@esspi-marketplace
-claude plugin marketplace update esspi-marketplace                                     # fetch the new version
+```
+To fetch a new version:
+```sh
+claude plugin marketplace update esspi-marketplace
 claude plugin update esspi-ai-dev@esspi-marketplace
 ```
-The GitHub commands above remain valid for the GitHub-hosted marketplace. Whether Claude Code's **background auto-update** works for a private Bitbucket marketplace is **unconfirmed**; use the two update commands until it is verified. The repository URL appears in the install commands, `plugin.json` (homepage/repository) and the README snippets, so moving is a small, reviewable change. Migrating the ESSPI repository itself needs your explicit approval and is not part of Beta.12.
+The HTTPS form `https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git` works too (a private repository then needs a credential helper). Someone who installed from
+GitHub first runs `claude plugin marketplace remove esspi-marketplace`, because both sources use the same marketplace name.
+
+Verified: SSH install (by the maintainer); HTTPS install, marketplace update and plugin update in an isolated `CLAUDE_CONFIG_DIR`; 492 tests and `npm run validate` on a clean Bitbucket clone;
+refs identical to GitHub. Not confirmed: Claude Code's **background auto-update** for a private Bitbucket marketplace (use the two update commands), and a real upgrade to a newer version
+(the first will be after Beta.12). The `plugin.json` `homepage`/`repository` fields still name GitHub; change them with the next version bump, because users only receive manifest changes when the version changes.
 
 ## Not yet verified live (needs the paid pilot; do not claim these work)
 - `EnterWorktree` from inside the `team` skill, and headless permission behavior for sub-agents. (Verified live on Claude Code 2.1.335 already: plugin load, `esspi` on PATH, guard denial of `git push`, preview survival, metrics session linking with real token totals, marketplace install/update/uninstall.)

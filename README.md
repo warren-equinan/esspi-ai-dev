@@ -80,7 +80,7 @@ The task is marked `COMPLETED` only after the hosting service (GitHub or Bitbuck
 
 ### Prerequisites
 
-- Access to the GitHub marketplace repository and valid Git credentials.
+- Access to the ESSPI AI-Dev marketplace repository on Bitbucket Cloud (`eye-clinic-practice-env/esspi-ai-dev`) and valid Git credentials, preferably an SSH key added under Bitbucket Personal settings, SSH keys. Bitbucket's SSH host is `ssh.bitbucket.org`.
 - Claude Code (tested CLI versions include 2.1.335 and 2.1.340).
 - Node.js 22.18+ and Git 2.38+.
 - For **GitHub** repositories: the authenticated GitHub CLI (`gh`). For **Bitbucket Cloud** repositories: your own Git access (SSH key or credential helper) and a Bitbucket API token in a credential file you create (see "Bitbucket Cloud" below); `gh` is not used.
@@ -93,10 +93,12 @@ GitHub and Bitbucket Cloud are the supported hosting providers in this beta. Bit
 Run in your terminal:
 
 ```bash
-claude plugin marketplace add warren-equinan/esspi-ai-dev
+claude plugin marketplace add git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git
 claude plugin install esspi-ai-dev@esspi-marketplace
 claude plugin list
 ```
+
+The company distribution repository is Bitbucket Cloud. If you use HTTPS credentials instead of SSH, add the marketplace with `https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git`. If you installed ESSPI AI-Dev earlier from GitHub, run `claude plugin marketplace remove esspi-marketplace` first, because both sources use the same marketplace name. The GitHub repository `warren-equinan/esspi-ai-dev` holds an identical copy of the code, tags and releases and stays available as a backup.
 
 ### Set up a project
 
@@ -362,7 +364,7 @@ claude plugin update esspi-ai-dev@esspi-marketplace
 claude plugin list
 ```
 
-Restart Claude Code to load the update. For project- or local-scope installations, use the matching scope. Task state and approvals are stored outside the plugin under `~/.esspi-ai-dev/`.
+Restart Claude Code to load the update. Update manually with these commands: whether Claude Code's background auto-update works for a private Bitbucket marketplace is not confirmed. For project- or local-scope installations, use the matching scope. Task state and approvals are stored outside the plugin under `~/.esspi-ai-dev/`.
 
 ### Uninstall
 
