@@ -6,7 +6,7 @@
     {
       "name": "esspi-ai-dev",
       "source": "./plugins/esspi-ai-dev",
-      "description": "Parallel AI dev teams on AI Blueprint with code-enforced approval gates, safe worktrees, GitHub PR monitoring and branch sync"
+      "description": "Parallel AI dev teams on AI Blueprint with code-enforced approval gates, safe worktrees, GitHub and Bitbucket Cloud PR monitoring and branch sync"
     }
   ]
 }

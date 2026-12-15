@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased (Beta.12 candidate): Bitbucket Cloud alongside GitHub
+## 0.1.0-beta.12: private Beta (Bitbucket Cloud alongside GitHub)
 
-One plugin, one `/esspi-ai-dev:setup`, the same workflow, approval gates, monitoring, task history, parallel teams and automatic conflict resolution. No new agent, stage, approval gate, server, database, dependency or MCP server. **Nothing in this entry has been run against a real Bitbucket account yet**; see `docs/BITBUCKET-LIVE-TEST.md`.
+One plugin, one `/esspi-ai-dev:setup`, the same workflow, approval gates, monitoring, task history, parallel teams and automatic conflict resolution. No new agent, stage, approval gate, server, database, dependency or MCP server. **Verification status:** the Bitbucket flows listed under "Verified live" in `docs/BITBUCKET-LIVE-TEST.md` were run by hand against a real Bitbucket Cloud account (one private sandbox repository, free plan, one developer); request pacing, the reserve, 429 handling, batch reads for several teams, a server-side 401, headless dispatch and remote re-pointing were tested **offline only**; repository access tokens, the email + Basic form and the minimum token scopes are **unverified**. GitHub behaviour is unchanged and covered by the automated suite; it was not re-tested end to end on GitHub for this release. Details: `docs/BITBUCKET-SETUP.md` and `docs/BITBUCKET-LIVE-TEST.md`.
 
 ### Providers (`engine/provider.ts`, `engine/hosting.ts`, `engine/bitbucket.ts`)
 - Provider detection from the `origin` remote: GitHub, **Bitbucket Cloud** (`bitbucket.org`, `altssh.bitbucket.org`, https / scp-style / `ssh://`). A company host is never guessed: name it in `config.json` (`provider`, `providerHosts`). **Bitbucket Data Center is recognised (`/scm/KEY/repo.git`) and refused with a clear message; it is not implemented.**

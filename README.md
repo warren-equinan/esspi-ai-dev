@@ -1,8 +1,8 @@
 # ESSPI AI-Dev
 
-`0.1.0-beta.11` · Beta · Claude Code
+`0.1.0-beta.12` · Beta · Claude Code
 
-ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using AI Blueprint. It supports specification-driven development, independent verification, parallel tasks, local previews and GitHub pull requests.
+ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using AI Blueprint. It supports specification-driven development, independent verification, parallel tasks, local previews and pull requests on **GitHub** and **Bitbucket Cloud** (one plugin, one setup command, the same approval gates).
 
 Each team runs in a separate Claude session with its own Git branch, worktree, specification, approvals and preview port. A shared TypeScript coordinator manages the workflow while developers retain control over approvals and PR merges.
 
@@ -13,7 +13,7 @@ Each team runs in a separate Claude session with its own Git branch, worktree, s
 - **Parallel teams** — Work on independent tasks with isolated branches and worktrees, shared coordination and dependency tracking.
 - **Developer approvals** — Approve plans, substantive revisions and PR creation. ESSPI never merges pull requests.
 - **Automatic local previews** — Review verified changes before publishing. Supported frameworks: Next.js and Vite.
-- **GitHub integration** — Track PRs, CI and reviews every 15 seconds; detect merges, synchronize eligible teams and handle merge conflicts, including on open PRs.
+- **GitHub and Bitbucket Cloud integration** — Track PRs and CI every 15 seconds (reviews where the host reports them); detect merges, synchronize eligible teams and handle merge conflicts, including on open PRs. The host is detected from the Git remote; Bitbucket Data Center / Server is recognised and refused, not supported. See "Bitbucket Cloud" below for what is verified.
 - **Live workflow monitor** — See running agents, workflow stages, approval requests, execution time and available token usage inside the Claude Code terminal.
 - **Recovery and editor support** — Resume interrupted tasks, recover eligible worktrees and optionally use a VS Code multi-root workspace.
 
@@ -56,7 +56,7 @@ flowchart TD
     K -->|Failed| S[Stop and report reason]
     K -->|Reviewed code changed or target moved| T[Re-sync, re-verify and request fresh approval]
     T --> H
-    L --> M[Human review and manual GitHub merge]
+    L --> M[Human review and manual merge on GitHub or Bitbucket]
     M --> N[Detect merge, mark completed and notify teams]
 ```
 
@@ -72,9 +72,9 @@ flowchart TD
 
 **Task history:** When a task starts, ESSPI looks up related earlier work and writes it to the task's run folder for the Code Scout and Planning agents. It combines this machine's earlier ESSPI tasks, with the team that ran them, and the Blueprint archives committed to the target branch, which hold other developers' merged work. Records are reference data only: they grant nothing, and only merged work counts as established. Each is checked against the current code. A matching build-plan ID alone is not treated as the same feature, and instruction-like or sensitive text is withheld. Reusing a team number never overwrites an earlier task. History is capped (6 records, 4,000 characters by default), uses no extra network, and never blocks a task. Search it with `/esspi-ai-dev:coordinator all history <terms>` (filters `--team`, `--ticket`, `--status`, `--since`, `--local`, `--shared`) or open one task by id. Start a task with `--jira KEY` to match by ticket.
 
-**Monitoring and conflicts:** One background monitor per repository fetches the target branch and reads each open PR every 15 seconds (both configurable, never below 5), reads a PR immediately when the target moves, and backs off when GitHub rate-limits or is unreachable. Each merge or conflict is announced once, including after a monitor restart. A conflict becomes exactly one job per task, branch head and target commit; a newer head or target replaces it. By default the job waits for the team's session to take it up at a safe checkpoint. A *minor* conflict (a few plain-text files inside the approved plan, never manifests, lockfiles, CI, configuration or security-sensitive files) skips Revision Approval only if the developer enabled `conflicts.autoMinor`; ESSPI then starts the merge itself, lets the Development Agent edit only the conflicted files, checks that both sides' changes survive, and commits. Verification always runs again and PR Creation Approval is always requested again before ESSPI pushes the update to the existing PR branch and PR (no new PR, no force-push) and posts one short comment. Everything else goes through Revision Approval as before.
+**Monitoring and conflicts:** One background monitor per repository fetches the target branch and reads each open PR every 15 seconds (both configurable, never below 5), reads a PR immediately when the target moves, and backs off when the host rate-limits or is unreachable (on Bitbucket it also keeps to a shared hourly request budget, with a reserve for publishing and manual checks). The monitor reads pull requests only for active tasks. Each merge or conflict is announced once, including after a monitor restart. A conflict becomes exactly one job per task, branch head and target commit; a newer head or target replaces it. By default the job waits for the team's session to take it up at a safe checkpoint. A *minor* conflict (a few plain-text files inside the approved plan, never manifests, lockfiles, CI, configuration or security-sensitive files) skips Revision Approval only if the developer enabled `conflicts.autoMinor`; ESSPI then starts the merge itself, lets the Development Agent edit only the conflicted files, checks that both sides' changes survive, and commits. Verification always runs again and PR Creation Approval is always requested again before ESSPI pushes the update to the existing PR branch and PR (no new PR, no force-push) and posts one short comment. Everything else goes through Revision Approval as before.
 
-The task is marked `COMPLETED` only after GitHub confirms the merge. Revisions within the approved scope may be applied automatically within engine-enforced limits; material requirements changes require a new plan approval.
+The task is marked `COMPLETED` only after the hosting service (GitHub or Bitbucket) confirms the merge. Revisions within the approved scope may be applied automatically within engine-enforced limits; material requirements changes require a new plan approval.
 
 ## Installation and setup
 
@@ -82,10 +82,11 @@ The task is marked `COMPLETED` only after GitHub confirms the merge. Revisions w
 
 - Access to the GitHub marketplace repository and valid Git credentials.
 - Claude Code (tested CLI versions include 2.1.335 and 2.1.340).
-- Node.js 22.18+, Git 2.38+ and authenticated GitHub CLI (`gh`).
+- Node.js 22.18+ and Git 2.38+.
+- For **GitHub** repositories: the authenticated GitHub CLI (`gh`). For **Bitbucket Cloud** repositories: your own Git access (SSH key or credential helper) and a Bitbucket API token in a credential file you create (see "Bitbucket Cloud" below); `gh` is not used.
 - Linux or WSL2 (Ubuntu 24.04 on WSL2 tested). Native Windows and macOS are not validated.
 
-GitHub is the supported publishing provider in this beta. No plugin build step or additional npm runtime dependencies are required.
+GitHub and Bitbucket Cloud are the supported hosting providers in this beta. Bitbucket Data Center / Server is not supported. No plugin build step or additional npm runtime dependencies are required.
 
 ### Install
 
@@ -119,11 +120,43 @@ If a setup proposal is required, approve the ID shown in the report:
 /esspi-ai-dev:setup approve <proposal-id>
 ```
 
-ESSPI prepares one setup PR in an isolated worktree. Review and merge it in GitHub. The coordinator validates readiness and safely removes the temporary setup resources after confirming the merge.
+ESSPI prepares one setup PR in an isolated worktree. Review and merge it on your Git host (GitHub or Bitbucket). The coordinator validates readiness and safely removes the temporary setup resources after confirming the merge.
 
 Existing project instructions and checks are reused. Setup asks only for necessary missing information; no roadmap is required. Missing CI is a warning, while a missing verification command requires configuration or a documented exception. Setup can be repeated safely. Team mode requires a ready committed baseline.
 
 The native live monitor is configured through setup authorization by default, subject to developer preferences and managed policies. Local settings are not committed in the setup PR.
+
+## Bitbucket Cloud
+
+The same plugin, setup command, approval gates, monitoring, history and conflict handling work on Bitbucket Cloud; the host is detected from the repository's selected Git remote. Full guide: [`docs/BITBUCKET-SETUP.md`](docs/BITBUCKET-SETUP.md). The dated test record is in [`docs/BITBUCKET-LIVE-TEST.md`](docs/BITBUCKET-LIVE-TEST.md).
+
+**Two separate credentials**
+
+1. **Git over SSH** (fetch and push), your own key and never read by ESSPI. Use `git@ssh.bitbucket.org:<workspace>/<repo>.git` (the older `bitbucket.org` SSH host no longer accepts connections; ESSPI treats `ssh.bitbucket.org` as `bitbucket.org`). A repository *Access key* is read-only, so to push add the key as a personal SSH key (or use HTTPS with a credential helper). ESSPI fetches every 15 seconds, so a passphrase-protected key needs a running `ssh-agent` in the terminal you start Claude Code from: `eval "$(ssh-agent -s)"; ssh-add <key>`.
+2. **Bitbucket API token** (pull requests, CI status, one comment), used only by ESSPI's engine. Create the token yourself and put it in `~/.config/esspi-ai-dev/credentials.json` (outside every repository; `$XDG_CONFIG_HOME` is honoured):
+
+```json
+{
+  "version": 1,
+  "credentials": {
+    "bitbucket.org/<workspace>/<repo>": { "type": "repository-access-token", "token": "<paste the token>" }
+  }
+}
+```
+
+or, for a personal API token with scopes: `"bitbucket.org": { "type": "user-api-token", "email": "<your Atlassian email>", "token": "<paste the token>" }`.
+
+Lock the file down (`chmod 600 ~/.config/esspi-ai-dev/credentials.json && chmod 700 ~/.config/esspi-ai-dev`); ESSPI refuses a file other users can read and never prints, stores or sends a token anywhere else. Never paste a token into the chat, a command line or a repository file. Check it with `esspi credentials check` (path, permissions and the matching entry; the token is never displayed). Intended minimum scopes for a scoped API token: `read:repository:bitbucket`, `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket`.
+
+**What ESSPI does on Bitbucket:** reads pull requests, commit statuses and comments; after PR Creation Approval it pushes the branch with your own Git credentials, creates **one** pull request and may post **one** conflict-update comment. It **never** merges, declines, approves, edits or deletes a pull request or touches branch restrictions: those API paths are not in its allow-list, and the agent shell guard refuses direct Bitbucket API calls, `curl`/`wget` merges and the credential folder. A human merges in Bitbucket.
+
+**Verification status (Beta.12)**
+
+- **Live-tested** on one private sandbox repository, free Bitbucket Cloud plan, one developer typing every approval: setup and its PR; a task from plan to PR with no branch or PR before PR Creation Approval; merge-commit and squash merges, and a declined PR (never completes the task); CI from a real Pipelines run, including a re-run; a conflict merged into `main` while a PR was open, resolved through Revision Approval, re-verification and a fresh PR Creation Approval (one regular push, one comment, nothing merged); a missing or too-open credential file (refused, recovers by itself); an agent asked to merge by `curl` or print the token (both refused). About 75 API requests an hour in normal use.
+- **Offline-tested only** (fake API): request-budget pacing and reserve, HTTP 429 and `Retry-After`, batch pull-request reads for several teams, a server-side 401 on a revoked token (the monitor was idle when the token was revoked), headless conflict dispatch, interrupting and recovering `/complete`, and re-pointing the remote or choosing between several remotes.
+- **Unverified:** repository access tokens and their permissions; the email + Basic (`user-api-token`) form against the real API; the minimum scopes (the live test used a scoped API token with `write:repository:bitbucket` as well, recorded as type `repository-access-token`); whether the pull-request list returns review participants; the `X-OAuth-Scopes` header; whether Bitbucket refuses a second open PR for the same branches.
+- **GitHub:** unchanged behaviour. It is covered by the automated suite; it was not re-tested end to end on GitHub for this release (two defects found in the Bitbucket test also affected GitHub and are fixed).
+- **Known limitations:** Bitbucket Data Center / Server is refused, not implemented. Bitbucket shows ESSPI's hidden comment marker as visible text (it still prevents a duplicate comment). The free plan used for testing showed 50 Pipelines build minutes a month (a Verify run took about 5 seconds). A repository without a Pipelines run shows CI as unknown, never passing.
 
 ## Quick start
 
@@ -169,7 +202,7 @@ Open the local preview URL and review the final report. Choose one of the follow
 
 Approving runs Blueprint completion, validates the result and opens the PR. Revision requests restart the appropriate development and verification steps and produce a new report and approval request.
 
-Review CI and required approvals in GitHub, then merge the PR manually. ESSPI detects the merge, updates the task and notifies other teams. Synchronization happens automatically at safe checkpoints. When two teams add different features at the same place in `blueprint/build-plan.md` and nothing else conflicts, ESSPI keeps both entries in ascending ID order without renumbering; any other conflict requires approval.
+Review CI and required approvals on your Git host, then merge the PR manually. ESSPI detects the merge, updates the task and notifies other teams. Synchronization happens automatically at safe checkpoints. When two teams add different features at the same place in `blueprint/build-plan.md` and nothing else conflicts, ESSPI keeps both entries in ascending ID order without renumbering; any other conflict requires approval.
 
 ## Live workflow monitor
 
@@ -358,7 +391,7 @@ Plugin uninstallation does not remove project files, Blueprint, branches, PRs, w
 - Git worktrees isolate development files, not operating-system access. Guard hooks are best-effort safeguards, not a sandbox or security boundary. Project scripts and preview servers run with the developer's access.
 - Approvals must be typed by the developer and are tied to the approved content. ESSPI does not automatically merge PRs.
 - Use branch protection, required reviews, least-privilege credentials and a disposable repository for initial testing. Avoid production secrets and follow company security policies.
-- Beta.11 conflict resolution was live-tested on a throwaway repository only; the budget cap is checked between turns, so a headless run can end slightly above it, and an idle interactive Claude session cannot be woken (queue mode waits for its next checkpoint). `claude plugin validate --strict` reports one claude.ai-directory-only warning about the `bin/` folder; Claude Code loads the plugin normally.
+- Conflict resolution was live-tested on throwaway repositories only (on Bitbucket, only queue mode was run live; the headless worker was not); the budget cap is checked between turns, so a headless run can end slightly above it, and an idle interactive Claude session cannot be woken (queue mode waits for its next checkpoint). `claude plugin validate --strict` reports one claude.ai-directory-only warning about the `bin/` folder; Claude Code loads the plugin normally.
 - Beta.10 history, and Beta.9 completion and build-plan tests use Blueprint fixtures; live Blueprint/GitHub integration, multi-day and unattended workflows are not fully validated in this source README. Blueprint's own approval questions are skill instructions, not engine-enforced gates. ESSPI validates the Git result before publishing.
 - Requirements changes after archiving can require manual resolution; a late code or target change can invalidate Blueprint's optional recovery proof. Build-plan parent handling is limited to dotted-number prefixes.
 - Abrupt session closure may temporarily leave stale running indicators in a different session; resuming the original session corrects them. Disable the monitor before uninstalling to restore the previous status line.
