@@ -19,7 +19,9 @@ export function stateHome(): string {
 }
 
 export function resolveRepo(cwd: string): RepoCtx {
-  const r = run("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 15_000 });
+  let r = run("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 15_000 });
+  for (let i = 1; i <= 3 && r.timedOut; i++) r = run("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 15_000 * (i + 1) });   // a busy machine is not "not a repository"
+  if (r.timedOut) throw new EsspiError("GIT_BUSY", `git did not answer in time for ${cwd} (the machine is very busy). Nothing was changed; try again.`);
   if (r.code !== 0) throw new EsspiError("NOT_A_REPO", `Not inside a git repository: ${cwd}`);
   const commonDir = realpathSync(r.out.trim());
   if (basename(commonDir) !== ".git") throw new EsspiError("UNSUPPORTED_REPO", "Bare or non-standard git layouts are not supported.");

@@ -32,11 +32,11 @@ test("both polling intervals default to 15 seconds, stay configurable, and never
   const saved = process.env.ESSPI_WATCH_INTERVAL_MS; delete process.env.ESSPI_WATCH_INTERVAL_MS;
   try {
     const a = boot();
-    assert.deepEqual(intervals(a.store.config()), { fetchMs: 15_000, prMs: 15_000 });
+    assert.deepEqual(intervals(a.store.config()), { fetchMs: 15_000, prMs: 15_000, ciMs: 60_000 });
     const b = boot(["1"], { pollIntervalSeconds: 30, prPollSeconds: 20 });
-    assert.deepEqual(intervals(b.store.config()), { fetchMs: 30_000, prMs: 20_000 });
+    assert.deepEqual(intervals(b.store.config()), { fetchMs: 30_000, prMs: 20_000, ciMs: 60_000 });
     const c = boot(["1"], { pollIntervalSeconds: 1, prPollSeconds: 0 });
-    assert.deepEqual(intervals(c.store.config()), { fetchMs: 5_000, prMs: 5_000 });
+    assert.deepEqual(intervals(c.store.config()), { fetchMs: 5_000, prMs: 5_000, ciMs: 60_000 });
     assert.equal(process.env.ESSPI_WATCH_INTERVAL_MS, undefined);
   } finally { if (saved !== undefined) process.env.ESSPI_WATCH_INTERVAL_MS = saved; }
 });
@@ -89,7 +89,7 @@ test("a GitHub rate limit backs the GitHub requests off exponentially while git 
   const t = h.tasks[0]!; track(h, t, 7);
   h.prov.getPr = (_r, n) => { h.calls.n++; h.calls.numbers.push(n); return { ok: false, kind: "rate-limit", detail: "PR status unknown: API rate limit exceeded" }; };
   tick(h.store, scheduled);
-  const g1 = h.store.read().monitor.gh!;
+  const g1 = h.store.read().monitor.api!;
   assert.equal(g1.failures, 1); assert.equal(g1.kind, "rate-limit");
   assert.ok(Date.parse(g1.nextAfter) - Date.now() >= 60_000 * 2 - 2000, "a rate limit waits at least a minute (doubling)");
   assert.equal(h.store.task(t.id).pr?.state, "UNKNOWN", "unknown, never clean");
@@ -98,17 +98,17 @@ test("a GitHub rate limit backs the GitHub requests off exponentially while git 
   const r = tick(h.store, scheduled);
   assert.equal(h.calls.n, 1, "backing off: no GitHub request, even though the target moved");
   assert.ok(r.changes.some((c) => /moved to/.test(c)), "git monitoring is not stopped by GitHub trouble");
-  h.store.mutate((s) => { s.monitor.gh!.nextAfter = new Date(Date.now() - 1000).toISOString(); });
+  h.store.mutate((s) => { s.monitor.api!.nextAfter = new Date(Date.now() - 1000).toISOString(); });
   tick(h.store, scheduled);
-  assert.equal(h.calls.n, 2); assert.equal(h.store.read().monitor.gh!.failures, 2, "the next failure doubles the wait");
-  assert.ok(Date.parse(h.store.read().monitor.gh!.nextAfter) - Date.now() > Date.parse(g1.nextAfter) - Date.now());
+  assert.equal(h.calls.n, 2); assert.equal(h.store.read().monitor.api!.failures, 2, "the next failure doubles the wait");
+  assert.ok(Date.parse(h.store.read().monitor.api!.nextAfter) - Date.now() > Date.parse(g1.nextAfter) - Date.now());
   tick(h.store, { force: true });
   assert.equal(h.calls.n, 3, "a check the developer asked for is never withheld by the back-off");
   assert.equal((h.store.read().notifications ?? []).filter((n) => /rate limiting/.test(n.text)).length, 1, "the problem is announced once, not at every failure");
   h.prov.getPr = (_r, n) => { h.calls.n++; return { ok: true, detail: "ok", data: { number: n, state: "OPEN", ci: "PENDING" } }; };
-  h.store.mutate((s) => { s.monitor.gh!.nextAfter = new Date(Date.now() - 1000).toISOString(); });
+  h.store.mutate((s) => { s.monitor.api!.nextAfter = new Date(Date.now() - 1000).toISOString(); });
   tick(h.store, scheduled);
-  assert.equal(h.store.read().monitor.gh, undefined, "recovered");
+  assert.equal(h.store.read().monitor.api, undefined, "recovered");
   assert.equal((h.store.read().notifications ?? []).filter((n) => /recovered/.test(n.text)).length, 1);
   tick(h.store, scheduled); tick(h.store, scheduled);
   assert.equal((h.store.read().notifications ?? []).filter((n) => /recovered|rate limiting/.test(n.text)).length, 2, "nothing more is said");

@@ -6,10 +6,11 @@ import { budgetLeft, evaluateCycle, isRoutineFailure } from "./minor.ts";
 import { ensureDir, atomicWrite, tryLock } from "./fsx.ts";
 import {
   changedFiles, codeIdentity, createWorktree, diffStat, excludeLocally, fetchRemote, forbiddenCommitted, git, gitOk, hasConflictMarkers,
-  headSha, isAncestor, isClean, prHash, remoteUrlRaw, remotes, revParse, treeDiff, uncoveredFiles,
+  headSha, isAncestor, isClean, prHash, remotes, revParse, treeDiff, uncoveredFiles,
 } from "./git.ts";
 import { resolveRepo, realish, isInside } from "./paths.ts";
-import { parseRemote, providerFor, providerIdFor, type Provider, type RepoRef } from "./provider.ts";
+import { nounFor, providerFor, type Provider, type RepoRef } from "./provider.ts";
+import { blockedMessage, describeIdentity, detectHosting, driftMessage, hostingMatches, identityOfMeta, noteDrift, sameIdentity, selectedRemote } from "./hosting.ts";
 import { Store } from "./state.ts";
 import { teamKey, type Check, type Finding, type RepoMeta, type RevisionEntry, type State, type Task, type TaskState } from "./types.ts";
 import { EsspiError, newId, now, redact, sha256, shortHash, slugify } from "./util.ts";
@@ -38,6 +39,10 @@ export function providerOf(meta: RepoMeta | null): Provider | null {
   if (providerOverride) return providerOverride;
   return meta ? providerFor(meta.provider) : null;
 }
+/** Which provider and repository a task was started against (recorded on the task so history stays correct if the repository's host is ever reconfigured). No credential, ever. */
+/** The adapter for a provider id (a task may belong to a different host than the connected repository). The test override applies to every id. */
+export const providerById = (id: string): Provider | null => (providerOverride ?? providerFor(id));
+export const hostingOf = (m: RepoMeta): NonNullable<Task["hosting"]> => ({ provider: m.provider, ...(m.host ? { host: m.host } : {}), ...(m.owner && m.repo ? { repo: `${m.owner}/${m.repo}` } : {}) });
 export const repoRef = (m: RepoMeta): RepoRef | null => (m.host && m.owner && m.repo ? { host: m.host, owner: m.owner, repo: m.repo } : null);
 
 export function openStore(cwd: string): Store {
@@ -47,21 +52,23 @@ export function openStore(cwd: string): Store {
 const SHARED_FILE_HINTS = ["package.json", "lock", "tsconfig", "globals.css", "global.css", "next.config", "tailwind.config", "blueprint/build-plan.md", "blueprint/project-plan.md", "types/", "api/"];
 
 // ---- repository connection (read-only detection; saves non-secret metadata only) ------------------------
-export function connectRepo(store: Store, opts: { remote?: string; target?: string } = {}): RepoMeta {
+export function connectRepo(store: Store, opts: { remote?: string; target?: string; revalidate?: boolean } = {}): RepoMeta {
   const existing = store.read().repo;
-  if (existing && !opts.remote && !opts.target) return existing;
+  if (existing && !opts.remote && !opts.target && !(opts.revalidate && existing.drift)) {
+    noteDrift(store);                                                  // the remote may have been re-pointed since: recorded, never acted on
+    return store.read().repo!;
+  }
   const rs = remotes(store.ctx.repoRoot);
   if (rs.length === 0) throw new EsspiError("NO_REMOTE", "This repository has no remote. Ask your developer to approve connecting a remote; ESSPI will not create or change one.");
-  let remote = opts.remote;
-  if (!remote) {
-    if (rs.length === 1) remote = rs[0]!.name;
-    else if (rs.some((r) => r.name === "origin")) remote = "origin";
-    else throw new EsspiError("AMBIGUOUS_REMOTE", `Several remotes found (${rs.map((r) => r.name).join(", ")}). Re-run with --remote <name>.`);
-  }
+  let remote = opts.remote ?? (existing ? existing.remote : undefined);
+  if (!remote) remote = selectedRemote(store) ?? undefined;                  // --remote, the connected remote, config `remote`, origin, the only remote
+  if (!remote) throw new EsspiError("AMBIGUOUS_REMOTE", `Several remotes found (${rs.map((r) => r.name).join(", ")}). Re-run with --remote <name>, or set "remote" in your ESSPI config.json (esspi paths shows where).`);
   if (!rs.some((r) => r.name === remote)) throw new EsspiError("NO_REMOTE", `Remote '${remote}' is not configured.`);
-  const ref = parseRemote(remoteUrlRaw(store.ctx.repoRoot, remote));
+  const hosting = detectHosting(store, remote);                       // explicit provider settings win; an unrecognised host is "unknown", never guessed
+  const ref = hosting.ref;
 
   let target = opts.target;
+  if (!target && existing && existing.remote === remote && !existing.drift) target = existing.targetRef;
   if (!target) {
     const sym = git(store.ctx.repoRoot, ["symbolic-ref", "--quiet", "--short", `refs/remotes/${remote}/HEAD`]);
     if (sym.code === 0 && sym.out.trim()) target = sym.out.trim();
@@ -70,14 +77,35 @@ export function connectRepo(store: Store, opts: { remote?: string; target?: stri
   if (!target || !revParse(store.ctx.repoRoot, target)) {
     throw new EsspiError("AMBIGUOUS_TARGET", `Cannot determine the target branch for remote '${remote}'. Re-run with --target <remote>/<branch>.`);
   }
-  const cfgHosts = (store.config() as unknown as { githubHosts?: string[] }).githubHosts ?? [];
   const meta: RepoMeta = {
-    provider: ref ? providerIdFor(ref.host, cfgHosts) : "unknown",
+    provider: hosting.id,
     remote, host: ref?.host, owner: ref?.owner, repo: ref?.repo, targetRef: target,
   };
+  // A different host or repository than the one this project was connected to is a CHANGE of identity, not a refresh: it must be readable with the new credentials first, and every
+  // task keeps pointing at the repository it was created for (tasks from before Beta.12 get that recorded now, from the identity being left).
+  if (existing && !sameIdentity(identityOfMeta(existing), identityOfMeta(meta))) {
+    const p = providerOf(meta); const r = repoRef(meta);
+    if (!p || !r) throw new EsspiError("HOSTING_UNSUPPORTED", `${blockedMessage(store, meta) ?? "That host is not supported."} The repository stays connected to ${describeIdentity(identityOfMeta(existing))}; nothing was changed.`);
+    const auth = p.authStatus(r.host, r); if (!auth.ok) throw new EsspiError("HOSTING_UNVERIFIED", `Cannot revalidate ${describeIdentity(identityOfMeta(meta))}: ${auth.detail} The repository stays connected to ${describeIdentity(identityOfMeta(existing))}; nothing was changed.`);
+    const v = p.validateRepo(r); if (!v.ok) throw new EsspiError("HOSTING_UNVERIFIED", `Cannot revalidate ${describeIdentity(identityOfMeta(meta))}: ${v.detail} The repository stays connected to ${describeIdentity(identityOfMeta(existing))}; nothing was changed.`);
+    store.mutate((s) => {
+      const was = hostingOf(existing);
+      if (was.repo) for (const t of Object.values(s.tasks)) if (!t.hosting) t.hosting = { ...was };      // an unrecognised host had no repository to tie a task to
+      s.repo = meta;
+    });
+    store.event("repo-hosting-changed", { from: describeIdentity(identityOfMeta(existing)), to: describeIdentity(identityOfMeta(meta)), remote });
+    return meta;
+  }
   store.mutate((s) => { s.repo = meta; });
-  store.event("repo-connected", { provider: meta.provider, host: meta.host, repo: meta.owner && `${meta.owner}/${meta.repo}`, target });
+  store.event("repo-connected", { provider: meta.provider, host: meta.host, repo: meta.owner && `${meta.owner}/${meta.repo}`, target, detected: hosting.detection.how });
   return meta;
+}
+
+/** Remote work for a task is allowed only against the repository the task was created for, and only while the remote has not been re-pointed without revalidation. */
+export function assertRemoteWorkAllowed(store: Store, meta: RepoMeta, task?: Task): void {
+  const d = driftMessage(meta);
+  if (d) throw new EsspiError("HOSTING_CHANGED", d);
+  if (task && !hostingMatches(task.hosting, meta.provider, repoRef(meta))) throw new EsspiError("TASK_HOSTING_MISMATCH", `Team ${task.team}'s task was created for ${describeIdentity({ provider: task.hosting!.provider, host: task.hosting!.host, owner: task.hosting!.repo?.split("/")[0], repo: task.hosting!.repo?.split("/")[1] })}, but this project is now connected to ${describeIdentity(identityOfMeta(meta))}. ESSPI never redirects a task to another repository: nothing was pushed and no pull request was created. Cancel the task (its branch and work are kept) and start it again, or finish it before moving the repository.`);
 }
 
 // ---- team start ---------------------------------------------------------------------------------------
@@ -109,6 +137,7 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
   if (!/^\d+$/.test(team)) throw new EsspiError("BAD_TEAM", "Team must be a number, for example 1 or team1.");
   if (!args.title.trim()) throw new EsspiError("BAD_TITLE", "A task title is required.");
   const meta = connectRepo(store, { remote: args.remote, target: args.target });
+  { const d = driftMessage(meta); if (d) throw new EsspiError("HOSTING_CHANGED", `${d} A new team is not started until then, so it is never created for the wrong repository.`); }
   const waitingFor = resolveDependencies(store.read(), team, args.after ?? []).filter((d) => d.state !== "COMPLETED");
   // A queued team creates nothing on disk now; its baseline is verified when it activates. Everything else must start from a baseline that has the required Blueprint policy,
   // verified against the freshly fetched remote (a failed fetch is "cannot verify", never "assume fine").
@@ -145,7 +174,7 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
       // Queued: claim the team slot but create nothing on disk; the worktree is made when every dependency is merged.
       const q: Task = {
         id, team, title: args.title.trim(), slug, state: "QUEUED", history: [{ state: "QUEUED", at: now() }], dependsOn: waitingFor.map((d) => d.id), branch, worktree: realish(worktree), runDir: realish(runDir),
-        remote: meta.remote, targetRef: meta.targetRef, baseSha: "", createdAt: now(), updatedAt: now(), retries: 0, feature: reservation, ...(jira.length ? { jira } : {}),
+        remote: meta.remote, hosting: hostingOf(meta), targetRef: meta.targetRef, baseSha: "", createdAt: now(), updatedAt: now(), retries: 0, feature: reservation, ...(jira.length ? { jira } : {}),
         sync: { state: "UNKNOWN", note: `queued behind ${waitingFor.map((d) => `team ${d.team}`).join(", ")}` },
       };
       s.tasks[id] = q;
@@ -160,7 +189,7 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
     prepareRunDir(runDir);
     const t: Task = {
       id, team, title: args.title.trim(), slug, state: "INITIALIZING", history: [{ state: "INITIALIZING", at: now() }], branch, worktree: realish(worktree), runDir: realish(runDir),
-      remote: meta.remote, targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0, feature: reservation, ...(jira.length ? { jira } : {}),
+      remote: meta.remote, hosting: hostingOf(meta), targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0, feature: reservation, ...(jira.length ? { jira } : {}),
       sync: { state: fetched.ok ? "UP_TO_DATE" : "UNKNOWN", targetSha: baseSha, headSha: baseSha, checkedAt: now(), note: fetched.ok ? undefined : `fetch failed: ${fetched.err}` },
     };
     s.tasks[id] = t;
@@ -192,7 +221,7 @@ export interface ActivationResult { team: string; result: "ACTIVATED" | "WAITING
 export function activateQueued(store: Store): ActivationResult[] {
   const s0 = store.read();
   const queued = Object.values(s0.tasks).filter((t) => t.state === "QUEUED");
-  if (!queued.length || !s0.repo) return [];
+  if (!queued.length || !s0.repo || s0.repo.drift) return [];                 // a re-pointed remote pauses activation until the developer revalidates (see hosting.ts)
   const out: ActivationResult[] = [];
   const ready: Task[] = [];
   const blocked: Array<{ t: Task; why: string }> = [];
@@ -596,7 +625,7 @@ function approvalPlan(store: Store, task: Task, targetSha: string): string[] {
     if (namesPrototypes(approvedSections(store, task))) out.push("- The approved spec names the prototypes folder, so /complete may delete it (only deletions under prototypes/ are accepted).");
     out.push("- ESSPI then validates the result itself: one new commit on this head, containing only Blueprint's bookkeeping. Any other change invalidates this approval and asks you again.");
   }
-  out.push(`- Then pushes ${task.branch} and opens a PR into ${task.targetRef} (${shortHash(targetSha)}). This is NOT a merge: you merge the PR yourself in GitHub.`);
+  out.push(`- Then pushes ${task.branch} and opens a PR into ${task.targetRef} (${shortHash(targetSha)}). This is NOT a merge: you merge the PR yourself in ${nounFor(store.read().repo?.provider)}.`);
   return out;
 }
 
@@ -672,16 +701,17 @@ function publishInner(store: Store, teamArg: string): PublishResult {
   const t0 = lookup(store, s0, teamArg);
   const meta = s0.repo;
   const provider = providerOf(meta);
-  if (!meta || !provider) throw new EsspiError("NO_PROVIDER", "Only GitHub is supported in this release; remote publishing is blocked for this repository's host. Local work is unaffected.");
+  if (!meta || !provider) throw new EsspiError("NO_PROVIDER", blockedMessage(store, meta) ?? "Remote publishing is blocked for this repository's host. Local work is unaffected.");
   const ref = repoRef(meta);
   if (!ref) throw new EsspiError("NO_REMOTE_REF", "The remote is not a recognised hosted repository URL; cannot publish.");
   if (t0.state !== "PUBLISHING") throw new EsspiError("NOT_APPROVED", `Publishing needs PR Creation Approval first (task is ${t0.state}).`);
   const task = t0;
   needWorktree(task);
+  assertRemoteWorkAllowed(store, meta, task);                       // the remote was not re-pointed behind our back, and this task belongs to this repository
   enforceSpecContract(store, teamArg, "publish");
   // Fail closed if the hosting service cannot be verified right now.
-  const auth = provider.authStatus(ref.host);
-  if (!auth.ok) throw new EsspiError("AUTH", auth.detail);
+  const auth = provider.authStatus(ref.host, ref);
+  if (!auth.ok) throw hostingFailure("AUTH", auth, nounFor(meta.provider), "Nothing was pushed and nothing was created; your approval is still valid.");
   const fetched = fetchRemote(store.ctx.repoRoot, meta.remote);
   if (!fetched.ok) throw new EsspiError("OFFLINE", `Cannot verify the latest ${task.targetRef} (${fetched.err}). Publishing is blocked until it can be verified.`);
   assertBaselineReady(store, `publish team ${task.team}`);        // remote publishing needs the verified Blueprint pull-request policy on the baseline (offline = cannot verify)
@@ -740,11 +770,15 @@ function publishInner(store: Store, teamArg: string): PublishResult {
   if (!pr) {
     const existing = provider.findPrByBranch(ref, bare); // never create a duplicate PR
     if (existing.ok && existing.data) pr = { number: existing.data.number!, url: existing.data.url! };
-    else if (!existing.ok) throw new EsspiError("PR_LOOKUP", `${existing.detail}. The branch was pushed; run publish again once GitHub is reachable.`);
+    else if (!existing.ok) throw hostingFailure("PR_LOOKUP", existing, nounFor(meta.provider), `The branch is pushed and no pull request was created; your approval is still valid. Run publish again once ${nounFor(meta.provider)} answers: it looks for an existing pull request first, so it can never create a second one.`);
   }
   if (!pr) {
     const c = provider.createPr(ref, { head: bare, base: task.targetRef.slice(meta.remote.length + 1), title: report.title, body });
-    if (!c.ok || !c.data) throw new EsspiError("PR_CREATE", `${c.detail}. The branch was pushed; run publish again.`);
+    // A failure that says nothing about whether the request arrived (timeout, connection lost, server error) may still have created the pull request. Publishing again is the safe answer:
+    // it finds that pull request by its branch before creating anything. A 429 or an auth refusal means it was NOT created.
+    if (!c.ok || !c.data) throw hostingFailure("PR_CREATE", c, nounFor(meta.provider), c.kind === "network" || c.kind === undefined
+      ? `The branch is pushed. ${nounFor(meta.provider)} did not confirm the pull request, so it MAY exist: check ${nounFor(meta.provider)} for one from ${bare}, and do not create it by hand. Run publish again: it looks the pull request up by its branch first, so it adopts one that exists and never creates a second.`
+      : "The branch is pushed and no pull request was created; your approval is still valid. Run publish again.");
     pr = c.data;
     created = true;
   }
@@ -758,6 +792,15 @@ function publishInner(store: Store, teamArg: string): PublishResult {
   });
   try { postPendingComments(store, provider, ref); } catch { /* the comment is a courtesy; the publish already succeeded */ }
   return { pr: pr!, created };
+}
+
+/** A hosting-service failure as an error the developer can act on: a rate limit says how long to wait (and that nothing was lost); everything else keeps its own code. Never carries a credential. */
+function hostingFailure(code: string, r: { detail: string; kind?: string; retryAfterSeconds?: number }, noun: string, tail: string): EsspiError {
+  if (r.kind === "rate-limit") {
+    const w = r.retryAfterSeconds ? ` Wait about ${r.retryAfterSeconds}s; ESSPI sends no request to ${noun} before then.` : "";
+    return new EsspiError("RATE_LIMITED", `${noun} is rate limiting this account (${r.detail.replace(/\.\s*$/, "")}).${w} ${tail}`);
+  }
+  return new EsspiError(code, `${r.detail.replace(/\.\s*$/, "")}. ${tail}`);
 }
 
 // ---- stop / resume / cancel ---------------------------------------------------------------------------
@@ -805,6 +848,7 @@ export function cancel(store: Store, teamArg: string): { task: Task; dirty: bool
 // ---- views ---------------------------------------------------------------------------------------------
 export function describePending(task: Task): { what: string; how: string[] } | null {
   const t = `team${task.team}`;
+  const host = nounFor(task.hosting?.provider);
   const h = (x?: string): string => (x ? shortHash(x) : "?");
   if (task.state === "PLANNING" && task.planFeedback?.startsWith("Fresh Plan Approval needed:")) return { what: `The spec check returned this task to planning (${task.specDrift?.why ?? "the Blueprint spec no longer matched the approved contract"}). If the spec was not meant to change (for example Blueprint's /complete archived it), it can resume without a new Plan Approval`, how: [`esspi spec-recover ${t}`, `esspi spec-check ${t}`] };
   if (task.state === "WAITING_PLAN_APPROVAL") return { what: `Plan v${task.plan?.version} (${h(task.plan?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve plan`, `/esspi-ai-dev:coordinator ${t} revise plan "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject plan`] };
@@ -812,7 +856,7 @@ export function describePending(task: Task): { what: string; how: string[] } | n
   if (task.state === "WAITING_PR_CREATION_APPROVAL" && task.clarification) return { what: `${task.clarification.reason} Nothing was pushed. Tell me what to change, or approve, or cancel the task`, how: [`/esspi-ai-dev:coordinator ${t} revise pr "<what to change>"`, `/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} cancel`] };
   if (task.state === "WAITING_PR_CREATION_APPROVAL") return { what: `PR Creation Approval for version ${h(task.report?.hash)} (${task.plan?.specContract && task.completion?.state !== "validated" ? "runs Blueprint's /complete, then " : ""}push + open PR; NOT merge)${task.report?.uncovered?.length ? `; ${task.report.uncovered.length} changed file(s) are NOT covered by verification: see the report` : ""}`, how: [`/esspi-ai-dev:coordinator ${t} approve pr`, `/esspi-ai-dev:coordinator ${t} revise pr "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject pr`] };
   if (task.sync.state === "WAITING_CONFLICT_APPROVAL") return { what: `Conflict resolution proposal (${h(task.conflict?.hash)}) awaits your decision`, how: [`/esspi-ai-dev:coordinator ${t} approve conflicts`, `/esspi-ai-dev:coordinator ${t} revise conflicts "<feedback>"`, `/esspi-ai-dev:coordinator ${t} reject conflicts`] };
-  if (task.state === "WAITING_HUMAN_MERGE") return { what: `PR ${task.pr?.url ?? ""} is ready for a human to merge in GitHub (ESSPI never merges)`, how: [] };
+  if (task.state === "WAITING_HUMAN_MERGE") return { what: `PR ${task.pr?.url ?? ""} is ready for a human to merge in ${host} (ESSPI never merges)`, how: [] };
   return null;
 }
 
@@ -837,6 +881,27 @@ const BUSY_STATES: TaskState[] = ["DEVELOPING", "REVISING", "VERIFYING", "ADVANC
 
 export interface SyncOutcome { team: string; result: "UP_TO_DATE" | "SYNCED" | "CONFLICT" | "DEFERRED" | "UNKNOWN" | "BLOCKED"; detail: string }
 
+/**
+ * Put SYNCING back when a sync check had overwritten it, but ONLY from the developer's own signed Revision Approval: the task is REVISING on a conflict proposal, the latest
+ * `revisions` decision is a genuine approve bound to that very proposal's hash, and the target is still the one the proposal was written against. Anything else changes nothing.
+ */
+function restoreApprovedResolution(store: Store, taskId: string, remote: string): boolean {
+  const t0 = store.read().tasks[taskId];
+  if (!t0 || t0.state !== "REVISING" || t0.revisions?.kind !== "conflict" || t0.sync.state === "SYNCING") return false;
+  fetchRemote(store.ctx.repoRoot, remote);                                                             // best effort: the target is compared as it is NOW (a failed fetch leaves the last known one)
+  return store.mutate((s) => {
+    const t = s.tasks[taskId];
+    const r = t?.revisions;
+    if (!t || t.state !== "REVISING" || r?.kind !== "conflict" || !t.conflict || r.hash !== t.conflict.hash) return false;
+    if (!isApproved(s, t, "revisions", r.hash, store)) return false;
+    const target = revParse(store.ctx.repoRoot, t.targetRef);
+    if (!target || target !== t.conflict.targetSha) return false;
+    t.sync = { ...t.sync, state: "SYNCING", targetSha: target, headSha: t.conflict.headSha, checkedAt: now(), conflictFiles: t.conflict.files, note: "approved conflict resolution restored from the signed approval (a sync check had overwritten it)" };
+    store.event("sync-approval-restored", { task: t.id, hash: shortHash(r.hash) });
+    return true;
+  });
+}
+
 /** Safe local synchronization of one task: merge target into the feature branch at a safe checkpoint. */
 export function syncTask(store: Store, teamArg: string): SyncOutcome {
   const s0 = store.read();
@@ -845,6 +910,11 @@ export function syncTask(store: Store, teamArg: string): SyncOutcome {
   if (!meta) throw new EsspiError("NO_REPO", "Repository is not connected.");
   const team = task.team;
   needWorktree(task);
+  // An APPROVED conflict resolution is under way (the developer's Revision Approval set SYNCING): a sync check must not touch it. Before this guard, `esspi sync` on the REVISING
+  // task overwrote SYNCING with QUEUED (or UP_TO_DATE once the merge was committed), so the Development Agent's merge was refused and `sync-complete` found nothing in progress.
+  if (task.sync.state === "SYNCING" || restoreApprovedResolution(store, task.id, meta.remote)) {
+    return { team, result: "DEFERRED", detail: "An approved conflict resolution is in progress. Apply it in the task worktree (merge the target, resolve exactly the approved proposal, commit), then run 'esspi sync-complete team" + team + "'. This check did not touch the worktree." };
+  }
   const fetched = fetchRemote(store.ctx.repoRoot, meta.remote);
   const mark = (state: Task["sync"]["state"], note?: string, extra: Partial<Task["sync"]> = {}): void => {
     store.mutate((s) => { const t = s.tasks[task.id]!; t.sync = { ...t.sync, state, note, checkedAt: now(), ...extra }; });

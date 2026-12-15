@@ -15,6 +15,7 @@ import { intervals, tick } from "./monitor.ts";
 import { dispatchHeadless } from "./conflictrun.ts";
 import { isTerminal } from "./workflow.ts";
 import { now } from "./util.ts";
+import { nounFor } from "./provider.ts";
 
 const intervalMs = (store: Store): number => intervals(store.config()).fetchMs;      // 15 s by default (pollIntervalSeconds, minimum 5); ESSPI_WATCH_INTERVAL_MS overrides it for tests
 const activeTasks = (store: Store) => Object.values(store.read().tasks).filter((t) => !isTerminal(t.state));
@@ -37,10 +38,14 @@ export function monitorStatus(store: Store): MonitorStatus {
   const p = procInfo(w.pid);
   const sameProc = p.alive && (!w.pidStart || !p.start || p.start === w.pidStart);      // a reused pid is not our watcher
   if (!sameProc || age > Math.max(w.intervalSeconds * 3, 120)) return { active: false, why: "stopped", line: `Monitoring: INACTIVE (the background watcher stopped ${age}s ago). It restarts on the next esspi command or Claude session here, or run: esspi monitor start. ${lazy}` };
-  const off2 = s.monitor.failures > 0 ? ` GitHub is currently unreachable (${s.monitor.failures} failed poll(s)); status is stale/unknown until it recovers.` : "";
-  const gh = s.monitor.gh ? ` GitHub requests are backing off after ${s.monitor.gh.failures} ${s.monitor.gh.kind} failure(s) (next try ${s.monitor.gh.nextAfter}); PR status is stale/unknown until then.` : "";
+  const noun = nounFor(s.repo.provider);
+  const off2 = s.monitor.failures > 0 ? ` ${noun} is currently unreachable (${s.monitor.failures} failed poll(s)); status is stale/unknown until it recovers.` : "";
+  const api = s.monitor.api ?? s.monitor.gh;
+  const gh = api ? ` ${noun} requests are backing off after ${api.failures} ${api.kind} failure(s) (next try ${api.nextAfter}); PR status is stale/unknown until then.` : "";
   const iv = intervals(store.config());
-  return { active: true, line: `Monitoring: ACTIVE (background watcher pid ${w.pid}, last heartbeat ${age}s ago, target fetched every ${w.intervalSeconds}s, PRs read every ${Math.round(iv.prMs / 1000)}s and at once when the target moves).${off2}${gh}` };
+  const pc = s.monitor.pace;
+  const paceNote = pc ? ` ${pc.state === "paused" ? `${noun} request budget ${pc.used}/${pc.budget} used this hour: scheduled PR reads are PAUSED until requests age out (git fetch continues).` : `${noun} request budget ${pc.used}/${pc.budget} used this hour: PRs are read every ${pc.intervalSeconds}s instead of ${pc.baseSeconds}s (git fetch is unchanged).`}` : "";
+  return { active: true, line: `Monitoring: ACTIVE (background watcher pid ${w.pid}, last heartbeat ${age}s ago, target fetched every ${w.intervalSeconds}s, PRs read every ${pc ? pc.intervalSeconds : Math.round(iv.prMs / 1000)}s and at once when the target moves).${off2}${gh}${paceNote}` };
 }
 
 /** Start the watcher when it should be running and is not. Never throws: monitoring trouble must not break a command. */

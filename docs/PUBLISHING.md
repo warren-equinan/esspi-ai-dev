@@ -35,6 +35,16 @@ Verified on this machine: that flow adds the marketplace, installs, enables, and
    For a company-wide rollout, the same keys can go in managed settings (admin console).
 5. Rollback: `claude plugin disable`/`uninstall`, or pin a previous version by publishing a patch; state in `~/.esspi-ai-dev/` is separate from the plugin and survives upgrades.
 
+## Hosting the plugin on Bitbucket instead (after Beta.12 is validated; nothing here has been done)
+The plugin's hosting is independent of which Git provider your projects use. To publish the marketplace repository to a private Bitbucket Cloud repository you create yourself:
+```sh
+claude plugin marketplace add https://bitbucket.org/<workspace>/esspi-ai-dev.git     # each developer, once (uses their own Git credentials)
+claude plugin install esspi-ai-dev@esspi-marketplace
+claude plugin marketplace update esspi-marketplace                                     # fetch the new version
+claude plugin update esspi-ai-dev@esspi-marketplace
+```
+The GitHub commands above remain valid for the GitHub-hosted marketplace. Whether Claude Code's **background auto-update** works for a private Bitbucket marketplace is **unconfirmed**; use the two update commands until it is verified. The repository URL appears in the install commands, `plugin.json` (homepage/repository) and the README snippets, so moving is a small, reviewable change. Migrating the ESSPI repository itself needs your explicit approval and is not part of Beta.12.
+
 ## Not yet verified live (needs the paid pilot; do not claim these work)
 - `EnterWorktree` from inside the `team` skill, and headless permission behavior for sub-agents. (Verified live on Claude Code 2.1.335 already: plugin load, `esspi` on PATH, guard denial of `git push`, preview survival, metrics session linking with real token totals, marketplace install/update/uninstall.)
 - The approvals hook inside an interactive terminal (unit-tested and smoke-tested headlessly only).

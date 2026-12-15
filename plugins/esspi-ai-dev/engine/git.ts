@@ -4,8 +4,12 @@ import { join } from "node:path";
 import { ensureDir, sleepSync } from "./fsx.ts";
 import { EsspiError, redact, run, sha256 } from "./util.ts";
 
+/** Read-only git commands: when one times out (a machine so busy that git cannot start in time), asking again is always safe. A mutating command is never repeated automatically. */
+const READ_ONLY = new Set(["rev-parse", "remote", "symbolic-ref", "config", "status", "log", "show", "cat-file", "ls-tree", "ls-files", "diff", "merge-base", "for-each-ref", "grep", "ls-remote", "show-ref"]);
 export function git(cwd: string, args: string[], timeoutMs = 60_000) {
-  return run("git", ["-C", cwd, ...args], { timeoutMs });
+  let r = run("git", ["-C", cwd, ...args], { timeoutMs });
+  for (let i = 1; i <= 2 && r.timedOut && READ_ONLY.has(args[0] ?? "") && !args.includes("--output"); i++) r = run("git", ["-C", cwd, ...args], { timeoutMs: timeoutMs * 2 });
+  return r;
 }
 
 export function gitOk(cwd: string, args: string[], timeoutMs?: number): string {

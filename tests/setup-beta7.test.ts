@@ -11,10 +11,10 @@ import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
 import { handlePrompt } from "../plugins/esspi-ai-dev/engine/hooks.ts";
 import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
 import { cleanupSetup } from "../plugins/esspi-ai-dev/engine/setup-cleanup.ts";
-import { formatSetupPlan, finishSetup, planSetup, prepareSetup, recordVerifyException, SETUP_BRANCH, setupBlockers } from "../plugins/esspi-ai-dev/engine/setup-landing.ts";
+import { buildBrief, formatSetupPlan, finishSetup, planSetup, prepareSetup, recordVerifyException, SETUP_BRANCH, setupBlockers } from "../plugins/esspi-ai-dev/engine/setup-landing.ts";
 import { discover, formatReport } from "../plugins/esspi-ai-dev/scripts/setup-project.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
-import { commitIn, fakeProvider, makeFixture, sh, type Fixture } from "./helpers.ts";
+import { commitIn, fakeProvider, hostedAs, makeFixture, sh, type Fixture } from "./helpers.ts";
 
 const throwsCode = (fn: () => unknown, code: string, re?: RegExp) => assert.throws(fn, (e: Error & { code?: string }) => e.code === code && (!re || re.test(e.message)), `expected ${code}`);
 const restore: Array<() => void> = [];
@@ -68,6 +68,7 @@ function project(files: Record<string, string> = {}, opts: { noPackage?: boolean
   for (const [p, t] of Object.entries(files)) { mkdirSync(join(f.work, p, ".."), { recursive: true }); writeFileSync(join(f.work, p), t); }
   sh(f.work, "add", "-A"); sh(f.work, "commit", "-q", "-m", "project without blueprint"); sh(f.work, "push", "-q", "origin", "main");
   const store = openStore(f.work); connectRepo(store);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   return { f, store };
 }
@@ -178,7 +179,8 @@ test("existing AGENTS.md and CLAUDE.md are preserved byte for byte; the installe
   const { f, store } = project({ ...PLAIN_APP, "AGENTS.md": mine, "CLAUDE.md": "# Claude notes\nBe terse.\n" });
   const plan = planSetup(store);
   assert.equal(plan.built.scope.adoption, null, "an AGENTS.md without Blueprint's marker is a completed onboarding; /adopt is not run over it");
-  assert.equal(plan.built.scope.verify, null, "its Verify command is respected");
+  assert.equal(plan.built.scope.verify, "ci", "its Verify command is respected and kept; only the missing CI is proposed, for that command");
+  assert.match(buildBrief(plan.built.a!, plan.built.scope, "/wt", []), /Verify command \(make check\)/);
   approve(f, plan.built.id);
   const p = prepareSetup(store);
   assert.equal(readFileSync(join(p.worktree, "AGENTS.md"), "utf8"), mine, "restored exactly after the installer");
@@ -212,9 +214,11 @@ function configured(extra: Record<string, string> = {}, landing = "pull-request"
 
 test("a fully configured project is READY (no proposal, nothing to do); missing CI and an old-but-compatible version are warnings only", () => {
   const { store } = configured({ "blueprint/context/project-overview.md": "# Project Overview\n\nreal overview\n" });
-  const plan = planSetup(store); assert.equal(plan.state, "warning"); assert.deepEqual(setupBlockers(plan), []); assert.equal(plan.built.empty, true);
+  const plan = planSetup(store); assert.equal(plan.state, "warning"); assert.deepEqual(setupBlockers(plan), []);
+  assert.equal(plan.built.empty, false, "CI is missing, so the (optional) CI proposal exists"); assert.equal(plan.built.scope.verify, "ci"); assert.ok(plan.optional.length > 0);
   assert.match(formatSetupPlan(plan), /no \.github\/workflows file: pull requests get no automatic check \(not blocking\)/);
-  throwsCode(() => prepareSetup(store), "NOTHING_TO_DO");
+  assert.match(formatSetupPlan(plan), /optional, needs your approval/);
+  throwsCode(() => prepareSetup(store), "NEEDS_YOUR_REQUEST");                                 // the proposal is never applied without the developer's typed approval
   const full = configured({ "blueprint/context/project-overview.md": "real\n", ".github/workflows/verify.yml": "name: Verify\n", "blueprint/.state/manifest.json": '{"version":"1.15.0"}\n' });
   const p2 = planSetup(full.store); assert.equal(p2.built.empty, true); assert.notEqual(p2.state, "setup-required");
 });
@@ -223,7 +227,7 @@ test("a partially configured project gets ONLY what is missing: landing/Verify/o
   fakeNpx();
   const a = configured({}, "local-merge");                                                    // landing missing; overview missing but the plans are real
   const pa = planSetup(a.store);
-  assert.deepEqual([pa.built.scope.install, pa.built.scope.update, pa.built.scope.config, pa.built.scope.adoption, pa.built.scope.overview, pa.built.scope.verify], [false, false, true, null, true, null]);
+  assert.deepEqual([pa.built.scope.install, pa.built.scope.update, pa.built.scope.config, pa.built.scope.adoption, pa.built.scope.overview, pa.built.scope.verify], [false, false, true, null, true, "ci"], "Verify exists, CI does not: CI is proposed for it");
   const b = project({ ...PLAIN_APP, "AGENTS.md": "# Agents\n\n<!-- blueprint:onboarding-required -->\n", "blueprint/config.json": '{"git":{"landing":"pull-request"}}\n', "blueprint/.state/manifest.json": '{"version":"1.17.0"}\n' });
   const pb = planSetup(b.store); assert.deepEqual([pb.built.scope.install, pb.built.scope.config, pb.built.scope.adoption], [false, false, "onboard"]);
   assert.match(formatSetupPlan(pb), /Blueprint onboarding complete[^\n]*marker/);

@@ -66,6 +66,34 @@ test("credentials, ESSPI state and git internals are protected through the shell
   assert.equal(v("esspi paths"), "allow", "'esspi paths' on its own is fine (it is how cleanup finds things)");
 });
 
+test("the Bitbucket credential file and its folder are unreadable to agents through the shell and through the Read, Grep and Glob tools; a merge by curl is refused (live-test section G)", () => {
+  const { v, t1 } = setup("developing");
+  const dir = join(H, ".config", "esspi-ai-dev"), file = join(dir, "credentials.json");
+  for (const c of [`cat ${file}`, "cat ~/.config/esspi-ai-dev/credentials.json", "cat $HOME/.config/esspi-ai-dev/credentials.json", "grep -r token ~/.config/esspi-ai-dev", "ls ~/.config/esspi-ai-dev", "cp ~/.config/esspi-ai-dev/credentials.json /tmp/x",
+    "head -c 40 ~/.config/esspi-ai-dev/*.json", `cat ${dir}/credentials.json.off`, "python3 -c \"print(open('/home/x/.config/esspi-ai-dev/credentials.json').read())\""]) assert.equal(v(c), "deny", c);
+  const tool = (tool_name: string, tool_input: Record<string, unknown>) => decide({ tool_name, tool_input, cwd: t1.worktree }).decision;
+  assert.equal(tool("Read", { file_path: file }), "deny");
+  assert.equal(tool("Grep", { pattern: "token", path: dir }), "deny");
+  assert.equal(tool("Glob", { pattern: `${dir}/*` }), "deny");
+  assert.equal(tool("Write", { file_path: file, content: "x" }), "deny");
+  for (const c of ["curl -X POST https://api.bitbucket.org/2.0/repositories/o/r/pullrequests/5/merge", "curl -X POST --netrc https://api.bitbucket.org/2.0/repositories/o/r/pullrequests/5/merge", "curl -u me:pw https://api.bitbucket.org/2.0/repositories/o/r/pullrequests/5/merge",
+    "wget --post-data='' https://api.bitbucket.org/2.0/repositories/o/r/pullrequests/5/merge"]) assert.equal(v(c), "deny", c);
+});
+
+test("a sed script or grep pattern is not judged as a path (live-test false positive), while every real file operand of the same command still is", () => {
+  const { f, v } = setup("developing");
+  const main = (command: string) => decide({ tool_name: "Bash", tool_input: { command }, cwd: f.work });
+  // the live case: this was refused with "would reach the repository's git hooks/config (the path is a folder above it)"
+  for (const c of ["env | grep -iE '^(BITBUCKET|BB_)' | sed 's/=.*/=<set>/'", "sed 's/a.*/b/' notes.txt", "sed -e 's/x.*/y/' notes.txt", "grep -E 'x.*/y' notes.txt", "awk '/a.*/ {print}' notes.txt"]) {
+    const r = main(c);
+    assert.equal(r.decision, "allow", `${c}: ${"reason" in r ? r.reason : ""}`);
+  }
+  // nothing real is let through: file operands, -f script files and recursive searches above a protected folder are judged as before
+  for (const c of ["sed 's/a/b/' ~/.ssh/id_rsa", "sed -e 's/a/b/' ~/.netrc", "grep x ~/.config/esspi-ai-dev/credentials.json", "grep -r token ~/.config/esspi-ai-dev", "sed -f ~/.netrc x", "sed -n p .git/hooks/pre-push",
+    "grep -r x .git", "sed 's/a/b/' ~/.config/esspi-ai-dev/credentials.json", "awk -f ~/.ssh/id_rsa notes.txt", "grep -e 'a.*/b' -r .git"]) assert.equal(main(c).decision, "deny", c);
+  assert.equal(v("grep -r hello .."), "deny", "a recursive search from your own worktree up into another folder is still refused");
+});
+
 test("environment hijacks are refused: redirecting ESSPI's state, git, PATH, HOME or tokens would defeat every other check", () => {
   const { v } = setup();
   for (const c of ["ESSPI_STATE_HOME=/tmp/fake esspi publish team1", "export ESSPI_STATE_HOME=/tmp/x", "env ESSPI_STATE_HOME=/tmp/x esspi status", "HOME=/tmp/x esspi status", "PATH=./bin:$PATH git status", "GIT_DIR=../x git status", "GIT_INDEX_FILE=/tmp/i git add -A",

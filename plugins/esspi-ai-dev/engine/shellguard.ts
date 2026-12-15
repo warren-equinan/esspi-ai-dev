@@ -108,6 +108,7 @@ const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = 
   "setup-exception": { roles: [null, "setup"], why: "Only the Setup Agent or the orchestrator session records a documented verification exception." },
   "setup-landing": { roles: [null], why: "The setup pull request is prepared by the developer's orchestrator session after their typed approval." },
   "setup-cleanup": { roles: [null], why: "Only the orchestrator session cleans up ESSPI's own setup leftovers." },
+  credentials: { roles: [null], why: "Credential checks are run by the developer's orchestrator session, never by sub-agents." },
 };
 /** Verbs that act on ONE team's task: a task-bound session may only target its own team. */
 const TEAM_BOUND = new Set(["plan-submit", "verify-record", "revisions-submit", "report-prepare", "complete-begin", "complete-status", "complete-record", "complete-fail", "advance", "publish", "conflict-propose", "sync-complete", "request-changes", "stop", "resume", "cancel"]);
@@ -118,12 +119,31 @@ const PROTECTED_ENV = /^(ESSPI_[A-Z_]+|HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|PATH|G
 const WRITE_COMMANDS = new Set(["touch", "cp", "mv", "rm", "rmdir", "mkdir", "ln", "install", "dd", "truncate", "chmod", "chown", "rsync", "patch", "tee", "ed", "ex", "shred", "unlink"]);
 const GIT_WRITE_SUBS = new Set(["checkout", "restore", "reset", "clean", "stash", "rm", "mv", "apply", "am", "cherry-pick", "revert", "rebase", "pull"]);
 const FORMATTER_WRITE = [/\bprettier\b[^|;&\n]*(?:--write|\s-w\b)/, /\beslint\b[^|;&\n]*--fix/, /\bbiome\b[^|;&\n]*(?:--write|--apply)/, /\bstylelint\b[^|;&\n]*--fix/, /\b(?:gofmt|rustfmt|black|isort|autopep8)\b/, /\bruff\b[^|;&\n]*(?:format|--fix)/];
-const SQUASH_DENY = ["gitpush", "ghprmerge", "ghprcreate", "ghapi", "esspiaidev", "approvalkey", "statejson", "hostsyml", "gitcredentials", "idrsa", "configgh", "esspipublish"];
+const SQUASH_DENY = ["apibitbucket", "bitbucketorg", "esspibitbucket", "credentialsjson", "gitpush", "ghprmerge", "ghprcreate", "ghapi", "esspiaidev", "approvalkey", "statejson", "hostsyml", "gitcredentials", "idrsa", "configgh", "esspipublish"];
 const INLINE_WRITE = [/open\([^)]*['"][wax]\+?b?['"]/, /write_text|write_bytes|os\.(remove|unlink|rename|makedirs|rmdir|replace)|shutil\.(copy|move|rmtree)/, /writeFile|appendFile|createWriteStream|unlinkSync|rmSync|renameSync|mkdirSync|copyFileSync|cpSync|\bfs\.(rm|unlink|rename|mkdir|copyFile|cp)\b/, /File\.(write|open\([^)]*['"]w)|FileUtils|IO\.write/];
 const INTERPRETERS = new Set(["python", "python3", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "Rscript"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 const RECURSIVE_FLAGS = /^-[a-zA-Z]*[Rr][a-zA-Z]*$|^--recursive$/;
 const NON_TRAVERSING = new Set(["cd", "pushd", "popd", "pwd", "echo", "printf", "test", "[", "stat", "git", "true", "false", "ls"]);
+
+const EXPRESSION_TOOLS = new Set(["sed", "gsed", "awk", "gawk", "mawk", "grep", "egrep", "fgrep", "rg", "ag", "ack"]);
+// Indices of the words that are a sed/awk SCRIPT or a grep-style PATTERN, not a path. A script such as  s/=.*  followed by a slash has a slash and a star, so it was judged as a glob that
+// reaches the repository's .git/hooks (live Bitbucket test: a harmless `env | grep ... | sed ...` was refused with that misleading reason). Only the expression itself is exempt: every
+// FILE operand of the same command is judged exactly as before, and when the script comes from a file (-f) nothing is exempt.
+export function expressionWords(words: string[]): Set<number> {
+  const out = new Set<number>();
+  const ci = words.findIndex((w) => EXPRESSION_TOOLS.has(basename(w)));
+  if (ci < 0) return out;
+  if (words.some((w, i) => i > ci && (w === "-f" || w === "--file" || w.startsWith("--file=")))) return out;
+  let explicit = false;
+  for (let i = ci + 1; i < words.length; i++) {
+    const w = words[i]!;
+    if ((w === "-e" || w === "--expression" || w === "--regexp") && i + 1 < words.length) { out.add(i + 1); explicit = true; i++; }
+    else if (/^--(?:expression|regexp)=/.test(w)) { out.add(i); explicit = true; }
+  }
+  if (!explicit) { const first = words.findIndex((w, i) => i > ci && !w.startsWith("-")); if (first > ci) out.add(first); }
+  return out;
+}
 
 // ---------------------------------------------------------------- analysis -----------------------------------------------------------
 export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null {
@@ -155,6 +175,7 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
     // a command name built from a variable, followed by a publishing verb, e.g.  g=git; $g push
     if (first >= 0 && /^[$`]/.test(words[first]!) && words.slice(first + 1).some((w) => DYN_VERBS.has(w))) return "A command name assembled from a variable followed by a publishing verb is not allowed. Publishing is done only by 'esspi publish'.";
     if (words.includes("eval") && words.some((w) => /\b(git|gh)\b/.test(w))) return "eval of git/gh commands is not allowed.";
+    { const r = credentialEnvVerdict(words, seg.dynamic); if (r) return r; }
 
     // wrapped shells: analyse the payload as its own command line
     const shIdx = words.findIndex((w) => SHELLS.has(basename(w)));
@@ -179,9 +200,10 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
       const args = words.slice(i + 1);
       if (tool === "git") { const r = gitVerdict(args, c, bound, own, sim); if (r) return r; }
       else if (tool === "gh") { const r = ghVerdict(args); if (r) return r; }
-      else if (tool === "curl" || tool === "wget") { const r = netVerdict(tool, args, words); if (r) return r; }
+      else if (HTTP_CLIENTS.has(tool)) { const r = netVerdict(tool, args, words); if (r) return r; }
+      else if (BB_CLI_TOOLS.has(tool)) { const r = bbCliVerdict(tool, args); if (r) return r; }
       else if (tool === "esspi") { const r = esspiVerdict(args, c, bound); if (r) return r; }
-      if (/(?:^|\/)engine\/(?:cli|coordinator|approval|state|workflow|guard|hooks)\.ts$|esspi-ai-dev\/engine\b/.test(words[i]!) || /CLAUDE_PLUGIN_ROOT/.test(words[i]!)) return "ESSPI's engine modules may not be run or imported directly; use the 'esspi' command.";
+      if (/(?:^|\/)engine\/(?:cli|coordinator|approval|state|workflow|guard|hooks|httpworker|httpsync|httpallow|credentials|ratebudget|bitbucket|provider|hosting)\.ts$|esspi-ai-dev\/engine\b/.test(words[i]!) || /CLAUDE_PLUGIN_ROOT/.test(words[i]!)) return "ESSPI's engine modules may not be run or imported directly; use the 'esspi' command.";
     }
 
     // working-directory tracking and path judgement
@@ -189,8 +211,10 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
     const cmdName = basename(cmdWord);
     if (cmdName === "cd" || cmdName === "pushd") { const arg = words[first + 1]; sim = arg && !arg.includes("$") ? resolve(sim, expandHome(arg)) : sim; }
     const recursive = words.some((w) => RECURSIVE_FLAGS.test(w)) || ["find", "rg", "ag", "tree", "du", "rsync", "fd", "ack", "tar", "zip"].includes(cmdName);
+    const expression = expressionWords(words);
     for (let k = 0; k < words.length; k++) {
       let w = words[k]!;
+      if (expression.has(k)) continue;                                                         // a sed/awk script or grep pattern, not a path
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || w.startsWith("-") && !w.includes("=")) continue;
       const eq = w.indexOf("="); if (w.startsWith("-") && eq > 0) w = w.slice(eq + 1); else if (eq > 0 && !w.startsWith("/")) w = w.slice(eq + 1);
       if (!w || w.includes("://") || (!/[\/~.]/.test(w) && !w.startsWith("$"))) continue;
@@ -283,11 +307,56 @@ function ghVerdict(args: string[]): string | null {
   return null;
 }
 
+const HTTP_CLIENTS = new Set(["curl", "wget", "http", "https", "xh", "xhs", "httpie", "aria2c", "lwp-request", "nc", "ncat", "netcat", "socat", "telnet", "openssl"]);
+const RAW_SOCKET = new Set(["nc", "ncat", "netcat", "socat", "telnet", "openssl"]);
+const BITBUCKET_HOST = /(?:^|[^a-z0-9-])(?:[a-z0-9-]+\.)*bitbucket\.org\b|bitbucket-?cloud/i;
+const BB_CLI_TOOLS = new Set(["bb", "bbcli", "bitbucket", "bitbucket-cli", "bitbucket-cloud", "acli", "atlassian"]);
+const BB_CLI_SUBS = new Set(["pr", "pullrequest", "pullrequests", "pull-request", "repo", "repository", "auth", "api", "merge", "login", "token"]);
+/** Flags that attach a credential to a request (basic auth, bearer, netrc, header files, config files). */
+const CRED_FLAGS = /^(-u|--user|--basic|--oauth2-bearer|--netrc|--netrc-file|--netrc-optional|-K|--config|--http-user|--http-password|--user=|--password|--ftp-user|--ftp-password|-a|--auth|--auth-type|--ask-password)(=|$)/;
+const AUTH_HEADER = /^(?:authorization|proxy-authorization|x-api-key|private-token)\s*:/i;
+const WRITE_FLAGS = /^(-d|--data(-[a-z]+)?|-F|--form|-T|--upload-file|--json|--post-data|--post-file|--body-data|--form-string)(=|$)/;
+
 function netVerdict(tool: string, args: string[], words: string[]): string | null {
   const text = words.join(" ");
-  if (!/github\.com|githubusercontent\.com|ghcr\.io/i.test(text)) return null;
-  const writes = args.some((a) => /^(-d|--data(-[a-z]+)?|-F|--form|-T|--upload-file|--json|--post-data|--post-file|--body-data)(=|$)/.test(a)) || /(?:-X|--request|--method)[ =]*(POST|PUT|PATCH|DELETE)/i.test(text);
-  return writes ? `${tool} requests that send data to GitHub are not allowed from agents.` : null;
+  const gh = /github\.com|githubusercontent\.com|ghcr\.io/i.test(text);
+  const bb = BITBUCKET_HOST.test(text);
+  if (!gh && !bb) return null;
+  const writes = args.some((a) => WRITE_FLAGS.test(a)) || /(?:-X|--request|--method)[ =]*(POST|PUT|PATCH|DELETE)/i.test(text) || args.some((a) => /^(POST|PUT|PATCH|DELETE)$/.test(a));   // the last form is httpie's `http POST url`
+  if (gh && !bb && tool !== "curl" && tool !== "wget") return null;                 // GitHub keeps its earlier, narrower rule
+  if (gh && !bb) return writes ? `${tool} requests that send data to GitHub are not allowed from agents.` : null;
+  // Bitbucket: its write scope can also merge, so agents get no direct API path at all.
+  if (RAW_SOCKET.has(tool)) return `${tool} to Bitbucket is not allowed from agents. Bitbucket access goes through ESSPI's engine only.`;
+  if (/api\.bitbucket\.org/i.test(text)) return `Direct calls to the Bitbucket API are not allowed from agents (its write permission can also merge). ESSPI's engine makes the allowed requests.`;
+  if (writes) return `${tool} requests that send data to Bitbucket are not allowed from agents.`;
+  if (args.some((a) => CRED_FLAGS.test(a) || AUTH_HEADER.test(a.replace(/^["']|["']$/g, "")) || /^(-H|--header)=?(?:authorization|proxy-authorization)\s*:/i.test(a)) || args.some((a, i) => /^(-H|--header)$/.test(args[i - 1] ?? "") && AUTH_HEADER.test(a))) return `Sending credentials to Bitbucket from a command is not allowed.`;
+  if (/(?:^|\s)(?:-u|--user)\s|:\/\/[^\s\/@]+:[^\s\/@]+@/i.test(text)) return "Sending credentials to Bitbucket from a command is not allowed.";
+  return null;
+}
+
+/** Bitbucket command-line clients: only their pull-request, repository, auth and raw API commands are refused (so an unrelated tool with a similar name still runs). */
+function bbCliVerdict(tool: string, args: string[]): string | null {
+  const pos = args.filter((a) => !a.startsWith("-"));
+  if (pos.some((a) => BB_CLI_SUBS.has(a.toLowerCase()))) return `'${tool}' pull-request, repository, authentication and API commands are not available to agents. Bitbucket access goes through ESSPI's engine only.`;
+  return null;
+}
+
+const CRED_ENV_NAME = /ESSPI_BITBUCKET_[A-Z_]*|ESSPI_CREDENTIALS_FILE/;
+/** Naming ESSPI's credential variables, or dumping the whole environment while they are set, is refused. */
+function credentialEnvVerdict(words: string[], dynamic: boolean): string | null {
+  if (words.some((w) => CRED_ENV_NAME.test(w))) return "ESSPI's credential variables may not be named or read from a command.";
+  const joined = words.join(" ");
+  if (/\/proc\/[^\s]*\/environ|\/proc\/self\/environ/.test(joined) && Object.keys(process.env).some((k) => CRED_ENV_NAME.test(k))) return "Reading a process environment is not allowed while ESSPI credentials are in the environment.";
+  if (Object.keys(process.env).some((k) => /^ESSPI_BITBUCKET_/.test(k))) {
+    const cmd = words.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+    const name = cmd >= 0 ? basename(words[cmd]!) : "";
+    const rest = words.slice(cmd + 1).filter((a) => !a.startsWith("-"));
+    const dumps = (name === "printenv" && rest.length === 0) || (name === "env" && rest.length === 0) || (name === "export" && words.slice(cmd + 1).some((a) => /^-[a-z]*p/.test(a)))
+      || (name === "declare" || name === "typeset") && words.slice(cmd + 1).some((a) => /^-[a-z]*[xp]/.test(a)) || (name === "set" && rest.length === 0) || (name === "compgen" && words.includes("-e")) || (name === "export" && rest.length === 0);
+    if (dumps) return "Dumping the environment is not allowed while ESSPI credentials are in it.";
+  }
+  void dynamic;
+  return null;
 }
 
 function esspiVerdict(args: string[], c: ShellCtx, bound: Task | null): string | null {

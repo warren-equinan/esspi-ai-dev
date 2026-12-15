@@ -10,7 +10,7 @@ import { dispatchHeadless, preflight, runJob } from "../plugins/esspi-ai-dev/eng
 import { headSha, isClean } from "../plugins/esspi-ai-dev/engine/git.ts";
 import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
 import type { Task } from "../plugins/esspi-ai-dev/engine/types.ts";
-import { advanceOrigin, BIN, commitIn, fakeProvider, makeFixture, sh } from "./helpers.ts";
+import { advanceOrigin, BIN, commitIn, fakeProvider, hostedAs, makeFixture, sh } from "./helpers.ts";
 
 const PASS = { checks: [{ name: "unit tests", required: true, status: "passed" as const, evidence: "12 passed" }], findings: [] };
 const scheduled = { force: true, scheduled: true } as const;
@@ -26,6 +26,7 @@ function boot(config: object = {}) {
   writeFileSync(store.configFile, JSON.stringify({ conflicts: { dispatch: "headless", autoMinor: true }, ...config }));
   const t = startTeam(store, { team: "1", title: "Develop the header" });
   const prov = fakeProvider(); setProviderOverride(prov);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   const wrapper = join(f.root, "claude"); writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`); chmodSync(wrapper, 0o755);
   const log = join(f.root, "fake.log");

@@ -10,10 +10,11 @@ const tilde = (p: string): string => (p.startsWith(homedir()) ? "~" + p.slice(ho
 export interface Recommended { permissions: { deny: string[]; blockWritesOutsideWorkingDirectories: true } }
 
 export function recommendedPermissions(extraProtected: string[] = []): Recommended {
-  const reads = [stateHome(), ...credentialPaths(extraProtected)].map((p) => `Read(${tilde(p)}${/\.(json|yml)$|credentials$|netrc$/.test(p) ? "" : "/**"})`);
+  const reads = [stateHome(), ...credentialPaths(extraProtected)].map((p) => `Read(${tilde(p)}${/\.(json|yml)$|credentials(\.json)?$|netrc$/.test(p) ? "" : "/**"})`);
   const bash = [
     "git push *", "git * push *",                                                                     // verified live: direct, -c option, variable and quote-split forms
     "gh pr merge *", "gh pr create *", "gh pr close *", "gh pr edit *", "gh pr review *", "gh pr ready *",
+    "curl *api.bitbucket.org*", "wget *api.bitbucket.org*", "curl * -u *bitbucket*", "curl *bitbucket.org* -X *", "curl *bitbucket.org* --request *", "curl *bitbucket.org* -d *", "curl *bitbucket.org* --data*",   // Bitbucket's write scope can also merge: ESSPI's engine is the only caller
     "gh repo delete *", "gh release *", "gh workflow run *", "gh secret *", "gh auth token *",
   ].map((c) => `Bash(${c})`);
   return { permissions: { deny: [...new Set([...reads, ...bash])], blockWritesOutsideWorkingDirectories: true } };

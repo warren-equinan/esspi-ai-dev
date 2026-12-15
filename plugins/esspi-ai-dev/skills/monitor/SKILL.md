@@ -9,7 +9,7 @@ allowed-tools: Bash(esspi *)
 Arguments: `$ARGUMENTS`
 
 The monitor is Claude Code's native status line, drawn by ESSPI from its own state files: every stage of the team's workflow, which one is running, what waits for the developer, per-stage
-times, the current activity, tokens, elapsed time and the Git branch. It refreshes every 2 seconds and updates in place. It makes no model request and reads no Git, GitHub or transcript data when drawing.
+times, the current activity, tokens, elapsed time and the Git branch. It refreshes every 2 seconds and updates in place. It makes no model request and reads no Git, Git-host or transcript data when drawing.
 
 - `status` (or no argument): run `esspi statusline status` and show it.
 - `compact` / `detailed`: run `esspi statusline compact` or `esspi statusline detailed`. Detailed (the default) shows every stage; compact shows three lines.

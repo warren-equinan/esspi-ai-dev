@@ -9,12 +9,13 @@ import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
 import { startPreview } from "../plugins/esspi-ai-dev/engine/preview.ts";
 import { computeMetrics } from "../plugins/esspi-ai-dev/engine/metrics.ts";
 import { disable, enable, workspaceFile } from "../plugins/esspi-ai-dev/engine/workspace.ts";
-import { BIN, advanceOrigin, fakeProvider, makeFixture, sh } from "./helpers.ts";
+import { BIN, advanceOrigin, fakeProvider, hostedAs, makeFixture, sh } from "./helpers.ts";
 
 function boot() {
   const f = makeFixture(); const store = openStore(f.work);
   const t1 = startTeam(store, { team: "1", title: "Develop the header" });
   const prov = fakeProvider(); setProviderOverride(prov);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   return { f, store, t1, prov };
 }

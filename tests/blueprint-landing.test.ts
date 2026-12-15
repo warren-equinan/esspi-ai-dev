@@ -16,7 +16,7 @@ import { recoverTask } from "../plugins/esspi-ai-dev/engine/recover.ts";
 import { applyLanding, planLanding, SETUP_BRANCH } from "../plugins/esspi-ai-dev/engine/setup-landing.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import type { Task } from "../plugins/esspi-ai-dev/engine/types.ts";
-import { advanceOrigin, commitIn, fakeProvider, makeFixture, sh, type Fixture } from "./helpers.ts";
+import { advanceOrigin, commitIn, fakeProvider, hostedAs, makeFixture, sh, type Fixture } from "./helpers.ts";
 
 const CFG = (extra: object = {}, git: object = { landing: "pull-request", featureBranchPrefix: "feature/" }) => `${JSON.stringify({ schemaVersion: 1, git, ...extra }, null, 2)}\n`;
 const throwsCode = (fn: () => unknown, code: string, re?: RegExp) => assert.throws(fn, (e: Error & { code?: string }) => e.code === code && (!re || re.test(e.message)), `expected ${code}`);
@@ -28,6 +28,7 @@ function oldBlueprint(): { f: Fixture; store: Store } {
   writeFileSync(join(f.work, "blueprint", ".state", "manifest.json"), '{"version":"1.9.0"}\n');
   sh(f.work, "add", "-A"); sh(f.work, "commit", "-q", "-m", "old blueprint"); sh(f.work, "push", "-q", "origin", "main");
   const store = openStore(f.work); connectRepo(store);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });   // so the (fake) provider is used
   return { f, store };
 }

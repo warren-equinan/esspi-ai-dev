@@ -23,6 +23,11 @@ import { discover, formatReport } from "../scripts/setup-project.ts";
 import { checkBaseline } from "./blueprint.ts";
 import { applyLanding, finishSetup, formatLanding, formatSetupPlan, planLanding, planSetup, prepareSetup, recordVerifyException, setupBlockers } from "./setup-landing.ts";
 import { cleanupSetup } from "./setup-cleanup.ts";
+import { detectConfigOf, detectHosting, blockedMessage, driftMessage, describeIdentity, identityOfMeta, selectedRemote } from "./hosting.ts";
+import { nounFor } from "./provider.ts";
+import { prCell, prReportLine } from "./display.ts";
+import { credentialsPath, resolveCredential, assessFileSafety } from "./credentials.ts";
+import { lstatSync } from "node:fs";
 import { historyCommand, resolveTaskRef } from "./history.ts";
 import { abortJob, beginJob, failJob, finishJob, jobLine, jobStatusText, postPendingComments } from "./conflictjob.ts";
 import { dispatchHeadless, hookCanary, preflight, runJob } from "./conflictrun.ts";
@@ -79,7 +84,7 @@ function statusText(store: Store, scope: string): string {
   if (!tasks.length) return `No active tasks for ${scope}. Start one with: /esspi-ai-dev:team <n> "<what to build>"`;
   const rows = [["TEAM", "TASK", "STATE", "SYNC", "PR", "PREVIEW", "TITLE"]];
   for (const t of tasks) {
-    rows.push([`team${t.team}`, t.id, t.state, t.sync.state, t.pr?.number ? `#${t.pr.number} ${t.pr.state ?? ""}${t.pr.ci ? ` ci:${t.pr.ci}` : ""}` : "-", previewCell(t), t.title]);
+    rows.push([`team${t.team}`, t.id, t.state, t.sync.state, prCell(t), previewCell(t), t.title]);
   }
   const out = [table(rows)];
   for (const t of tasks) {
@@ -87,7 +92,7 @@ function statusText(store: Store, scope: string): string {
     if (p) out.push(`\nteam${t.team} needs you: ${p.what}`);
     if (t.state === "QUEUED") out.push(`\nteam${t.team} is queued: ${t.sync.note ?? "waiting for another team's merge"}`);
     if (t.blockedReason) out.push(`team${t.team} ${t.state}: ${t.blockedReason}`);
-    if (t.pr?.lastError) out.push(`team${t.team} GitHub status is UNKNOWN (${t.pr.lastError}); publishing is blocked until it can be verified.`);
+    if (t.pr?.lastError) out.push(`team${t.team} ${nounFor(s.repo?.provider)} status is UNKNOWN (${t.pr.lastError}); publishing is blocked until it can be verified.`);
     const jl = jobLine(t); if (jl && !["published", "superseded"].includes(t.conflictJob!.state)) out.push(`team${t.team} ${jl}`);
   }
   for (const t of tasks) if (t.state !== "QUEUED" && !existsSync(t.worktree)) out.push(`\nteam${t.team} WORKTREE MISSING (${t.worktree}). Committed work is safe on ${t.branch}. Run from the main checkout: esspi recover team${t.team} --dry-run`);
@@ -95,7 +100,7 @@ function statusText(store: Store, scope: string): string {
   if (s.repo) {                                                                    // local refs only (no network): says whether new teams could start and where a pending setup PR stands
     const b = checkBaseline(store, { fetch: false });
     out.push(b.ok ? `Blueprint landing: READY on ${b.ref} (${b.sha.slice(0, 8)}, Blueprint ${b.version}, git.landing pull-request).`
-      : `Blueprint landing: NOT READY on ${b.ref}: ${b.problems[0] ?? "unknown"}. New teams cannot start; run /esspi-ai-dev:setup.${s.setup?.pr ? ` Setup PR #${s.setup.pr.number}: ${s.setup.pr.url} (merge it in GitHub, then fetch).` : ""}`);
+      : `Blueprint landing: NOT READY on ${b.ref}: ${b.problems[0] ?? "unknown"}. New teams cannot start; run /esspi-ai-dev:setup.${s.setup?.pr ? ` Setup PR #${s.setup.pr.number}: ${s.setup.pr.url} (merge it in ${nounFor(s.repo?.provider)}, then fetch).` : ""}`);
   }
   const notes = unseenFor(s, "main");
   if (notes.length) { out.push(`\nSince you last looked:\n${formatNotes(notes)}`); store.mutate((st) => markDelivered(st, "main", notes.map((n) => n.id))); }
@@ -112,7 +117,7 @@ function reportText(store: Store, scope: string): string {
     t.plan ? `  plan: v${t.plan.version} (${shortHash(t.plan.hash)})` : "  plan: none",
     t.verification ? `  verification: ${t.verification.passed ? "PASSED" : "NOT PASSED"} (${t.verification.requiredCount} required checks, ${t.verification.findings.length} findings) at code ${shortHash(t.verification.codeId)}` : "  verification: none",
     t.report ? `  report: ${t.report.file}` : "  report: none",
-    t.pr?.url ? `  PR: ${t.pr.url} (${t.pr.state}, ci ${t.pr.ci ?? "?"}, review ${t.pr.reviewDecision ?? "none"})` : "  PR: none",
+    prReportLine(t),
   ].join("\n")).join("\n\n");
 }
 
@@ -127,7 +132,7 @@ export function assertStatePresent(store: Store): void {
   throw new EsspiError("STATE_MISSING", `ESSPI's state for this repository is missing or hidden, but team worktrees exist (${names.join(", ")}). Most likely the state folder was deleted or moved, or 'esspi' is running inside a restricted environment that hides it (for example, your own Claude Code sandbox: exclude 'esspi *' there) (${store.ctx.stateDir}). Refusing to continue: working from an empty state could create duplicate teams or lose approvals.`);
 }
 
-const STATE_FREE_VERBS = new Set(["help", "setup-check", "setup-landing", "setup-prepare", "setup-finish", "setup-exception", "setup-cleanup", "statusline", "paths", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
+const STATE_FREE_VERBS = new Set(["help", "setup-check", "setup-landing", "setup-prepare", "setup-finish", "setup-exception", "setup-cleanup", "statusline", "paths", "credentials", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
 
 export function main(argv: string[]): number {
   const args = [...argv];
@@ -150,27 +155,31 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs <teamN|task id> | report <teamN|task id> | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-status, complete-record, complete-fail, advance, feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs <teamN|task id> | report <teamN|task id> | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-status, complete-record, complete-fail, advance, feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
     if (!STATE_FREE_VERBS.has(verb)) assertStatePresent(store);
+    const hostNoun = (): string => { try { return nounFor(store.read().repo?.provider); } catch { return "the Git host"; } };
 
     switch (verb) {
       case "setup-check": {
         const apply = has(args, "--apply");
         if (apply) { consumeAuthorization(store, "setup-apply", "*", []); if (args.includes("--enable-workspace")) consumeAuthorization(store, "workspace", "enable", []); }
-        const cleaned = cleanupSetup(store);                        // a merged setup PR is confirmed with GitHub, then ESSPI's own setup worktree/branch are removed
+        const cleaned = cleanupSetup(store);                        // a merged setup PR is confirmed with the Git host, then ESSPI's own setup worktree/branch are removed
         const plan = planSetup(store);                              // read-only: fetches the remote, judges the COMMITTED target (never the working tree)
-        const report = discover(store.ctx, { assessment: plan.built.a });
+        const report = discover(store.ctx, { assessment: plan.built.a, detect: detectConfigOf(store), configFile: store.configFile, remote: selectedRemote(store, flag(args, "--remote")) ?? undefined });
         report.blockers.push(...setupBlockers(plan));
         const monitorPlan = planStatusline(store.ctx.repoRoot);                       // read-only: the live monitor's proposal (only the user-level statusLine entry)
         print(json ? JSON.stringify({ ...report, setup: { state: plan.state, id: plan.built.id, items: plan.built.a?.items ?? [], scope: plan.built.scope, steps: plan.steps, blockers: plan.built.blockers }, cleanup: cleaned, monitor: monitorPlan }, null, 2)
           : `${formatReport(report)}\n\n${cleaned.action === "cleaned" || cleaned.action === "kept" && cleaned.detail.includes("merged") ? `${cleaned.detail}\n\n` : ""}${formatSetupPlan(plan)}\n\n${formatStatuslinePlan(monitorPlan)}`);
         if (apply) {
-          if (report.blockers.length) { print("\nNot saving: blockers must be resolved first."); return 2; }
+          const driftNote = driftMessage(store.read().repo);                                 // revalidating a moved remote is exactly what apply does, so that one note is not a reason to stop
+          if (report.blockers.some((b) => b !== driftNote)) { print("\nNot saving: blockers must be resolved first."); return 2; }
           const wantWs = has(args, "--enable-workspace");
-          const meta = connectRepo(store, { remote: flag(args, "--remote"), target: flag(args, "--target") });
+          const before = store.read().repo;
+          const meta = connectRepo(store, { remote: flag(args, "--remote"), target: flag(args, "--target"), revalidate: true });
+          if (before && describeIdentity(identityOfMeta(before)) !== describeIdentity(identityOfMeta(meta))) print(`\nRevalidated and switched: ${describeIdentity(identityOfMeta(before))} -> ${describeIdentity(identityOfMeta(meta))}. Tasks and pull requests that already exist keep belonging to the repository they were created for; they are still read from there. New teams and publishing now use the new repository.`);
           if (wantWs) print(wsEnable(store));
           store.mutate((s) => { if (s.repo) s.repo.validatedAt = new Date().toISOString(); });
           print(`\nSaved non-secret repository metadata (${meta.provider}, target ${meta.targetRef}). No remote changes were made.`);
@@ -185,9 +194,9 @@ export function main(argv: string[]): number {
       }
       case "setup-finish": {
         const r = finishSetup(store);
-        print(r.already ? `Setup PR #${r.pr.number} is already open: ${r.pr.url}. Merge it in GitHub; ESSPI removes its setup worktree and branch after GitHub confirms the merge.`
+        print(r.already ? `Setup PR #${r.pr.number} is already open: ${r.pr.url}. Merge it in ${hostNoun()}; ESSPI removes its setup worktree and branch after ${hostNoun()} confirms the merge.`
           : [`Setup branch ${r.branch} pushed${r.rebased ? " (rebased onto the moved target first)" : ""}. ${r.created ? "Opened" : "Found"} setup PR #${r.pr.number}: ${r.pr.url}`, `Changed: ${r.changed.join(", ")}`, ...(r.warnings.length ? ["Warnings (not blocking):", ...r.warnings.map((w) => `  - ${w}`)] : []),
-            "This is NOT a merge and nothing was pushed to the target branch. Review it and squash-merge it in GitHub; ESSPI then removes its setup worktree and branch once GitHub confirms the merge into the target. Run /esspi-ai-dev:setup afterwards to confirm READY."].join("\n"));
+            `This is NOT a merge and nothing was pushed to the target branch. Review it and squash-merge it in ${hostNoun()}; ESSPI then removes its setup worktree and branch once ${hostNoun()} confirms the merge into the target. Run /esspi-ai-dev:setup afterwards to confirm READY.`].join("\n"));
         return 0;
       }
       case "setup-exception": { print(recordVerifyException(store, args.join(" "))); return 0; }
@@ -198,7 +207,7 @@ export function main(argv: string[]): number {
         if (sub !== "apply") throw new EsspiError("BAD_ARGS", "esspi setup-landing [plan|apply]");
         const r = applyLanding(store);
         print([`Setup branch ${r.branch} pushed. ${r.created ? "Opened" : "Found"} setup PR #${r.pr.number}: ${r.pr.url}`, `Changed: ${r.changed.join(", ")}${r.upgraded ? "  (AI Blueprint upgraded to the pinned version)" : ""}`,
-          "This is NOT a merge and nothing was pushed to the target branch. Review it and squash-merge it in GitHub; then run /esspi-ai-dev:setup again to confirm READY."].join("\n")); return 0;
+          `This is NOT a merge and nothing was pushed to the target branch. Review it and squash-merge it in ${hostNoun()}; then run /esspi-ai-dev:setup again to confirm READY.`].join("\n")); return 0;
       }
       case "statusline": {
         const sub = args[0] ?? "status";
@@ -218,7 +227,7 @@ export function main(argv: string[]): number {
         ensureWatcher(store);                                                          // monitoring is automatic while a team is active
         if (t.state === "QUEUED") {
           print(json ? JSON.stringify(t, null, 2) : [`Team ${t.team} QUEUED task ${t.id}: ${t.title}`, `It waits for: ${(t.dependsOn ?? []).map((id) => { const d = store.read().tasks[id]; return d ? `team ${d.team} (${d.title})` : id; }).join(", ")}.`,
-            "No worktree exists yet. When GitHub confirms the merge, the next status/monitor poll creates the worktree from the updated target and starts this team. Nothing for you to do now; check with: /esspi-ai-dev:coordinator all status"].join("\n"));
+            `No worktree exists yet. When ${hostNoun()} confirms the merge, the next status/monitor poll creates the worktree from the updated target and starts this team. Nothing for you to do now; check with: /esspi-ai-dev:coordinator all status`].join("\n"));
           return 0;
         }
         print(json ? JSON.stringify(t, null, 2) : [
@@ -277,6 +286,25 @@ export function main(argv: string[]): number {
         const r = specRecover(store, args[0] ?? "");
         print(r.action === "recovered" ? `SPEC RECOVERED: ${r.detail}` : r.action === "not-needed" ? r.detail : `NOT RECOVERED: ${r.detail}`);
         return r.action === "refused" ? 3 : 0;
+      }
+      case "credentials": {
+        // Read-only, never prints a token: where the credential file is, whether it is safe, and which entry (if any) matches this repository.
+        if ((args[0] ?? "check") !== "check") { print("credentials: check"); return 64; }
+        const rname = selectedRemote(store, flag(args, "--remote"));
+        if (!rname) { print("No remote is selected: several remotes exist (or the one you named does not). Pass --remote <name>, or set \"remote\" in your ESSPI config.json (esspi paths shows where)."); return 3; }
+        const h = detectHosting(store, rname);
+        if (h.id === "github") { print("This repository is hosted on GitHub; ESSPI uses the GitHub CLI's own login (gh auth status). No ESSPI credential file is involved."); return 0; }
+        if (h.id !== "bitbucket-cloud" || !h.ref) { print(blockedMessage(store, { provider: h.id, host: h.ref?.host, owner: h.ref?.owner, repo: h.ref?.repo } as never) ?? "This repository's Git host is not recognised."); return 3; }
+        const file = credentialsPath();
+        const lines = [`Credential file: ${file}`];
+        let present = true; try { lstatSync(file); } catch { present = false; }
+        if (present) { const sf = assessFileSafety(file); lines.push(sf.ok ? "File permissions: OK (only your account can read it)." : `File permissions: UNSAFE - ${sf.problems.join("; ")}`); for (const w of sf.warnings) lines.push(`Warning: ${w}`); }
+        else lines.push("File: not found.");
+        const r = resolveCredential(h.ref.host, h.ref.owner, h.ref.repo);
+        if (r.ok) { lines.push(`Matched: ${r.cred.source === "file" ? `entry "${r.cred.matchKey}"` : "environment variables"}, type ${r.cred.type}, ${r.cred.label}. The token is never displayed.`); for (const w of r.warnings) lines.push(`Warning: ${w}`); }
+        else lines.push(r.detail);
+        print(lines.join("\n"));
+        return r.ok ? 0 : 3;
       }
       case "paths": {
         const c = store.ctx;
@@ -351,7 +379,7 @@ export function main(argv: string[]): number {
         const token = flag(args, "--token") ?? ""; const reason = flag(args, "--reason") ?? ""; const needs = has(args, "--needs-changes");
         print(completeFail(store, args[0] ?? "", token, reason, needs)); return 0;
       }
-      case "publish": { const r = publish(store, args[0] ?? ""); print(`${r.created ? "Created" : "Updated"} PR #${r.pr.number}: ${r.pr.url}\nThis is NOT a merge. CI and human review happen in GitHub; a human merges.`); return 0; }
+      case "publish": { const r = publish(store, args[0] ?? ""); print(`${r.created ? "Created" : "Updated"} PR #${r.pr.number}: ${r.pr.url}\nThis is NOT a merge. CI and human review happen in ${hostNoun()}; a human merges.`); return 0; }
       case "pr-status": { tick(store, { force: true }); print(reportText(store, args[0] ?? "all")); return 0; }
       case "feedback-route": {
         const cls = args[1] as "minor" | "substantive" | "material";
@@ -361,7 +389,7 @@ export function main(argv: string[]): number {
       case "monitor": {
         if (args[0] === "status") {
           const c = store.read().monitor.calls;
-          print([monitorStatus(store).line, ...(c ? [`Requests since ${c.since}: git fetch ${c.fetch}, gh pr view ${c.prView}; PR reads reused instead of requested again ${c.prReused}; scheduled PR checks that were not due ${c.prNotDue}.`] : [])].join("\n"));
+          print([monitorStatus(store).line, ...(c ? [`Requests since ${c.since}: git fetch ${c.fetch}, provider PR reads ${c.prView} (of which batch reads ${c.batchRead ?? 0}), CI reads ${c.ciRead ?? 0}; PR reads reused instead of requested again ${c.prReused}; scheduled PR checks that were not due ${c.prNotDue}.`] : [])].join("\n"));
           return 0;
         }
         if (args[0] === "start") { print(ensureWatcher(store).line); return 0; }

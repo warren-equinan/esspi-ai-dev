@@ -103,7 +103,7 @@ function jobHint(task: import("./types.ts").Task): string {
   return line ? ` — ${line}${j.state === "queued" || j.state === "needs-approval" ? `; at a safe checkpoint run: esspi conflict-job begin team${task.team}` : ""}` : "";
 }
 
-/** SessionStart: lazily reconcile with GitHub and tell the session what is waiting. */
+/** SessionStart: lazily reconcile with the Git host and tell the session what is waiting. */
 export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
   if (process.env.ESSPI_JOB_TOKEN) {
     try { markHook(new Store(resolveRepo(input.cwd ?? process.cwd())).ctx.stateDir, process.env.ESSPI_JOB_TOKEN, "session"); } catch { /* no repository: nothing to prove */ }
@@ -120,7 +120,7 @@ export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
   try {
     const t = tick(store);
     if (t.changes.length) lines.push(...t.changes.map((c) => `changed: ${c}`));
-    if (t.offline) lines.push(`GitHub unreachable: ${t.reason}`);
+    if (t.offline) lines.push(`Git host unreachable: ${t.reason}`);
     for (const task of Object.values(store.read().tasks)) {
       if (isTerminal(task.state)) continue;
       const p = describePending(task);

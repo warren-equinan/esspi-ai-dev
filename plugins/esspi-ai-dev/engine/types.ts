@@ -1,4 +1,5 @@
 // Shared types and constants for the ESSPI coordinator.
+import type { ProviderId } from "./provider.ts";
 
 export const STATES = [
   "IDLE", "QUEUED", "INITIALIZING", "ANALYZING", "PLANNING", "WAITING_PLAN_APPROVAL", "DEVELOPING",
@@ -47,6 +48,9 @@ export interface PrRecord {
   mergeable?: string;
   lastCheckedAt?: string;
   lastError?: string;
+  /** Bitbucket (Beta.12): the provider's "updated" stamp of the PR, and when CI was last read. They let the monitor re-read CI only when something changed, or when the settled interval has passed (a pipeline rerun on the same commit changes neither the SHA nor the PR stamp reliably). */
+  stamp?: string;
+  ciCheckedAt?: string;
 }
 
 export const PREVIEW_STATES = ["NOT_STARTED", "STARTING", "READY", "STALE", "STOPPED", "FAILED"] as const;
@@ -86,6 +90,9 @@ export interface Task {
   worktree: string;
   runDir: string; // <worktree>/.esspi/run for new tasks (older tasks may still point at <repo>/.claude/esspi-runs/<id>); excluded from Git and the code identity
   remote: string;
+  /** Beta.12: which provider and repository this task was started against ("workspace/repo"). Absent on tasks created before Beta.12. Never a credential. */
+  /** Which Git host and repository this task (and so its PR) belongs to; fixed when the task starts and never rewritten. Beta.11 tasks have none until a reconnect backfills it. */
+  hosting?: { provider: ProviderId; host?: string; repo?: string };
   targetRef: string; // e.g. origin/main
   baseSha: string;
   createdAt: string;
@@ -224,7 +231,7 @@ export interface Notification { id: string; at: string; team?: string; level: "i
 export interface TeamSlot { id: string; activeTaskId: string | null; lastTaskId?: string }
 
 export interface RepoMeta {
-  provider: "github" | "unknown";
+  provider: ProviderId;
   remote: string;
   host?: string;
   owner?: string;
@@ -232,6 +239,8 @@ export interface RepoMeta {
   targetRef: string;
   validatedAt?: string;
   account?: string;
+  /** Set when the selected remote's URL now points somewhere else than the identity above (for example a GitHub-to-Bitbucket move). Nothing is redirected: this identity stays in force until the developer revalidates (setup-check --apply). */
+  drift?: { provider: ProviderId; host?: string; owner?: string; repo?: string; since: string };
   /** Non-secret evidence that the required Blueprint policy was verified on the baseline (never a substitute for re-checking). */
   blueprint?: { checkedAt: string; ref: string; sha: string; landing: string; version?: string };
 }
@@ -255,7 +264,7 @@ export interface SetupLanding {
 /** What a setup run will do. Hashing THIS (never the base commit) makes the approval survive an unrelated change of the target branch and expire when the scope changes. */
 export interface SetupScope {
   install: boolean; update: boolean; config: boolean;
-  adoption: "adopt" | "onboard" | null; overview: boolean; verify: "ci" | "exception" | null;
+  adoption: "adopt" | "onboard" | null; overview: boolean; verify: "ci" | "pipelines" | "exception" | null;
   pinned: string; fromVersion?: string;
 }
 
@@ -277,12 +286,16 @@ export interface State {
   authorizations?: Authorization[];
   monitor: {
     lastTickAt?: string; nextTickAfter?: string; failures: number; targets: Record<string, string>; watcher?: WatcherRecord;
-    /** GitHub (gh) health, separate from git fetch: consecutive failures and when the next scheduled attempt is allowed. Absent = healthy. */
+    /** Provider API health (GitHub or Bitbucket), separate from git fetch: consecutive failures and when the next scheduled attempt is allowed. Absent = healthy. */
+    api?: { failures: number; kind: string; lastError: string; nextAfter: string; since: string };
+    /** Beta.11 name of `api` (read for backward compatibility, removed on the next write). */
     gh?: { failures: number; kind: string; lastError: string; nextAfter: string; since: string };
+    /** Provider request budget (Bitbucket): how the scheduled PR reads are paced right now. Absent = no budget in play. Numbers only. */
+    pace?: { state: "normal" | "stretched" | "paused"; intervalSeconds: number; baseSeconds: number; used: number; budget: number; /** Requests kept back for publishing, comments and manual checks. */ reserve?: number; since: string };
     /** Keys of events already announced (a merge seen by a team, a conflict found), kept across restarts so nothing is announced twice. Bounded. */
     seen?: string[];
-    /** Real request counts since `since` (git fetches, `gh pr view` calls, PR reads reused instead of requested again, scheduled checks that were not due). */
-    calls?: { fetch: number; prView: number; prReused: number; prNotDue: number; since: string };
+    /** Real request counts since `since` (git fetches, provider PR reads (the field is still called prView), PR reads reused instead of requested again, scheduled checks that were not due). */
+    calls?: { fetch: number; prView: number; prReused: number; prNotDue: number; since: string; /** CI reads and batch reads (Beta.12). */ ciRead?: number; batchRead?: number };
   };
   notifications?: Notification[];
   setup?: SetupLanding;
@@ -293,7 +306,18 @@ export interface WatcherRecord { pid: number; pidStart?: string; startedAt: stri
 export interface Config {
   maxRepairAttempts: number;
   pollIntervalSeconds: number; // how often the target branch is fetched (git fetch). Default 15, minimum 5
-  prPollSeconds: number; // how often each tracked PR is read from GitHub (gh pr view). Default 15, minimum 5; also read at once when the target moves
+  prPollSeconds: number; // how often each tracked PR is read from the provider (GitHub: gh pr view; Bitbucket: one batch read). Default 15, minimum 5; also read at once when the target moves
+  /** Bitbucket: provider requests ESSPI may spend per hour on one credential (shared by every repository on this machine). Default 800 of Bitbucket Cloud's documented 1,000. At 80% scheduled PR reads slow down visibly; at 100% they pause. */
+  rateBudgetPerHour: number;
+  /** Bitbucket: how often CI is re-read for a PR whose CI already settled (a pipeline rerun on the same commit is noticed within this). Default 60, minimum 15. CI that is not settled is read every PR poll. */
+  ciRefreshSeconds: number;
+  /** Explicit provider for every host of this repository ("github" | "bitbucket-cloud" | "bitbucket-dc"), and per-host overrides for company hosts and SSH aliases. Detection never guesses. */
+  provider?: string;
+  providerHosts?: Record<string, string>;
+  /** Which Git remote this project uses when several exist and none is connected yet (e.g. `github` and `bitbucket` side by side). A connected repository keeps the remote it was connected with. */
+  remote?: string;
+  /** Beta.11 setting, still honoured: extra host names that are GitHub Enterprise. */
+  githubHosts?: string[];
   previewPortStart: number;
   protectedBranches: string[];
   mergeStrategy: "merge";
@@ -329,6 +353,8 @@ export const DEFAULT_CONFIG: Config = {
   maxRepairAttempts: 2,
   pollIntervalSeconds: 15,
   prPollSeconds: 15,
+  rateBudgetPerHour: 800,
+  ciRefreshSeconds: 60,
   previewPortStart: 3001,
   protectedBranches: ["main", "master", "develop", "release"],
   mergeStrategy: "merge",

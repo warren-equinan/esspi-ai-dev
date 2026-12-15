@@ -12,6 +12,7 @@ import { checkResolution, classifyConflict, type Classification } from "./confli
 import { FINAL_JOB_STATES, holderAlive, jobKey, leaseExpired, leaseLive, sweepHooks } from "./conflictlease.ts";
 import { completionLeaseLive } from "./completion.ts";
 import { codeIdentity, fetchRemote, git, headSha, isAncestor, isClean, revParse } from "./git.ts";
+import { hostingMatches } from "./hosting.ts";
 import { planMerge } from "./planmerge.ts";
 import { procInfo } from "./preview.ts";
 import { needWorktree } from "./recover.ts";
@@ -374,6 +375,7 @@ export function postPendingComments(store: Store, provider: Provider, ref: RepoR
   for (const t of Object.values(store.read().tasks)) {
     const j = t.conflictJob;
     if (!j || j.state !== "published" || j.comment || !t.pr?.number || (j.commentTries ?? 0) >= 3) continue;
+    if (!hostingMatches(t.hosting, provider.id, ref)) continue;                                  // a task's comment goes only to the repository its PR is in
     const claimed = store.mutate((s) => {
       const jj = s.tasks[t.id]?.conflictJob;
       if (!jj || jj.key !== j.key || jj.comment) return false;
@@ -383,7 +385,7 @@ export function postPendingComments(store: Store, provider: Provider, ref: RepoR
     if (!claimed) continue;
     const v = t.verification;
     const body = [`**ESSPI updated this branch after \`${t.targetRef}\` moved** (${shortHash(j.targetSha)}).`, "",
-      `- Conflict in ${j.files.map((f) => `\`${f}\``).join(", ")} resolved ${j.via === "auto" ? "automatically (a minor conflict, authorized by the developer's configuration)" : "as the developer approved"}; both sides' changes were kept.`,
+      `- Conflict in ${j.files.map((f) => `\`${f}\``).join(", ")} resolved ${j.via === "auto" ? "automatically (a minor conflict, authorized by the developer's configuration); both sides' changes were kept" : "as the developer approved in the resolution proposal (the resolution is the developer's choice; see the task report)"}.`,
       `- Independent verification: ${v ? `${v.passed ? "passed" : "NOT passed"} (${v.requiredCount} required checks)` : "recorded in the task report"}.`,
       "- The update was pushed after the developer's fresh PR Creation Approval. Nothing was merged; merging stays a human decision."].join("\n");
     const r = provider.commentPr(ref, t.pr.number, body, `<!-- esspi-conflict-update:${j.key} -->`);

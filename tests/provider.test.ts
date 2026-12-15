@@ -30,7 +30,8 @@ test("remote parsing: https, ssh, ssh://, enterprise host, embedded credentials 
   assert.equal(providerIdFor("github.com"), "github");
   assert.equal(providerIdFor("ghe.corp.example.com"), "unknown");
   assert.equal(providerIdFor("ghe.corp.example.com", ["ghe.corp.example.com"]), "github");
-  assert.equal(providerIdFor("bitbucket.org"), "unknown");                                // not supported: detected as unknown, never guessed
+  assert.equal(providerIdFor("bitbucket.org"), "bitbucket-cloud");
+  assert.equal(providerIdFor("git.corp.example.com"), "unknown");                         // a host that merely looks like another is never guessed
 });
 
 test("credentials never survive redaction (URLs, tokens, auth headers) and `git remote -v` output is redacted", () => {

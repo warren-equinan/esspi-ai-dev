@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { atomicWrite } from "./fsx.ts";
 import { fetchRemote, git, revParse } from "./git.ts";
 import { jiraKeys, okBranch, okFeatureId, okJira, okPath, okPr, okSha, plain, safeText, similarity, words } from "./historytext.ts";
-import { readOutcome, writeOutcome } from "./outcome.ts";
+import { okHost, readOutcome, writeOutcome } from "./outcome.ts";
 import { parseAnnotation, specKind, splitArchive } from "./spec.ts";
 import type { Store } from "./state.ts";
 import { teamKey, TERMINAL_STATES, type Config, type RepoMeta, type State, type Task } from "./types.ts";
@@ -41,6 +41,7 @@ export interface HRecord {
   jira: string[];
   branch?: string;
   pr?: number;
+  host?: { provider: "github" | "bitbucket-cloud"; repo?: string };
   mergeCommit?: string;
   head?: string;
   archive?: string;               // the archive's path on the target branch (shared)
@@ -116,7 +117,7 @@ export function limitsOf(cfg: Config["history"]): { maxRecords: number; maxChars
 
 // ---- local records -------------------------------------------------------------------------------------------------------------------------------------------
 export function statusOf(t: Task): HStatus {
-  if (t.state === "COMPLETED") return t.pr?.state === "MERGED" || t.pr?.mergedAt ? "ESTABLISHED" : "UNMERGED";   // COMPLETED is only ever set from GitHub's merge evidence; without it nothing is "established"
+  if (t.state === "COMPLETED") return t.pr?.state === "MERGED" || t.pr?.mergedAt ? "ESTABLISHED" : "UNMERGED";   // COMPLETED is only ever set from the Git host's merge evidence; without it nothing is "established"
   if (t.state === "CANCELLED") return "ABANDONED";
   if (t.state === "FAILED") return "FAILED";
   if (t.pr?.state === "CLOSED") return "ABANDONED";
@@ -133,7 +134,7 @@ function localBase(meta: RepoMeta | null, t: Task): HRecord {
   return {
     key: `task:${t.id}`, scopes: ["LOCAL"], taskId: t.id, team: teamKey(t.team).replace(/\D/g, "").slice(0, 6), title: title.text ?? "(title withheld)", kind: t.feature ? "feature" : "task", status: statusOf(t),
     date: day(t.pr?.mergedAt ?? t.updatedAt), featureId: okFeatureId(fid) ? fid : undefined, featureTitle, jira, branch: okBranch(t.branch) ? t.branch : undefined,
-    pr: okPr(t.pr?.number) ? t.pr!.number : undefined, mergeCommit: okSha(t.pr?.mergeCommit) ? (t.pr!.mergeCommit as string) : undefined, head: okSha(t.pr?.headSha) ? t.pr!.headSha : undefined,
+    host: okHost(t.hosting), pr: okPr(t.pr?.number) ? t.pr!.number : undefined, mergeCommit: okSha(t.pr?.mergeCommit) ? (t.pr!.mergeCommit as string) : undefined, head: okSha(t.pr?.headSha) ? t.pr!.headSha : undefined,
     files, feedback: [], withheld: title.withheld ? ["title"] : [], score: 0, evidence: [], match: "listed",
     _words: [...new Set([...words(t.title), ...words(t.feature?.title ?? ""), ...pathWords(files)])], _repoOk: !meta || !t.remote || t.remote === meta.remote,
   };
@@ -391,6 +392,7 @@ function recordJson(r: HRecord, id: string, level: number): string {
   if (r.featureId) o.feature = r.featureId;
   if (r.jira.length) o.ticket = r.jira;
   if (r.pr) o.pr = r.pr;
+  if (r.host) o.host = r.host.repo ? `${r.host.provider}:${r.host.repo}` : r.host.provider;
   if (r.mergeCommit) o.merge = r.mergeCommit.slice(0, 8);
   if (r.date) o.date = r.date;
   if (r.fresh) o.fresh = level >= 3 ? r.fresh.label : `${r.fresh.label}: ${r.fresh.detail}`;
@@ -491,6 +493,7 @@ export function formatTaskDetail(store: Store, t: Task): string {
     `  feature:   ${t.feature ? `${t.feature.id !== undefined ? `build-plan ${t.feature.id}` : "no id"}${t.feature.planned ? " (existing item)" : " (new item)"} "${plain(t.feature.title, 80)}"` : "-"}`,
     `  started:   ${t.createdAt}${o?.finishedAt ? `   finished: ${o.finishedAt}   duration: ${dur(o.durationMs)}` : ""}`,
     `  branch:    ${t.branch} -> ${t.targetRef}   base ${t.baseSha ? t.baseSha.slice(0, 8) : "-"}   head ${(t.pr?.headSha ?? t.report?.headSha ?? "-").slice(0, 8)}`,
+    `  host:      ${t.hosting ? `${t.hosting.provider === "github" ? "GitHub" : "Bitbucket Cloud"}${t.hosting.repo ? ` ${t.hosting.repo}` : ""}` : "not recorded"}`,
     `  PR:        ${t.pr?.number ? `#${t.pr.number} ${t.pr.state ?? ""}${t.pr.mergeCommit ? ` merge ${t.pr.mergeCommit.slice(0, 8)}` : ""} ${t.pr.url ?? ""}`.trimEnd() : "none"}`,
     `  plan:      ${t.plan ? `v${t.plan.version}, ${t.plan.files.length} file(s): ${t.plan.files.slice(0, 8).join(", ")}${t.plan.files.length > 8 ? ", ..." : ""}` : "none"}`,
     `  verified:  ${t.verification ? `${t.verification.passed ? "PASSED" : "NOT PASSED"}, ${t.verification.requiredCount} required check(s), ${t.verification.findings.length} finding(s) (${t.verification.at})` : "none recorded"}`,

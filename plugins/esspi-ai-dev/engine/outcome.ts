@@ -12,6 +12,13 @@ import { atomicWrite, ensureDir } from "./fsx.ts";
 import { TERMINAL_STATES, type Task } from "./types.ts";
 import { okBranch, okFeatureId, okJira, okPath, okPr, okSha } from "./historytext.ts";
 
+/** Provider id and a "workspace/repo" name made only of safe characters; anything else is dropped. */
+export function okHost(h: unknown): Outcome["host"] {
+  const o = h as { provider?: unknown; repo?: unknown } | null | undefined;
+  if (!o || (o.provider !== "github" && o.provider !== "bitbucket-cloud")) return undefined;
+  return { provider: o.provider, ...(typeof o.repo === "string" && /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/.test(o.repo) ? { repo: o.repo } : {}) };
+}
+
 export interface Outcome {
   v: 1;
   taskId: string;
@@ -30,6 +37,8 @@ export interface Outcome {
   headSha?: string;
   mergeCommit?: string;
   pr?: { number: number; state?: string; mergedAt?: string };
+  /** Which Git host the PR lives on (Beta.12). Older records have none: shown as "not recorded". */
+  host?: { provider: "github" | "bitbucket-cloud"; repo?: string };
   planFiles: string[];
   verification?: { passed: boolean; requiredCount: number; findings: number; at: string };
   revisions: { feedbackCycles: number; repairCycles: number; entries: number };
@@ -62,6 +71,7 @@ export function readOutcome(stateDir: string, taskId: string): Outcome | null {
     branch: okBranch(o.branch) ? o.branch : undefined, targetRef: okBranch(o.targetRef) ? o.targetRef : undefined, baseSha: okSha(o.baseSha) ? o.baseSha : undefined,
     headSha: okSha(o.headSha) ? o.headSha : undefined, mergeCommit: okSha(o.mergeCommit) ? o.mergeCommit : undefined,
     pr: o.pr && okPr(o.pr.number) ? { number: o.pr.number, state: typeof o.pr.state === "string" ? o.pr.state.slice(0, 12) : undefined, mergedAt: typeof o.pr.mergedAt === "string" ? o.pr.mergedAt.slice(0, 40) : undefined } : undefined,
+    host: okHost(o.host),
     planFiles: Array.isArray(o.planFiles) ? o.planFiles.filter(okPath).slice(0, 60) : [],
     verification: o.verification && typeof o.verification === "object" ? { passed: o.verification.passed === true, requiredCount: num(o.verification.requiredCount), findings: num(o.verification.findings), at: String(o.verification.at ?? "") } : undefined,
     revisions: { feedbackCycles: num(o.revisions?.feedbackCycles), repairCycles: num(o.revisions?.repairCycles), entries: num(o.revisions?.entries) },
@@ -105,6 +115,7 @@ export function buildOutcome(stateDir: string, task: Task, prev: Outcome | null 
     headSha: okSha(task.pr?.headSha) ? task.pr?.headSha : okSha(task.report?.headSha) ? task.report?.headSha : undefined,
     mergeCommit: okSha(task.pr?.mergeCommit) ? (task.pr?.mergeCommit as string) : undefined,
     pr: task.pr && okPr(task.pr.number) ? { number: task.pr.number!, state: task.pr.state, mergedAt: task.pr.mergedAt ?? undefined } : undefined,
+    host: okHost(task.hosting),
     planFiles: (task.plan?.files ?? []).filter(okPath).slice(0, 60),
     verification: v ? { passed: v.passed, requiredCount: v.requiredCount, findings: v.findings.length, at: v.at } : undefined,
     revisions: { feedbackCycles: task.feedbackCycles ?? 0, repairCycles: task.retries, entries: task.revisionLog?.length ?? 0 },

@@ -1,40 +1,48 @@
 // PR monitor + target-branch tracking. Runs lazily (on status/sync/publish/session start) under a non-blocking lock, so any number of terminals produce at most one cycle at a
 // time, and continuously from the background watcher (one per repository). After downtime the next cycle reconciles everything missed. No model calls.
 //
-// Beta.11: both the target fetch (git fetch) and every tracked PR (gh pr view) are checked every 15 seconds by default (pollIntervalSeconds, prPollSeconds). Nothing is requested
-// twice: a PR is read once per cycle however many teams need it, a PR read a moment ago by another process is reused, a moved target reads the relevant PRs at once, and GitHub
-// trouble (rate limit, network, auth) backs the GitHub requests off exponentially without stopping the git side. Every event is announced once, keyed by what it is about, and
+// Beta.11: both the target fetch (git fetch) and every tracked PR (one provider read each, or one batch read) are checked every 15 seconds by default (pollIntervalSeconds, prPollSeconds). Nothing is requested
+// twice: a PR is read once per cycle however many teams need it, a PR read a moment ago by another process is reused, a moved target reads the relevant PRs at once, and provider
+// trouble (rate limit, network, auth) backs the provider requests off exponentially without stopping the git side. Every event is announced once, keyed by what it is about, and
 // the keys survive restarts. Every active team's merge with the new target is simulated (read only, no tokens) so a conflict is known the moment the target moves.
+//
+// Beta.12 (Bitbucket Cloud, same defaults): the PRs due this cycle are read with ONE batch request, CI is read separately and only when it can have changed (not settled, a new head or
+// PR stamp, the target moved, or the settled interval passed, which is how a pipeline rerun on the same commit is noticed), and every request is counted in a shared hourly budget
+// (rateBudgetPerHour, default 800). At 80% of it the scheduled PR reads slow down smoothly and the monitor says so; at 100% they pause. git fetch and local conflict detection are never slowed.
 import { existsSync } from "node:fs";
 import { fetchRemote, git, headSha, isAncestor, revParse } from "./git.ts";
 import { tryLock } from "./fsx.ts";
-import { activateQueued, providerOf, repoRef, syncTask } from "./coordinator.ts";
+import { activateQueued, providerById, providerOf, repoRef, syncTask } from "./coordinator.ts";
+import { describeIdentity, driftMessage, hostingMatches, noteDrift, taskTarget } from "./hosting.ts";
 import { assessMerge, conflictText, ensureJob, postPendingComments, reapJobs } from "./conflictjob.ts";
 import { notify } from "./notify.ts";
 import { releaseSlot } from "./approval.ts";
 import type { Store } from "./state.ts";
 import type { Config, MergeCheck, PrRecord, State, Task } from "./types.ts";
 import { markState, transition, isTerminal } from "./workflow.ts";
-import { now, shortHash } from "./util.ts";
+import { now, sameSha, shortHash } from "./util.ts";
 import { checkpointRunDir } from "./rundir.ts";
 import { writeOutcome } from "./outcome.ts";
 import { safeReconcile } from "./workspace.ts";
 import { cleanupSetup } from "./setup-cleanup.ts";
 import type { FailureKind } from "./provider.ts";
+import { asManualCheck, paceFor, paceLine, usedLastHour, type Pace } from "./ratebudget.ts";
 
 export interface TickReport { ran: boolean; reason?: string; changes: string[]; offline?: boolean }
 export interface TickOptions {
   force?: boolean;                // run now, ignoring the schedule (a command the developer ran, or the watcher)
-  scheduled?: boolean;            // together with force: this is the watcher's own timer, so the per-PR schedule and the GitHub backoff apply. A manual force reads every PR.
+  scheduled?: boolean;            // together with force: this is the watcher's own timer, so the per-PR schedule, the provider backoff and the request budget apply. A manual force reads every PR.
 }
 
 const floorSeconds = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) ? Math.max(5, n) : 15);
-/** The two polling intervals in milliseconds. ESSPI_WATCH_INTERVAL_MS (tests, diagnostics) overrides both. */
-export function intervals(cfg: Config): { fetchMs: number; prMs: number } {
+/** The polling intervals in milliseconds (git fetch, PR reads, and how often a SETTLED CI result is re-read). ESSPI_WATCH_INTERVAL_MS (tests, diagnostics) overrides all of them. */
+export function intervals(cfg: Config): { fetchMs: number; prMs: number; ciMs: number } {
   const o = Number(process.env.ESSPI_WATCH_INTERVAL_MS);
-  if (o > 0) return { fetchMs: o, prMs: o };
-  return { fetchMs: floorSeconds(cfg.pollIntervalSeconds) * 1000, prMs: floorSeconds(cfg.prPollSeconds) * 1000 };
+  if (o > 0) return { fetchMs: o, prMs: o, ciMs: o };
+  const ci = typeof cfg.ciRefreshSeconds === "number" && Number.isFinite(cfg.ciRefreshSeconds) ? Math.max(15, cfg.ciRefreshSeconds) : 60;
+  return { fetchMs: floorSeconds(cfg.pollIntervalSeconds) * 1000, prMs: floorSeconds(cfg.prPollSeconds) * 1000, ciMs: ci * 1000 };
 }
+const budgetOf = (cfg: Config): number => (typeof cfg.rateBudgetPerHour === "number" && Number.isFinite(cfg.rateBudgetPerHour) ? Math.max(50, Math.floor(cfg.rateBudgetPerHour)) : 800);
 
 const REUSE_MS = 1500;                // a PR read this recently (by another process) is reused, not requested again
 const SEEN_KEPT = 300;
@@ -50,15 +58,23 @@ export function once(s: State, key: string): boolean {
 }
 
 interface Note { key?: string; team?: string; level?: "info" | "warn"; text: string; silent?: boolean }
-interface PrRead { at: string; ok: boolean; pr?: PrRecord; detail: string; kind?: FailureKind }
+interface PrRead { at: string; ok: boolean; pr?: PrRecord; detail: string; kind?: FailureKind; retryAfterSeconds?: number; /** The host that answered, when it is not the connected repository's. */ via?: string }
+/** Drop the keys a partial read did not carry (a Bitbucket batch read has no `ci`), so merging never erases what an earlier read knew. */
+const defined = (o: PrRecord): PrRecord => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as PrRecord;
 
+/** One monitoring cycle. A check the developer asked for (`force` without `scheduled`) is never withheld by a provider pause: it makes its one attempt and reports what the provider says. */
 export function tick(store: Store, opts: TickOptions = {}): TickReport {
+  return asManualCheck(!!opts.force && !opts.scheduled, () => tickCycle(store, opts));
+}
+
+function tickCycle(store: Store, opts: TickOptions): TickReport {
   const out = tryLock(store.lockPath("monitor"), (): TickReport => {
+    noteDrift(store);                                                  // has the remote been re-pointed? recorded and announced, never acted on
     const s0 = store.read();
     const meta = s0.repo;
     if (!meta) return { ran: false, reason: "repository not connected", changes: [] };
     const cfg = store.config();
-    const { fetchMs, prMs } = intervals(cfg);
+    const { fetchMs, prMs, ciMs } = intervals(cfg);
     if (!opts.force && s0.monitor.nextTickAfter && Date.now() < Date.parse(s0.monitor.nextTickAfter)) {
       return { ran: false, reason: "not due yet", changes: [] };
     }
@@ -66,7 +82,8 @@ export function tick(store: Store, opts: TickOptions = {}): TickReport {
     const changes: string[] = [];
     const notes: Note[] = [];
     const say = (n: Note): void => { changes.push(n.text); notes.push(n); };
-    const calls = { fetch: 1, prView: 0, prReused: 0, prNotDue: 0 };
+    if (meta.drift) say({ key: `drift:${meta.drift.since}`, level: "warn", text: driftMessage(meta)! });
+    const calls = { fetch: 1, prView: 0, prReused: 0, prNotDue: 0, ciRead: 0, batchRead: 0 };
     const active = Object.values(s0.tasks).filter((t) => !isTerminal(t.state));
 
     // 1. Refresh the target ref(s). Failure => stale/unknown, with exponential backoff.
@@ -118,32 +135,96 @@ export function tick(store: Store, opts: TickOptions = {}): TickReport {
     // 4. Query tracked PRs (network, outside the state lock): each PR once per cycle; scheduled by prPollSeconds; read at once when the target moved.
     const provider = providerOf(meta);
     const ref = repoRef(meta);
+    const noun = provider?.noun ?? "the Git host";
     const prUpdates = new Map<string, PrRead>();
     const byNumber = new Map<number, PrRead>();
-    let ghFail: { kind: FailureKind; detail: string } | null = null;
-    let ghAsked = false;
-    const gh0 = s0.monitor.gh;
-    const backingOff = !manual && !!gh0 && Date.now() < Date.parse(gh0.nextAfter);
+    let apiFail = null as { kind: FailureKind; detail: string; retryAfterSeconds?: number } | null;
+    let apiAsked = false;
+    const api0 = s0.monitor.api ?? s0.monitor.gh;                                                   // Beta.11 states call it `gh`
+    const backingOff = !manual && !!api0 && Date.now() < Date.parse(api0.nextAfter);
+    // The request budget paces SCHEDULED PR reads only (never git fetch, conflict detection, publishing or a manual refresh).
+    const bkey = provider?.budgetKey && ref ? provider.budgetKey(ref) : null;
+    const pace: Pace | null = bkey ? paceFor(usedLastHour(bkey), budgetOf(cfg), prMs) : null;
+    const effPrMs = pace ? pace.intervalMs : prMs;
+    const paused = !manual && pace?.state === "paused";
     if (provider && ref) {
+      const due: Array<{ t: Task; n: number; moved: boolean }> = [];
       for (const t of active) {
         const n = t.pr?.number;
-        if (!n) continue;
+        if (!n || !hostingMatches(t.hosting, meta.provider, ref)) continue;                         // a task of another repository is never read through this one (see 4d)
         const cached = byNumber.get(n);
         if (cached) { prUpdates.set(t.id, cached); calls.prReused++; continue; }                     // two teams, one PR: one request
+        if (due.some((d) => d.n === n)) { calls.prReused++; continue; }                            // already scheduled for this cycle: two teams, one PR, one request
         if (backingOff) continue;
+        if (paused) { calls.prNotDue++; continue; }                                                // the hourly budget is used up: scheduled reads wait until requests age out
         const age = t.pr?.lastCheckedAt ? Date.now() - Date.parse(t.pr.lastCheckedAt) : Infinity;
         const moved = movedRefs.has(t.targetRef);
         if (!manual) {
           if (age < REUSE_MS && !t.pr?.lastError) { calls.prReused++; continue; }                    // another process read it a moment ago (a failed read is retried, never "reused")
-          const retry = !!gh0 && Date.now() >= Date.parse(gh0.nextAfter);                             // the back-off is over: try again now
-          if (!moved && !retry && age + Math.min(2000, prMs / 4) < prMs) { calls.prNotDue++; continue; }       // not due yet, and nothing moved
+          const retry = !!api0 && Date.now() >= Date.parse(api0.nextAfter);                           // the back-off is over: try again now
+          if (!moved && !retry && age + Math.min(2000, effPrMs / 4) < effPrMs) { calls.prNotDue++; continue; }   // not due yet, and nothing moved
         }
-        if (ghFail && ghFail.kind !== "error") break;                                              // rate limit, network or login failure: it would fail for every PR, so never keep asking (a PR-specific error does not stop the others)
-        const r = provider.getPr(ref, n);
-        calls.prView++; ghAsked = true;
-        const read: PrRead = { at: now(), ok: r.ok, pr: r.data, detail: r.detail, kind: r.kind };
-        byNumber.set(n, read); prUpdates.set(t.id, read);
-        if (!r.ok && !ghFail) ghFail = { kind: r.kind ?? "error", detail: r.detail };
+        due.push({ t, n, moved });
+      }
+      const failRead = (n: number, r: { detail: string; kind?: FailureKind; retryAfterSeconds?: number }): void => {
+        byNumber.set(n, { at: now(), ok: false, detail: r.detail, kind: r.kind, retryAfterSeconds: r.retryAfterSeconds });
+        if (!apiFail) apiFail = { kind: r.kind ?? "error", detail: r.detail, retryAfterSeconds: r.retryAfterSeconds };
+      };
+      // 4a. one batch request for all due PRs when the provider has one (Bitbucket); the ones it did not return are read singly
+      if (due.length >= 2 && provider.getPrs) {
+        const r = provider.getPrs(ref, due.map((d) => d.n));
+        calls.prView++; calls.batchRead++; apiAsked = true;
+        if (!r.ok || !r.data) for (const d of due) failRead(d.n, r);
+        else for (const d of due) { const p = r.data.prs[d.n]; if (p) byNumber.set(d.n, { at: now(), ok: true, pr: p, detail: "ok" }); }
+      }
+      // 4b. single reads (GitHub, a lone Bitbucket PR, and batch leftovers: a PR that is no longer open is read once to learn how it ended)
+      for (const d of due) {
+        if (byNumber.has(d.n)) continue;
+        if (apiFail && apiFail.kind !== "error") break;                                              // rate limit, network or login failure: it would fail for every PR, so never keep asking (a PR-specific error does not stop the others)
+        const r = provider.getPr(ref, d.n);
+        calls.prView++; apiAsked = true;
+        if (r.ok) byNumber.set(d.n, { at: now(), ok: true, pr: r.data, detail: r.detail });
+        else failRead(d.n, r);
+      }
+      // 4c. CI, only where it can have changed (providers with a separate CI read)
+      if (provider.getCi) {
+        for (const d of due) {
+          const read = byNumber.get(d.n);
+          if (!read?.ok || !read.pr || read.pr.state !== "OPEN") continue;
+          if (apiFail && apiFail.kind !== "error") break;
+          const prev = d.t.pr;
+          const lastCi = prev?.ciCheckedAt ? Date.parse(prev.ciCheckedAt) : 0;
+          const published = [...(d.t.history ?? [])].reverse().find((h) => h.state === "WAITING_CI" || h.state === "PR_CREATED");
+          const fresh = published ? Date.now() - Date.parse(published.at) < 180_000 : false;           // a pipeline takes a moment to appear after a push: look every poll for 3 minutes
+          const headChanged = !!read.pr.headSha && !!prev?.headSha && !sameSha(read.pr.headSha, prev.headSha);
+          const stampChanged = !!read.pr.stamp && read.pr.stamp !== prev?.stamp;
+          const settledMs = Math.max(ciMs, pace && pace.state !== "normal" ? effPrMs : 0);
+          const need = manual || !lastCi || prev?.ci === "PENDING" || (prev?.ci === "UNKNOWN" && fresh) || prev?.ci === undefined || headChanged || stampChanged || d.moved || Date.now() - lastCi >= settledMs;
+          if (!need) continue;
+          const c = provider.getCi(ref, d.n, read.pr.headSha);
+          calls.ciRead++; apiAsked = true;
+          if (c.ok && c.data) read.pr = { ...read.pr, ci: c.data.ci, ciCheckedAt: now() };
+          else { read.pr = { ...read.pr, ci: "UNKNOWN" }; if (!apiFail) apiFail = { kind: c.kind ?? "error", detail: c.detail, retryAfterSeconds: c.retryAfterSeconds }; }   // unavailable is never reported as passing
+        }
+      }
+      for (const t of active) { const n = t.pr?.number; const r = n && hostingMatches(t.hosting, meta.provider, ref) ? byNumber.get(n) : undefined; if (r && !prUpdates.has(t.id)) prUpdates.set(t.id, r); }
+      // 4d. Tasks created for ANOTHER host or repository (the remote was moved): each is read from the repository it belongs to, one request each, never through the connected one.
+      // Failures here stay local to the task (they never back off the connected repository's reads).
+      const other = new Map<string, PrRead>();
+      for (const t of active) {
+        const n = t.pr?.number;
+        if (!n || hostingMatches(t.hosting, meta.provider, ref)) continue;
+        const tg = taskTarget(t.hosting); const fp = tg ? providerById(tg.id) : null;
+        const key = `${t.hosting!.provider}/${t.hosting!.host}/${t.hosting!.repo}#${n}`;
+        const age = t.pr?.lastCheckedAt ? Date.now() - Date.parse(t.pr.lastCheckedAt) : Infinity;
+        if (!manual && age < effPrMs && !t.pr?.lastError) { calls.prNotDue++; continue; }
+        let r = other.get(key);
+        if (!r) {
+          if (!tg || !fp) r = { at: now(), ok: false, detail: `PR status unknown: this task's pull request belongs to ${t.hosting ? describeIdentity({ provider: t.hosting.provider, host: t.hosting.host, owner: t.hosting.repo?.split("/")[0], repo: t.hosting.repo?.split("/")[1] }) : "another repository"}, which ESSPI cannot read for this project any more` };
+          else { const x = fp.getPr(tg.ref, n); calls.prView++; r = x.ok ? { at: now(), ok: true, pr: x.data, detail: "ok", via: fp.noun } : { at: now(), ok: false, detail: x.detail, kind: x.kind }; }
+          other.set(key, r);
+        }
+        prUpdates.set(t.id, r);
       }
     }
 
@@ -153,17 +234,29 @@ export function tick(store: Store, opts: TickOptions = {}): TickReport {
       s.monitor.lastTickAt = now();
       s.monitor.nextTickAfter = new Date(Date.now() + fetchMs).toISOString();
       addCalls(s, calls);
-      if (ghAsked) {
-        if (ghFail) {
-          const failures = (s.monitor.gh?.failures ?? 0) + 1;
-          const base = ghFail.kind === "rate-limit" ? Math.max(60, prMs / 1000) : prMs / 1000;
-          const wait = Math.min(base * 2 ** failures, MAX_BACKOFF_S);
-          s.monitor.gh = { failures, kind: ghFail.kind, lastError: ghFail.detail.slice(0, 200), nextAfter: new Date(Date.now() + wait * 1000).toISOString(), since: s.monitor.gh?.since ?? now() };
-          if (failures === 1) say({ key: `gh-down:${s.monitor.gh.since}`, level: "warn", text: `GitHub is ${ghFail.kind === "rate-limit" ? "rate limiting this account" : ghFail.kind === "auth" ? "refusing the saved login" : "not answering"}; PR status is unknown until it recovers (retrying with backoff, next try in about ${Math.round(wait)}s). Git monitoring continues.` });
-        } else if (s.monitor.gh) {
-          const since = s.monitor.gh.since; s.monitor.gh = undefined;
-          say({ key: `gh-up:${since}`, text: "GitHub PR monitoring recovered." });
+      if (apiAsked) {
+        if (apiFail) {
+          const failures = (s.monitor.api?.failures ?? s.monitor.gh?.failures ?? 0) + 1;
+          const base = apiFail.kind === "rate-limit" ? Math.max(60, prMs / 1000) : prMs / 1000;
+          const wait = Math.min(Math.max(base * 2 ** failures, apiFail.retryAfterSeconds ?? 0), MAX_BACKOFF_S);
+          const since = s.monitor.api?.since ?? s.monitor.gh?.since ?? now();
+          s.monitor.api = { failures, kind: apiFail.kind, lastError: apiFail.detail.slice(0, 200), nextAfter: new Date(Date.now() + wait * 1000).toISOString(), since };
+          delete s.monitor.gh;
+          if (failures === 1) say({ key: `gh-down:${since}`, level: "warn", text: `${noun} is ${apiFail.kind === "rate-limit" ? "rate limiting this account" : apiFail.kind === "auth" ? (provider?.id === "github" ? "refusing the saved login" : "refusing the saved credential") : "not answering"}; PR status is unknown until it recovers (retrying with backoff, next try in about ${Math.round(wait)}s). Git monitoring continues.` });
+        } else if (s.monitor.api ?? s.monitor.gh) {
+          const since = (s.monitor.api ?? s.monitor.gh)!.since; s.monitor.api = undefined; delete s.monitor.gh;
+          say({ key: `gh-up:${since}`, text: `${noun} PR monitoring recovered.` });
         }
+      }
+      // pace: visible in the monitor line, announced once per change
+      if (pace && pace.state !== "normal") {
+        const was = s.monitor.pace;
+        const since = was && was.state === pace.state ? was.since : now();
+        s.monitor.pace = { state: pace.state, intervalSeconds: Math.round(pace.intervalMs / 1000), baseSeconds: Math.round(pace.baseMs / 1000), used: pace.used, budget: pace.budget, reserve: pace.reserve, since };
+        if (!was || was.state !== pace.state) say({ key: `pace:${pace.state}:${since}`, level: "warn", text: paceLine(pace, noun) });
+      } else if (s.monitor.pace) {
+        const since = s.monitor.pace.since; s.monitor.pace = undefined;
+        say({ key: `pace-up:${since}`, text: `${noun} request budget recovered: PR status is read every ${Math.round(prMs / 1000)}s again.` });
       }
 
       for (const [tref, sha] of targets) {
@@ -187,7 +280,7 @@ export function tick(store: Store, opts: TickOptions = {}): TickReport {
             const prs = w?.prs.length ? ` (${w.prs.map((n) => `#${n}`).join(", ")})` : "";
             const verdict = !cur ? "" : cur.status === "clean" || cur.status === "reconciled" ? " It merges cleanly." : cur.status === "conflict" ? ` It CONFLICTS in ${(cur.files ?? []).slice(0, 3).join(", ")}.` : "";
             const autoable = t.state === "WAITING_PLAN_APPROVAL" || (cfg.conflicts.syncOpenPrs === "always" && ["WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"].includes(t.state));
-            const open = t.pr?.number && t.pr.state === "OPEN" && cfg.conflicts.syncOpenPrs !== "always" && cur && cur.status !== "conflict" ? " The open PR needs no sync; GitHub merges it cleanly." : autoable ? "" : ` It (${t.state}) is synchronized at its next safe checkpoint.`;
+            const open = t.pr?.number && t.pr.state === "OPEN" && cfg.conflicts.syncOpenPrs !== "always" && cur && cur.status !== "conflict" ? ` The open PR needs no sync; ${noun} merges it cleanly.` : autoable ? "" : ` It (${t.state}) is synchronized at its next safe checkpoint.`;
             say({ key: `moved:${t.id}:${sha}`, team: t.team, level: cur?.status === "conflict" && cfg.conflicts.detect ? "info" : undefined, text: `team ${t.team}: ${tref} moved${prs}${w?.subjects.length ? `: ${w.subjects.slice(0, 3).join("; ").slice(0, 160)}` : ""}.${overlap.length ? ` It touches your plan files: ${overlap.slice(0, 4).join(", ")}.` : ""}${verdict}${open}` });
           }
           if (cur?.status === "conflict" && cfg.conflicts.detect) {
@@ -208,13 +301,16 @@ export function tick(store: Store, opts: TickOptions = {}): TickReport {
           continue;
         }
         const before = t.pr;
-        t.pr = { ...before, ...u.pr, lastError: undefined, lastCheckedAt: u.at };
+        const read = defined(u.pr);
+        if (before?.headSha && read.headSha && sameSha(before.headSha, read.headSha)) read.headSha = before.headSha;      // Bitbucket abbreviates SHAs: keep the full one we already know
+        t.pr = { ...before, ...read, lastError: undefined, lastCheckedAt: u.at };
+        const cur = t.pr;
         if (u.pr.state === "MERGED" && u.pr.mergedAt) {
           checkpointRunDir(store, t);                         // keep the run files centrally before anything can remove the worktree
           markState(t, "COMPLETED"); // provider evidence of the merge: mergedAt + MERGED state
           releaseSlot(s, t);
           writeOutcome(store.ctx.stateDir, t);                  // final facts (merge SHA, PR, agents, tokens) before cleanup can remove the monitor view
-          say({ key: `merged:${t.id}:${u.pr.number}`, team: t.team, text: `team ${t.team}: PR #${u.pr.number} MERGED (confirmed by GitHub)` });
+          say({ key: `merged:${t.id}:${u.pr.number}`, team: t.team, text: `team ${t.team}: PR #${u.pr.number} MERGED (confirmed by ${u.via ?? noun})` });
           store.event("pr-merged", { task: t.id, pr: u.pr.number, mergeCommit: u.pr.mergeCommit });
           continue;
         }
@@ -223,13 +319,13 @@ export function tick(store: Store, opts: TickOptions = {}): TickReport {
           say({ key: `closed:${t.id}:${u.pr.number}`, team: t.team, text: `team ${t.team}: PR closed WITHOUT merge` });
           continue;
         }
-        if (before?.ci !== u.pr.ci) { changes.push(`team ${t.team}: CI ${u.pr.ci}`); notes.push({ team: t.team, text: `team ${t.team}: CI ${u.pr.ci}` }); store.event("ci", { task: t.id, ci: u.pr.ci }); }
-        if (before?.reviewDecision !== u.pr.reviewDecision && u.pr.reviewDecision) { changes.push(`team ${t.team}: review ${u.pr.reviewDecision}`); notes.push({ team: t.team, text: `team ${t.team}: review ${u.pr.reviewDecision}` }); }
-        const passing = u.pr.ci === "PASSING";
-        const approved = u.pr.reviewDecision === "APPROVED";
+        if (before?.ci !== cur.ci && cur.ci) { changes.push(`team ${t.team}: CI ${cur.ci}`); notes.push({ team: t.team, text: `team ${t.team}: CI ${cur.ci}` }); store.event("ci", { task: t.id, ci: cur.ci }); }
+        if (before?.reviewDecision !== cur.reviewDecision && cur.reviewDecision) { changes.push(`team ${t.team}: review ${cur.reviewDecision}`); notes.push({ team: t.team, text: `team ${t.team}: review ${cur.reviewDecision}` }); }
+        const passing = cur.ci === "PASSING";
+        const approved = cur.reviewDecision === "APPROVED";
         if (t.state === "WAITING_CI" && passing) transition(s, t, approved ? "WAITING_HUMAN_MERGE" : "WAITING_HUMAN_REVIEW", { store });
         else if (t.state === "WAITING_HUMAN_REVIEW" && passing && approved) transition(s, t, "WAITING_HUMAN_MERGE", { store });
-        else if ((t.state === "WAITING_HUMAN_REVIEW" || t.state === "WAITING_HUMAN_MERGE") && u.pr.ci === "FAILING") transition(s, t, "WAITING_CI", { store });
+        else if ((t.state === "WAITING_HUMAN_REVIEW" || t.state === "WAITING_HUMAN_MERGE") && cur.ci === "FAILING") transition(s, t, "WAITING_CI", { store });
       }
     });
     if (changes.some((c) => /MERGED|closed WITHOUT/.test(c))) safeReconcile(store);
@@ -256,9 +352,9 @@ export function tick(store: Store, opts: TickOptions = {}): TickReport {
   return out ?? { ran: false, reason: "another monitor tick is running", changes: [] };
 }
 
-function addCalls(s: State, c: { fetch: number; prView: number; prReused: number; prNotDue: number }): void {
+function addCalls(s: State, c: { fetch: number; prView: number; prReused: number; prNotDue: number; ciRead?: number; batchRead?: number }): void {
   const cur = s.monitor.calls ?? { fetch: 0, prView: 0, prReused: 0, prNotDue: 0, since: now() };
-  s.monitor.calls = { fetch: cur.fetch + c.fetch, prView: cur.prView + c.prView, prReused: cur.prReused + c.prReused, prNotDue: cur.prNotDue + c.prNotDue, since: cur.since };
+  s.monitor.calls = { fetch: cur.fetch + c.fetch, prView: cur.prView + c.prView, prReused: cur.prReused + c.prReused, prNotDue: cur.prNotDue + c.prNotDue, since: cur.since, ciRead: (cur.ciRead ?? 0) + (c.ciRead ?? 0), batchRead: (cur.batchRead ?? 0) + (c.batchRead ?? 0) };
 }
 
 /** Only a team that is idle at a safe checkpoint WITHOUT a pending decision on its code is merged automatically: its plan awaits approval, nothing is being edited, and the

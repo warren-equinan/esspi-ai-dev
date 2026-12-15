@@ -102,7 +102,8 @@ function agentTime(agents: AgentRec[], role: string): { ms: number; since?: stri
   return { ms: total, since, running: mine.some((a) => a.status === "running"), interrupted: last.status === "interrupted" && !mine.some((a) => a.status === "running"), count: mine.length };
 }
 
-export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Record<string, number>, nowIso: string): StageView[] {
+/** `prPace` (Beta.12): when the provider request budget has slowed PR reads, a short note such as "PR reads every 45s" shown on the Awaiting Merge stage. */
+export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Record<string, number>, nowIso: string, prPace?: string): StageView[] {
   const state = task.state;
   const hist = task.history ?? [];
   const stoppedNow = STOPPED.includes(state);
@@ -228,7 +229,7 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
   // Awaiting Merge
   {
     const v = add({ id: "merge", label: "Awaiting Merge", status: "pending", detail: "Pending" });
-    if (cur === 11) active(v, { awaiting: live === "WAITING_CI" ? "Awaiting CI" : live === "WAITING_HUMAN_REVIEW" ? "Awaiting review" : "Awaiting merge" });
+    if (cur === 11) active(v, { awaiting: `${live === "WAITING_CI" ? "Awaiting CI" : live === "WAITING_HUMAN_REVIEW" ? "Awaiting review" : "Awaiting merge"}${prPace ? ` (${prPace})` : ""}` });
     else if (state === "COMPLETED") { v.status = "done"; v.detail = "Merged"; }
   }
   // Task Completion
@@ -268,7 +269,9 @@ export function writeStages(stateDir: string, task: Task): void {
     ensureDir(dir);
     const agents = readAgents(dir); const tokens = readTokens(dir);
     const nowIso = new Date().toISOString();
-    const stages = deriveStages(task, Object.values(agents.agents), tokensByRole(agents, tokens), nowIso);
+    const pc = readJson<Partial<State>>(join(stateDir, "state.json"), {}).monitor?.pace;               // lock-free read of the repository's request pace (Bitbucket)
+    const prPace = pc && pc.state !== "normal" ? (pc.state === "paused" ? "PR reads paused: request budget used" : `PR reads every ${pc.intervalSeconds}s`) : undefined;
+    const stages = deriveStages(task, Object.values(agents.agents), tokensByRole(agents, tokens), nowIso, prPace);
     const over = ["COMPLETED", "CANCELLED", "FAILED"].includes(task.state);
     const body: Omit<StagesFile, "sig"> = {
       v: 1, taskId: task.id, team: task.team, title: clean(task.title, 120), branch: clean(task.branch, 120), state: task.state, createdAt: task.createdAt,

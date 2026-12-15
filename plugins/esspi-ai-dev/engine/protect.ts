@@ -2,8 +2,9 @@
 // Honest scope: this protects the Read/Write/Edit/Glob/Grep tools well, and the shell only as far as command text can be analysed
 // (an interpreter that builds a path at runtime is invisible to it). See docs/SECURITY-REVIEW.md.
 import { homedir } from "node:os";
-import { isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { isInside, stateHome } from "./paths.ts";
+import { credentialsPath } from "./credentials.ts";
 
 /** Files of the live monitor that Claude Code (or the developer) executes or trusts: no agent may read or change them (a changed script or `chain` command would run every 2 seconds, outside any hook). */
 export const monitorFiles = (): string[] => ["statusline.json", "statusline.mjs", "monitor-index.json"].map((f) => join(stateHome(), f));
@@ -13,13 +14,19 @@ export function userClaudeSettings(): string[] {
   return [join(d, "settings.json"), join(d, "settings.local.json")];
 }
 
+/** The Bitbucket credential file ESSPI itself reads. The default location is protected as a whole folder (so a copy or a sibling file is covered too); an ESSPI_CREDENTIALS_FILE override protects just that file. */
+export function bitbucketCredentialPaths(): string[] {
+  const f = credentialsPath();
+  return [process.env.ESSPI_CREDENTIALS_FILE ? f : dirname(f)];
+}
+
 /** Credential stores that no agent has any reason to read. Extra locations can be added in config (`protectedPaths`) or ESSPI_EXTRA_PROTECTED (colon-separated). */
 export function credentialPaths(extra: string[] = []): string[] {
   const h = homedir();
   const env = (process.env.ESSPI_EXTRA_PROTECTED ?? "").split(":").filter(Boolean);
   return [
     ".config/gh", ".ssh", ".git-credentials", ".netrc", ".aws", ".config/git/credentials", ".docker/config.json", ".npmrc", ".gnupg", ".claude/.credentials.json", ".config/glab-cli",
-  ].map((p) => join(h, p)).concat(extra.map((p) => (isAbsolute(p) ? p : join(h, p))), env, monitorFiles());
+  ].map((p) => join(h, p)).concat(extra.map((p) => (isAbsolute(p) ? p : join(h, p))), env, monitorFiles(), bitbucketCredentialPaths());
 }
 
 export const isCredentialPath = (target: string, extra: string[] = []): boolean => credentialPaths(extra).some((c) => isInside(target, c));

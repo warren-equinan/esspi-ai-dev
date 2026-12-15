@@ -17,7 +17,7 @@ import { insertLine, nextFreeId, registrationLine, restoreRegistration, verdictF
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import type { Task } from "../plugins/esspi-ai-dev/engine/types.ts";
 import { transition } from "../plugins/esspi-ai-dev/engine/workflow.ts";
-import { commitIn, fakeProvider, makeFixture, sh, type FakeProvider, type Fixture } from "./helpers.ts";
+import { commitIn, fakeProvider, hostedAs, makeFixture, sh, type FakeProvider, type Fixture } from "./helpers.ts";
 
 const PASS = { checks: [{ name: "unit tests", required: true, status: "passed" as const, evidence: "12 passed" }], findings: [] };
 const STUB = "# Current Feature\n\n> **Generated file.** Holds the one feature or fix being built in this checkout.\n\n_Nothing in progress. Run `/feature` or `/fix` to start._\n";
@@ -78,6 +78,7 @@ interface H { f: Fixture; store: Store; prov: FakeProvider }
 function world(): H {
   const f = makeFixture(); const store = openStore(f.work);
   const prov = fakeProvider(); setProviderOverride(prov);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo ??= { remote: "origin", targetRef: "origin/main" } as never, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   return { f, store, prov };
 }

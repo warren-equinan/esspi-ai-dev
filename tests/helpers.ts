@@ -1,6 +1,6 @@
 // Test fixtures: a real git repo with a local bare "origin", isolated ESSPI state, and a fake GitHub provider.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Provider } from "../plugins/esspi-ai-dev/engine/provider.ts";
@@ -71,7 +71,7 @@ export function fakeProvider(): FakeProvider {
   const prs = new Map<number, PrRecord>();
   const created: FakeProvider["created"] = [];
   const p: FakeProvider = {
-    id: "github", label: "fake", prs, created, authOk: true, offline: false,
+    id: "github", label: "fake", noun: "GitHub", ciHint: ".github/workflows", prs, created, authOk: true, offline: false,
     tooling: () => ({ ok: true, detail: "fake" }),
     authStatus: () => (p.authOk ? { ok: true, detail: "ok" } : { ok: false, detail: "not authenticated" }),
     validateRepo: () => ({ ok: true, detail: "ok" }),
@@ -89,4 +89,18 @@ export function guardDecision(cwd: string, command: string, input: Record<string
   Object.assign(process.env, env);
   try { return decide({ tool_name: "Bash", tool_input: { command, ...input }, cwd }).decision; }
   finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+}
+
+// ---- a hosted-looking remote ----------------------------------------------------------------------------------
+// ESSPI detects the provider from the remote's URL (and refuses to follow a remote that moved). A fixture whose remote is a plain local path has no host, so tests that connect it to GitHub or
+// Bitbucket give the remote a URL of that host and serve it from the fixture's own bare repository: this "ssh" ignores the host and runs git-upload-pack / git-receive-pack on it.
+// (An `insteadOf` rewrite would not do: git reports the rewritten URL, which hides the host again.)
+let fakeSsh = "";
+export function hostedAs(f: Fixture, url: string, remote = "origin"): void {
+  if (!fakeSsh) {
+    const dir = mkdtempSync(join(tmpdir(), "esspi-ssh-")); fakeSsh = join(dir, "fake-ssh.sh");
+    writeFileSync(fakeSsh, '#!/bin/sh\nshift\ncase "$1" in git-upload-pack*) exec git-upload-pack "$ESSPI_TEST_REPO" ;; git-receive-pack*) exec git-receive-pack "$ESSPI_TEST_REPO" ;; esac\nexit 1\n'); chmodSync(fakeSsh, 0o755);
+  }
+  Object.assign(process.env, { GIT_SSH_COMMAND: fakeSsh, GIT_SSH_VARIANT: "simple", GIT_TERMINAL_PROMPT: "0", ESSPI_TEST_REPO: f.origin });
+  sh(f.work, "remote", "set-url", remote, url);
 }

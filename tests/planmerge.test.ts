@@ -12,7 +12,7 @@ import { advance, conflictPropose, openStore, planSubmit, publish, reportPrepare
 import { deriveStages } from "../plugins/esspi-ai-dev/engine/livemon.ts";
 import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
 import { applyMerge, planMerge, reconcileBlocks, reconcileTexts } from "../plugins/esspi-ai-dev/engine/planmerge.ts";
-import { commitIn, fakeProvider, makeFixture, sh, type Fixture } from "./helpers.ts";
+import { commitIn, fakeProvider, hostedAs, makeFixture, sh, type Fixture } from "./helpers.ts";
 
 const PLAN = "blueprint/build-plan.md";
 const BASE = "# Build Plan\n\n- [ ] 1. **Header** - h\n- [ ] 2. **Footer** - f\n- [x] 4. **Done** - d\n";
@@ -141,6 +141,7 @@ const PASS = { checks: [{ name: "unit tests", required: true, status: "passed" a
 const spec = (title: string, id: number, branch: string) => `# Feature: ${title}\n\n**From build-plan:** feature ${id}\n**Build attempt:** 1\n**Status:** not started\n**Branch:** \`${branch}\`\n\n## Goal\n\nAdd the ${title}.\n\n## In scope\n\n- The ${title}.\n\n## Out of scope\n\n- Everything else.\n\n## Build steps\n\n- [ ] **Step 1** - build it. *Done when:* it renders.\n\n## Files / areas\n\n- components/${title.replace(/\W+/g, "")}.tsx\n\n## Testing\n\n- unit test.\n\n## Notes for the AI\n\n(none)\n`;
 function newFeature(title: string, f?: Fixture, team = "1") {
   const fx = f ?? makeFixture(); const store = openStore(fx.work); setProviderOverride(fakeProvider());
+  hostedAs(fx, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo ??= { remote: "origin", targetRef: "origin/main" } as never, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   const t0 = startTeam(store, { team, title });
   mkdirSync2(join(t0.worktree, "blueprint", "context")); writeFileSync(join(t0.worktree, "blueprint", "context", "current-feature.md"), spec(title, t0.feature!.id!, t0.branch));

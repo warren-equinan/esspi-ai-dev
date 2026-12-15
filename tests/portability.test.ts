@@ -121,7 +121,7 @@ test("repository hygiene: sensitive, local, generated and test-project files are
   const required = [".claude-plugin/marketplace.json", "plugins/esspi-ai-dev/.claude-plugin/plugin.json", "plugins/esspi-ai-dev/bin/esspi", "plugins/esspi-ai-dev/hooks/hooks.json",
     ...["guard", "approvals", "session-start"].map((h) => `plugins/esspi-ai-dev/hooks/${h}.mjs`), ...["setup", "team", "coordinator", "review"].map((s) => `plugins/esspi-ai-dev/skills/${s}/SKILL.md`),
     ...["setup", "code-scout", "planning", "development", "verification", "advanced-review"].map((a) => `plugins/esspi-ai-dev/agents/${a}.md`),
-    ...["approval", "cli", "coordinator", "fsx", "git", "guard", "hooks", "metrics", "monitor", "paths", "permissions", "preview", "protect", "provider", "recover", "rundir", "integrity", "shellguard", "spec", "state", "types", "util", "workflow", "workspace"].map((m) => `plugins/esspi-ai-dev/engine/${m}.ts`),
+    ...["approval", "cli", "coordinator", "fsx", "git", "guard", "hooks", "metrics", "monitor", "paths", "permissions", "preview", "protect", "provider", "bitbucket", "credentials", "hosting", "httpallow", "httpsync", "httpworker", "ratebudget", "recover", "rundir", "integrity", "shellguard", "spec", "state", "types", "util", "workflow", "workspace"].map((m) => `plugins/esspi-ai-dev/engine/${m}.ts`),
     "plugins/esspi-ai-dev/scripts/setup-project.ts", "plugins/esspi-ai-dev/config/default.json", "README.md", ".gitignore", "package.json"];
   assert.deepEqual(required.filter((f) => !staged.has(f)), [], "runtime files missing from what would be committed");
   // Nothing that looks like a secret in anything that would be committed (tests contain obvious fake tokens, so they are excluded).
@@ -133,7 +133,7 @@ test("repository hygiene: sensitive, local, generated and test-project files are
 test("no stale ESSPI-sandbox references: the plugin and the current docs mention none of the removed feature; the historical record lives only in docs/archive", () => {
   // Tokens that only ever belonged to the Beta.1 ESSPI-managed sandbox. (Plain mentions of Claude Code's OWN sandbox as the developer's separate choice are fine.)
   const STALE = /bubblewrap|\bbwrap\b|\bsocat\b|excludedCommands|failIfUnavailable|allowUnsandboxedCommands|ESSPI_SANDBOX|ESSPI_ASSUME_USERNS|assertSandbox|sandbox\.required|sandbox-policy|sandbox optional|sandbox require|esspi sandbox/i;
-  const ALLOWED = new Map<string, RegExp>([[join(PLUGIN, "engine", "cli.ts"), /sandbox-check/]]);          // the verbs that now answer "no longer exists"
+  const ALLOWED = new Map<string, RegExp>([[join(PLUGIN, "engine", "cli.ts"), /sandbox-check/], [join(PLUGIN, "engine", "shellguard.ts"), /"socat"/g]]);          // the verbs that now answer "no longer exists"
   const files = [...walk(PLUGIN), join(ROOT, "README.md"), ...walk(join(ROOT, "docs")).filter((f) => !f.includes(`${sep}archive${sep}`) && !f.endsWith("SECURITY-REVIEW.md"))]
     .filter((f) => /\.(ts|mjs|json|md)$/.test(f));
   const hits: string[] = [];

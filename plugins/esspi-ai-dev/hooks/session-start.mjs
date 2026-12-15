@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// SessionStart hook: lazily reconcile with GitHub and show what is waiting. Never blocks the session.
+// SessionStart hook: lazily reconcile with the Git host and show what is waiting. Never blocks the session.
 import { readFileSync, writeSync } from "node:fs";
 let input = {};
 try { input = JSON.parse(readFileSync(0, "utf8")); } catch { process.exit(0); }

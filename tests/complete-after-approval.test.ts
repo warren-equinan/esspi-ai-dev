@@ -16,7 +16,7 @@ import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import type { Task } from "../plugins/esspi-ai-dev/engine/types.ts";
 import { transition } from "../plugins/esspi-ai-dev/engine/workflow.ts";
 import { spawn } from "node:child_process";
-import { advanceOrigin, BIN, commitIn, fakeProvider, makeFixture, sh, type FakeProvider, type Fixture } from "./helpers.ts";
+import { advanceOrigin, BIN, commitIn, fakeProvider, hostedAs, makeFixture, sh, type FakeProvider, type Fixture } from "./helpers.ts";
 
 const sha = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
 const PASS = { checks: [{ name: "unit tests", required: true, status: "passed" as const, evidence: "12 passed" }], findings: [] };
@@ -81,6 +81,7 @@ function boot(opts: { spec?: string; noSpec?: boolean } = {}): H {
   const store = openStore(f.work);
   const prov = fakeProvider(); setProviderOverride(prov);
   const t0 = startTeam(store, { team: "1", title: "Header" });
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   const spec = opts.noSpec ? "" : (opts.spec ?? specText());
   if (!opts.noSpec) { mkdirSync(join(t0.worktree, "blueprint", "context"), { recursive: true }); writeFileSync(specFile(t0.worktree), spec); sh(t0.worktree, "add", "-A"); sh(t0.worktree, "commit", "-q", "-m", "spec"); }

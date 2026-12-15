@@ -11,7 +11,7 @@ You coordinate; agents do the specialist work; the `esspi` command and hooks enf
 gate: if a tool call is denied by a `[esspi]` message, tell the developer what is needed instead.
 
 **The developer decides at only these points:** Plan Approval, Revision Approval (only when a substantive change is needed), PR Creation Approval, and the manual merge
-of the PR in GitHub. Between those points you run everything yourself, in this session, without asking the developer to type commands: development, TDD, tests,
+of the PR in the Git host (GitHub or Bitbucket Cloud). Between those points you run everything yourself, in this session, without asking the developer to type commands: development, TDD, tests,
 independent verification, conditional advanced review, synchronization, the preview, the final report, Blueprint's `/complete` (only after PR Creation Approval) and the PR. Do not invent other stops, and never add a "preview
 approval" or "QA approval".
 
@@ -21,7 +21,7 @@ approval" or "QA approval".
    If it refuses with **BASELINE_NOT_READY** (the AI Blueprint `git.landing: "pull-request"` policy is not landed on the fetched baseline, or the remote cannot be verified) or **DEFAULT_BRANCH_NOT_ALIGNED** (the local default branch
    is dirty, ahead or diverged), give the developer the message as is (`/esspi-ai-dev:setup` fixes the first) and STOP. Never work around it, and never start the work in another way.
    If the developer said this task depends on another team (for example "after team 1"), add `--after <team>`. The output may say the team is
-   **QUEUED**: no worktree exists yet and it starts automatically when GitHub confirms the other team's merge. Tell the developer that and STOP;
+   **QUEUED**: no worktree exists yet and it starts automatically when the Git host confirms the other team's merge. Tell the developer that and STOP;
    do nothing else until `esspi status` shows the team INITIALIZING (then continue from step 2). Never start work in a queued team.
 2. The output names a worktree under `.claude/worktrees/`. Switch this session into it with **EnterWorktree** using that
    exact path. If that is unavailable or refused, print the `cd "<worktree>" && claude` line from the output, tell the
@@ -98,7 +98,7 @@ approval" or "QA approval".
       (another session is already completing, a failure is recorded, the approval went stale), tell the developer exactly what it says and **STOP**; never work around it and never start a second `/complete`.
       When it says to RUN: read `.claude/skills/complete/SKILL.md` and follow it as if the developer had typed `/complete`, **only through the single work commit**: its final gates, archiving the spec, checking the item off in the build plan, resetting the active spec.
       This PR Creation Approval **is** Blueprint's commit approval: do not ask Blueprint's commit question again and do not ask for anything else. **Stop before Step 3 (landing)**: in `pull-request` mode that is Blueprint's own "push the branch and open a PR"
-      approval, which ESSPI replaces; **ESSPI alone pushes and publishes**; never `git push`, `gh pr` or merge yourself. Blueprint's quality gates still apply; never bypass or waive one.
+      approval, which ESSPI replaces; **ESSPI alone pushes and publishes**; never `git push`, `gh pr`, any Bitbucket or other Git-host API call, or merge yourself. Blueprint's quality gates still apply; never bypass or waive one.
       On a long run keep the lease alive with `esspi complete-begin team<N> --token <token>`. If `/complete` refuses (an open P0/P1 finding, a failed `Verify` command, a missing required review), run
       `esspi complete-fail team<N> --token <token> --reason "<the exact refusal>"` (add `--needs-changes` when code must change: the approval is invalidated and the normal revision loop starts), tell the developer exactly why, and **STOP**: nothing is pushed,
       and you do not retry unless the developer asks (`esspi complete-begin team<N> --retry`).
@@ -131,15 +131,15 @@ approval" or "QA approval".
     as often as they like until they `approve pr` or cancel the task. Other teams keep working independently while you do.
 
 ## 7. After the PR exists
-22. CI and human review happen in GitHub. ESSPI monitors them in the background without any command from the developer and shows them in `esspi status`, which also says plainly when
+22. CI and human review happen in the Git host. ESSPI monitors them in the background without any command from the developer and shows them in `esspi status`, which also says plainly when
     monitoring is INACTIVE (tell the developer when it is). For CI failures or review requests, run `esspi request-changes team<N> "<what>"`; that goes through the revision proposal
     and approval loop and needs a fresh PR approval before the same PR is updated. Never create a duplicate PR. Blueprint's `/complete` is not run again (the spec is already archived and the completion validated): `esspi complete-status team<N>` shows
     whether it is still consistent. If a review changes the REQUIREMENTS after the spec was archived, Blueprint will not archive the same feature twice: ESSPI blocks the update and says so; tell the developer, who decides how to resolve the archive.
-23. A human merges in GitHub; ESSPI never merges. When `esspi status` shows the task COMPLETED (GitHub confirmed the merge): if this session is still alive, resume Blueprint's post-merge step by following `/complete`'s completion-recovery guidance in this worktree, which only verifies
+23. A human merges in the Git host; ESSPI never merges. When `esspi status` shows the task COMPLETED (the Git host confirmed the merge): if this session is still alive, resume Blueprint's post-merge step by following `/complete`'s completion-recovery guidance in this worktree, which only verifies
     the provider's squash merge and offers local branch cleanup; it must not archive, commit or publish again (if it wants to, stop). If the session is gone, ESSPI's provider evidence stands and you say that Blueprint's own post-merge check was not run.
     Then run `esspi cleanup team<N>` and tell the developer the team is free. ESSPI itself notices the merge, tells the other teams ("Since you last looked: ..." appears in their sessions) and synchronizes the ones that are idle; yours and the
     others' orchestrators synchronize at their next checkpoint (steps 10 and 15).
 
 The developer sees the team's live workflow monitor under the prompt (when enabled with `/esspi-ai-dev:monitor enable` or setup); it is drawn from ESSPI's own state and hook events, so never report progress to it, never write to its files and do not describe its values as your own. If `esspi start` mentions it is not enabled, pass the tip on once.
 
-Never ask the developer to paste tokens, passwords or codes. Never run git push, gh pr, or branch/worktree commands yourself.
+Never ask the developer to paste tokens, passwords or codes. Never run git push, gh pr, direct Git-host API calls, or branch/worktree commands yourself.

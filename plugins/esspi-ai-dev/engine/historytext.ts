@@ -65,7 +65,7 @@ export function looksLikeInstruction(text: string, strict = true): boolean {
 const SENSITIVE: RegExp[] = [
   /\b(?:password|passwd|secret|api[_ -]?key|access[_ -]?key|private[_ -]?key|auth(?:orization)?|bearer|credential|token)s?\b\s*[:=]\s*\S+/i,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|AKIA|ASIA|AIza)[-_A-Za-z0-9]{12,}/,
+  /\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs]|AKIA|ASIA|AIza|ATBB|ATATT|ATCTT|ATTAT)[-_A-Za-z0-9=]{12,}/,
   /\b\d{3}-\d{2}-\d{4}\b|\b(?:\d[ -]*?){13,19}\b/,
 ];
 

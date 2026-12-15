@@ -11,7 +11,7 @@ import { git } from "../plugins/esspi-ai-dev/engine/git.ts";
 import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import type { Task } from "../plugins/esspi-ai-dev/engine/types.ts";
-import { advanceOrigin, commitIn, fakeProvider, makeFixture } from "./helpers.ts";
+import { advanceOrigin, commitIn, fakeProvider, hostedAs, makeFixture } from "./helpers.ts";
 
 const PASS = { checks: [{ name: "acceptance criteria", required: true, status: "passed" as const, evidence: "ok" }], findings: [] };
 const body = (t: Task): string => { const f = join(t.runDir, "body.md"); writeFileSync(f, "Adds the header.\n"); return f; };
@@ -23,6 +23,7 @@ function boot(config?: object) {
   if (config) { mkdirSync(store.ctx.stateDir, { recursive: true }); writeFileSync(store.configFile, JSON.stringify(config)); }
   const t = startTeam(store, { team: "1", title: "Develop the header" });
   const prov = fakeProvider(); setProviderOverride(prov);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   writeFileSync(join(t.runDir, "plan.md"), "# Plan\nImplement the header via TDD.\nAcceptance: renders.");
   planSubmit(store, "1", join(t.runDir, "plan.md"), ["header.tsx"]);
@@ -265,4 +266,50 @@ test("a conflict resolution is decided through Revision Approval (no separate ap
   conflictPropose(h.store, "1", join(h.t.runDir, "c.md"));
   assert.ok(recordDecision(h.store, { team: "1", type: "revisions", decision: "revise", feedback: "keep main's title" }).ok);
   assert.equal(h.store.task(h.t.id).sync.state, "CONFLICT"); assert.equal(h.store.task(h.t.id).state, "PROPOSING_REVISIONS");
+});
+
+// Found in the live Bitbucket test: after "approve revisions" the session ran `esspi sync`, which treated the REVISING task as busy and overwrote SYNCING with QUEUED. The Development
+// Agent's merge was then refused ("Merging is done by 'esspi sync'") and `conflict-job begin` still said PROPOSED: the approved resolution could never be applied.
+function approvedConflict() {
+  const b = boot();
+  advanceOrigin(b.f, "header.tsx", "export const Header = 'from main';\n");
+  assert.equal(syncTask(b.store, "1").result, "CONFLICT");
+  writeFileSync(join(b.t.runDir, "c.md"), "# Resolution\nKeep both: take main's string and our export name.");
+  conflictPropose(b.store, "1", join(b.t.runDir, "c.md"));
+  assert.ok(recordDecision(b.store, { team: "1", type: "revisions", decision: "approve" }).ok);
+  return b;
+}
+
+test("a sync check never overwrites an approved conflict resolution that is under way", () => {
+  const { store, t } = approvedConflict();
+  assert.equal(state(store, t).sync.state, "SYNCING");
+  const out = syncTask(store, "1");                                                                    // what the session did after the approval
+  assert.equal(out.result, "DEFERRED"); assert.match(out.detail, /approved conflict resolution is in progress/);
+  assert.equal(state(store, t).sync.state, "SYNCING");                                                 // still writable for the Development Agent
+  git(t.worktree, ["merge", "--no-edit", "origin/main"]);                                              // conflicts, as expected
+  writeFileSync(join(t.worktree, "header.tsx"), "export const Header = 'merged';\n");
+  git(t.worktree, ["add", "-A"]); git(t.worktree, ["commit", "-q", "-m", "resolve"]);
+  assert.equal(syncTask(store, "1").result, "DEFERRED");                                               // even once the branch contains the target it is not marked UP_TO_DATE
+  assert.equal(state(store, t).sync.state, "SYNCING");
+  assert.equal(syncComplete(store, "1").result, "SYNCED");
+  assert.equal(state(store, t).state, "VERIFYING");
+});
+
+test("an approved resolution that an older sync had overwritten is restored from the signed approval, and only from it", () => {
+  const { store, t, f } = approvedConflict();
+  store.mutate((s) => { s.tasks[t.id]!.sync.state = "QUEUED"; });                                      // the state the live test was left in
+  const out = syncTask(store, "1");
+  assert.equal(out.result, "DEFERRED"); assert.equal(state(store, t).sync.state, "SYNCING");
+  // no approval for THIS proposal: nothing is restored
+  const g = approvedConflict();
+  g.store.mutate((s) => { const x = s.tasks[g.t.id]!; x.sync.state = "QUEUED"; s.approvals = []; });
+  syncTask(g.store, "1");
+  assert.notEqual(g.store.task(g.t.id).sync.state, "SYNCING");
+  // the target moved after the approval: the approval no longer applies
+  const h = approvedConflict();
+  advanceOrigin(h.f, "other.txt", "moved again\n");
+  h.store.mutate((s) => { s.tasks[h.t.id]!.sync.state = "QUEUED"; });
+  syncTask(h.store, "1");
+  assert.notEqual(h.store.task(h.t.id).sync.state, "SYNCING");
+  void f;
 });

@@ -18,7 +18,7 @@ import { readOutcome } from "../plugins/esspi-ai-dev/engine/outcome.ts";
 import { repoRef } from "../plugins/esspi-ai-dev/engine/coordinator.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import type { Task } from "../plugins/esspi-ai-dev/engine/types.ts";
-import { advanceOrigin, commitIn, fakeProvider, makeFixture, sh, type FakeProvider } from "./helpers.ts";
+import { advanceOrigin, commitIn, fakeProvider, hostedAs, makeFixture, sh, type FakeProvider } from "./helpers.ts";
 
 const PASS = { checks: [{ name: "unit tests", required: true, status: "passed" as const, evidence: "12 passed" }], findings: [] };
 const scheduled = { force: true, scheduled: true } as const;
@@ -42,6 +42,7 @@ function boot(config?: object, team = "1") {
   if (config) { mkdirSync(store.ctx.stateDir, { recursive: true }); writeFileSync(store.configFile, JSON.stringify(config)); }
   const t = startTeam(store, { team, title: "Develop the header" });
   const prov = withComments(fakeProvider()); setProviderOverride(prov);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   return { f, store, t, prov };
 }
@@ -196,6 +197,7 @@ test("authorized minor conflict: the engine starts the merge, only the conflicte
   assert.equal(task(h).conflictJob!.state, "published");
   assert.equal(h.prov.posted.length, 1); assert.match(h.prov.posted[0]!.body, /app\.txt/); assert.match(h.prov.posted[0]!.body, /esspi-conflict-update/);
   assert.match(h.prov.posted[0]!.body, /Nothing was merged/);
+  assert.match(h.prov.posted[0]!.body, /both sides' changes were kept/, "an engine-checked minor resolution may say so");
   // retries and recovery post nothing more
   postPendingComments(h.store, h.prov, repoRef(h.store.read().repo!));
   postPendingComments(h.store, h.prov, repoRef(h.store.read().repo!));
@@ -203,6 +205,17 @@ test("authorized minor conflict: the engine starts the merge, only the conflicte
   assert.equal(h.prov.posted.length, 1, "one comment");
   assert.throws(() => publish(h.store, "1"), /PR Creation Approval|not/i, "a repeated publish does nothing");
   assert.equal(h.prov.created.length, 1);
+  // a resolution the developer approved is described as that, and never claimed to keep both sides (the developer may have chosen one; found in the live Bitbucket test)
+  const before = h.prov.posted.length;
+  h.store.mutate((s) => { const j = s.tasks[h.t.id]!.conflictJob!; j.via = "approved"; j.comment = undefined; j.commentTries = 0; });
+  h.prov.posted.length = 0;
+  postPendingComments(h.store, h.prov, repoRef(h.store.read().repo!));
+  void before;
+  assert.equal(h.prov.posted.length, 1);
+  {
+    assert.match(h.prov.posted[0]!.body, /as the developer approved/);
+    assert.doesNotMatch(h.prov.posted[0]!.body, /both sides/);
+  }
 });
 
 test("a publish that finds the exact commit already on the remote pushes nothing; a remote branch that holds someone else's commits is refused, never overwritten", () => {

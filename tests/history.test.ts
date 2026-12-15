@@ -18,12 +18,13 @@ import { buildOutcome, outcomeFile, readOutcome, writeOutcome } from "../plugins
 import { isClean } from "../plugins/esspi-ai-dev/engine/git.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import type { Task, TaskState } from "../plugins/esspi-ai-dev/engine/types.ts";
-import { BIN, fakeProvider, makeFixture, sh, type FakeProvider, type Fixture } from "./helpers.ts";
+import { BIN, fakeProvider, hostedAs, makeFixture, sh, type FakeProvider, type Fixture } from "./helpers.ts";
 
 const sha = (x: string) => createHash("sha256").update(x).digest("hex");
 interface H { f: Fixture; store: Store; prov: FakeProvider }
 function world(): H {
   const f = makeFixture(); const store = openStore(f.work); const prov = fakeProvider(); setProviderOverride(prov);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo ??= { remote: "origin", targetRef: "origin/main" } as never, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   return { f, store, prov };
 }

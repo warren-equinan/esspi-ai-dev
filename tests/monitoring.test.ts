@@ -11,13 +11,13 @@ import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
 import { procInfo } from "../plugins/esspi-ai-dev/engine/preview.ts";
 import { ensureWatcher, monitorStatus, stopWatcher } from "../plugins/esspi-ai-dev/engine/watcher.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
-import { BIN, advanceOrigin, commitIn, fakeProvider, makeFixture } from "./helpers.ts";
+import { BIN, advanceOrigin, commitIn, fakeProvider, hostedAs, makeFixture } from "./helpers.ts";
 
 const watchers: number[] = [];
 after(() => { for (const p of watchers) { try { process.kill(p); } catch { /* already gone */ } } });
 
 function boot(config?: object) {
-  const f = makeFixture();
+  const f = makeFixture(); hostedAs(f, "git@github.com:acme/site.git");
   const store = openStore(f.work);
   if (config) { mkdirSync(store.ctx.stateDir, { recursive: true }); writeFileSync(store.configFile, JSON.stringify(config)); }
   const prov = fakeProvider(); setProviderOverride(prov);

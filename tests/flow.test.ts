@@ -197,7 +197,7 @@ test("non-GitHub hosts are unsupported: remote publishing is blocked honestly wh
   store.mutate((s) => { Object.assign(s.repo!, { provider: "unknown", host: "git.example.org" }); });
   toApproval(store, t);                                                   // plan, TDD, verification, report all still work
   recordDecision(store, { team: "1", type: "pr", decision: "approve" });
-  assert.throws(() => publish(store, "1"), /Only GitHub is supported/);
+  assert.throws(() => publish(store, "1"), /not a supported Git host/);
   assert.equal(store.task(t.id).state, "PUBLISHING");                     // nothing pushed, nothing lost
 });
 

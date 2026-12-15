@@ -11,7 +11,7 @@ import { applyStatusline, disableStatusline, planStatusline, refreshRenderer, re
 import { consumeAuthorization, recordAuthorization } from "../plugins/esspi-ai-dev/engine/authorize.ts";
 import { handlePrompt } from "../plugins/esspi-ai-dev/engine/hooks.ts";
 import { clean, fmtDur, layout, render } from "../plugins/esspi-ai-dev/statusline/esspi-statusline.mjs";
-import { commitIn, makeFixture } from "./helpers.ts";
+import { commitIn, hostedAs, makeFixture } from "./helpers.ts";
 
 const NOW = Date.parse("2026-12-09T10:03:28.000Z");
 const rec = (id: string, ts: string, usage: Record<string, number>, block = "text") =>
@@ -419,6 +419,7 @@ test("full flow: the monitor follows every gate and the PR monitor's merge detec
   const f = makeFixture(); const store = openStore(f.work);
   const t = startTeam(store, { team: "1", title: "Develop the header" });
   const prov = fakeProvider(); setProviderOverride(prov);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   const approvalsBefore = JSON.stringify(store.read().approvals ?? null);
   const status = (): Record<string, string> => Object.fromEntries(viewOf(store, t.id).stages.map((s) => [s.id, s.status]));

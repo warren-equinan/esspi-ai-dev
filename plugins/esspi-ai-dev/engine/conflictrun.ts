@@ -22,7 +22,7 @@ import { once } from "./monitor.ts";
 import { startAutoPreview } from "./preview.ts";
 import type { Store } from "./state.ts";
 import { teamKey, type ConflictJob, type Task } from "./types.ts";
-import { now, run } from "./util.ts";
+import { now, run, scrubCredentialEnv } from "./util.ts";
 
 /** The worker runs THIS plugin (the same code as the coordinator that starts it), not whichever copy happens to be installed: engine, guard hooks, agents and `esspi` always match. */
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -90,7 +90,7 @@ export function dispatchHeadless(store: Store): string[] {
       const bin = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "esspi");
       if (!existsSync(bin)) continue;
       store.mutate((s) => { const jj = s.tasks[t.id]?.conflictJob; if (jj && jj.key === j.key) jj.dispatchedAt = now(); });
-      const child = spawn(process.execPath, [bin, "conflict-job", "run", `team${t.team}`], { cwd: store.ctx.repoRoot, detached: true, stdio: "ignore", env: process.env });
+      const child = spawn(process.execPath, [bin, "conflict-job", "run", `team${t.team}`], { cwd: store.ctx.repoRoot, detached: true, stdio: "ignore", env: scrubCredentialEnv(process.env) });   // the worker never inherits a provider credential
       child.unref();
       store.event("conflict-dispatch", { task: t.id, pid: child.pid, key: j.key.split(":").slice(1).map((x) => x.slice(0, 8)).join(":") });
       out.push(`team ${t.team}: started a headless conflict worker (pid ${child.pid ?? "?"})`);

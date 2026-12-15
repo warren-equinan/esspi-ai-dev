@@ -11,7 +11,7 @@ import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
 import { git, isClean, simulateMerge } from "../plugins/esspi-ai-dev/engine/git.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import type { Task } from "../plugins/esspi-ai-dev/engine/types.ts";
-import { advanceOrigin, commitIn, fakeProvider, makeFixture, sh } from "./helpers.ts";
+import { advanceOrigin, commitIn, fakeProvider, hostedAs, makeFixture, sh } from "./helpers.ts";
 
 const PASS = { checks: [{ name: "unit", required: true, status: "passed" as const }], findings: [] };
 
@@ -21,6 +21,7 @@ function boot(teams = ["1"]) {
   const tasks = teams.map((n) => startTeam(store, { team: n, title: `Task ${n}` }));
   const prov = fakeProvider();
   setProviderOverride(prov);
+  hostedAs(f, "git@github.com:acme/site.git");
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
   return { f, store, tasks, prov };
 }
