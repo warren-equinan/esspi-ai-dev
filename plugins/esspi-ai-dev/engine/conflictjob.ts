@@ -52,21 +52,52 @@ const retire = (task: Task, job: ConflictJob, state: ConflictJob["state"], note?
  * Create the ONE job for this (head, target) pair, or find it already there. Called from the monitor, from `esspi sync` and from the orchestrator; all of them run it inside the
  * state lock, so any number of them at once end up with a single record. A job somebody is working on is never replaced from underneath them; the worker finds out when it revalidates.
  */
-export function ensureJob(task: Task, check: MergeCheck): "created" | "same" | "busy" {
+export function ensureJob(task: Task, check: MergeCheck, autoMinor = false): "created" | "same" | "busy" {
   if (check.status !== "conflict") return "same";
-  const cls: Classification = { kind: check.kind ?? "substantive", reasons: check.reasons ?? [] };
+  const unclassified = check.kind === undefined;
+  const cls: Classification = { kind: check.kind ?? "substantive", reasons: check.reasons?.length ? check.reasons : unclassified ? ["the engine could not classify this conflict, so it is treated as needing your decision"] : [] };
   const key = jobKey(task.id, check.headSha, check.targetSha);
   const cur = task.conflictJob;
-  if (cur?.key === key) return "same";
+  if (cur?.key === key) { if (cur.auto !== autoMinor) cur.auto = autoMinor; return "same"; }
   if (cur && cur.state === "running" && leaseLive(cur)) return "busy";
   if (cur) retire(task, cur, FINAL_JOB_STATES.includes(cur.state) ? cur.state : "superseded");
   const t = now();
-  task.conflictJob = { key, targetSha: check.targetSha, headSha: check.headSha, files: check.files ?? [], kind: cls.kind, reasons: cls.reasons, state: "queued", attempts: 0, createdAt: t, updatedAt: t };
+  task.conflictJob = { key, targetSha: check.targetSha, headSha: check.headSha, files: check.files ?? [], kind: cls.kind, reasons: cls.reasons, ...(unclassified ? { unclassified: true } : {}), auto: autoMinor, state: "queued", attempts: 0, createdAt: t, updatedAt: t };
   return "created";
 }
 
+// ---- the four classes, in ONE vocabulary used by the monitor, status, the session hint, the CLI and the engine's own instructions -----------------------------
+
+export type ConflictClass = "minor-auto" | "minor-needs-decision" | "substantive" | "unclassified";
+
+/**
+ * Derived, never stored: what the engine will actually do with this conflict.
+ *   minor-auto            minor by the engine's rules AND the developer authorized automatic resolution (conflicts.autoMinor): ESSPI resolves it, re-verifies, and asks again before publishing
+ *   minor-needs-decision  minor by the engine's rules, but automatic resolution is NOT authorized (or it was tried and gave up): it goes to the developer like any other conflict
+ *   substantive           the engine's rules say it is more than minor (a manifest, config or security-sensitive file, a file outside the plan, too large ...): the developer decides
+ *   unclassified          no classification is available: treated like substantive, never as minor
+ */
+export function conflictClass(job: Pick<ConflictJob, "kind" | "unclassified" | "auto" | "state">): ConflictClass {
+  if (job.unclassified) return "unclassified";
+  if (job.kind === "substantive") return "substantive";
+  return job.auto === true && job.state !== "needs-approval" ? "minor-auto" : "minor-needs-decision";
+}
+
+export const CONFLICT_CLASS_TEXT: Record<ConflictClass, string> = {
+  "minor-auto": "minor: ESSPI resolves it automatically, as you authorized",
+  "minor-needs-decision": "minor, but automatic resolution is not authorized (or did not succeed): it needs your decision",
+  substantive: "substantive: it needs your decision",
+  unclassified: "unclassified: it is treated as needing your decision",
+};
+
+/** A short label for lists and one-line status ("minor-auto" etc. with the reason a decision is needed). */
+export function conflictLabel(job: ConflictJob): string {
+  const c = conflictClass(job);
+  return c === "minor-auto" ? "minor, automatic" : c === "minor-needs-decision" ? "minor, your decision" : c === "substantive" ? `substantive${job.reasons[0] ? ` (${job.reasons[0]})` : ""}` : "unclassified";
+}
+
 export const conflictText = (task: Task, job: ConflictJob): string =>
-  `team ${task.team}: CONFLICT with ${task.targetRef} (${shortHash(job.targetSha)}) in ${job.files.slice(0, 4).join(", ")}${job.files.length > 4 ? ", ..." : ""}: ${job.kind === "minor" ? "minor" : `needs your decision (${job.reasons[0] ?? "substantive"})`}`;
+  `team ${task.team}: CONFLICT with ${task.targetRef} (${shortHash(job.targetSha)}) in ${job.files.slice(0, 4).join(", ")}${job.files.length > 4 ? ", ..." : ""}: ${CONFLICT_CLASS_TEXT[conflictClass(job)]}${conflictClass(job) === "substantive" || conflictClass(job) === "unclassified" ? ` (${job.reasons[0] ?? "no reason recorded"})` : ""}`;
 
 // ---- who may take a job up, and when ---------------------------------------------------------------------------------------------------------------
 
@@ -186,7 +217,8 @@ export function beginJob(store: Store, teamArg: string, opts: { mode: "interacti
     if (!resumes && job.attempts >= cfg.maxRepairAttempts && job.state !== "needs-approval") {
       job.state = "needs-approval"; job.reasons = [...job.reasons, `automatic resolution was tried ${job.attempts} time(s) without success`];
     }
-    const auto = job.kind === "minor" && cfg.conflicts.autoMinor && job.state !== "needs-approval";
+    job.auto = cfg.conflicts.autoMinor;                                                   // what the developer's config says NOW (display only; the decision below uses the same value)
+    const auto = job.kind === "minor" && !job.unclassified && cfg.conflicts.autoMinor && job.state !== "needs-approval";
     job.updatedAt = now();
     const token = resumes ? opts.token! : issueLease(job, opts.mode, opts.pid, cfg.conflicts.headless.timeoutMinutes);
     if (resumes && job.lease) { job.lease.heartbeatAt = now(); job.lease.expiresAt = new Date(Date.now() + LEASE_MINUTES * 60_000).toISOString(); }
@@ -196,7 +228,7 @@ export function beginJob(store: Store, teamArg: string, opts: { mode: "interacti
       job.state = "needs-approval"; job.attempts += 1;
       task.sync = { ...task.sync, state: "CONFLICT", targetSha: job.targetSha, headSha: job.headSha, checkedAt: now(), conflictFiles: job.files, note: `${job.files.length} conflicted file(s); a resolution proposal is needed` };
       store.event("conflict-job-propose", { task: task.id, files: job.files, attempts: job.attempts });
-      return { phase: "propose", token, files: job.files, job, message: `This conflict needs the developer's decision (${job.reasons[0] ?? "it is not a minor conflict"}). Read both sides of ${job.files.join(", ")}, write a short resolution proposal (what each side intended, how they combine, risks) and run: esspi conflict-propose team${task.team} <file>. Do not change any code.` };
+      return { phase: "propose", token, files: job.files, job, message: `This conflict is ${CONFLICT_CLASS_TEXT[conflictClass(job)]}${job.reasons[0] ? ` (${job.reasons[0]})` : ""}. Read both sides of ${job.files.join(", ")}, write a short resolution proposal (what each side intended, how they combine, risks) and run: esspi conflict-propose team${task.team} <file>. Do not change any code.` };
     }
 
     // 4. The developer authorized automatic MINOR resolution: the engine starts the merge itself, so the worktree holds exactly Git's own result plus the conflicted files.
@@ -406,7 +438,7 @@ export function jobLine(task: Task): string | null {
   const j = task.conflictJob;
   if (!j) return null;
   const w = j.lease ? ` — ${j.lease.mode} worker${j.lease.pid ? ` pid ${j.lease.pid}` : ""}${leaseExpired(j) ? " (lease EXPIRED, not taken over)" : ""}` : "";
-  return `conflict job ${j.state.toUpperCase()} (${j.kind}, ${j.files.length} file(s): ${j.files.slice(0, 3).join(", ")}; target ${shortHash(j.targetSha)}; attempts ${j.attempts})${w}${j.state === "needs-approval" && j.reasons.length ? ` — ${j.reasons[0]}` : ""}`;
+  return `conflict job ${j.state.toUpperCase()} (${conflictLabel(j)}, ${j.files.length} file(s): ${j.files.slice(0, 3).join(", ")}; target ${shortHash(j.targetSha)}; attempts ${j.attempts})${w}${j.state === "needs-approval" && j.reasons.length ? ` — ${j.reasons[0]}` : ""}`;
 }
 
 export function jobStatusText(store: Store, scope: string): string {

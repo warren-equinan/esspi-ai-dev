@@ -1,6 +1,6 @@
 # ESSPI AI-Dev
 
-`0.1.0-beta.12` · Beta · Claude Code
+`0.1.0-beta.13` · Beta · Claude Code
 
 ESSPI AI-Dev is a Claude Code plugin that coordinates AI development teams using AI Blueprint. It supports specification-driven development, independent verification, parallel tasks, local previews and pull requests on **GitHub** and **Bitbucket Cloud** (one plugin, one setup command, the same approval gates).
 
@@ -11,6 +11,7 @@ Each team runs in a separate Claude session with its own Git branch, worktree, s
 - **Automated setup** — Discover the project, install or configure Blueprint, reuse existing standards and verification commands, and prepare one setup PR when required.
 - **Spec-driven development** — Refine requirements, approve a technical plan, implement with TDD where applicable, and independently verify the result.
 - **Parallel teams** — Work on independent tasks with isolated branches and worktrees, shared coordination and dependency tracking.
+- **Safer parallel completion** — Teams run Blueprint's `/complete` at the same time in their own worktrees, with no repository-wide lock. A mandatory precheck validates what Blueprint is about to commit, a stale approval can never publish, and a failed, unpublished completion can be repaired on your typed request. See "Parallel completion" below for what is and is not validated.
 - **Developer approvals** — Approve plans, substantive revisions and PR creation. ESSPI never merges pull requests.
 - **Automatic local previews** — Review verified changes before publishing. Supported frameworks: Next.js and Vite.
 - **GitHub and Bitbucket Cloud integration** — Track PRs and CI every 15 seconds (reviews where the host reports them); detect merges, synchronize eligible teams and handle merge conflicts, including on open PRs. The host is detected from the Git remote; Bitbucket Data Center / Server is recognised and refused, not supported. See "Bitbucket Cloud" below for what is verified.
@@ -50,7 +51,7 @@ flowchart TD
     I -->|Minor feedback| E
     I -->|Substantive feedback| R
     I -->|Material requirements change| C
-    I -->|Approve| J[Blueprint /complete]
+    I -->|Approve| J[Blueprint /complete with mandatory precheck]
     J --> K{Completion validation}
     K -->|Passed| L[Push branch and create PR]
     K -->|Failed| S[Stop and report reason]
@@ -67,6 +68,16 @@ flowchart TD
 | PR Creation Approval | After reviewing the final report and preview, where applicable. Authorizes completion and PR creation, not merging. |
 
 **Blueprint completion:** The active specification remains available during development, preview and revisions. Only after PR Creation Approval does ESSPI run `/complete`, validate its archive, work commit and allowed bookkeeping changes, then publish the PR. If completion fails, publishing is blocked. Changes to the reviewed implementation or target branch invalidate approval. A valid completion is not repeated. Tasks without a Blueprint spec skip completion.
+
+**Completion precheck (Beta.13):** Before the one work commit, the orchestrator stages Blueprint's changes and runs `esspi complete-precheck teamN --token <lease token>`. ESSPI validates the *staged* changes with the same rules it applies to the finished commit (only Blueprint bookkeeping, the approved spec archived with an intact annotation, the item checked off, the active spec reset, the branch not on the remote, Blueprint's `baseCommit` an ancestor of HEAD) and lists every problem at once. A failed precheck spends no attempt. A pass records a per-task stamp, and the shell guard allows the completion `git commit` only while that stamp still matches what is staged; `complete-record` then requires the commit to be exactly the checked tree. A commit made around the guard is a failed completion, never accepted without the stamp. Only a completion that was already mid-run under Beta.12 when you upgrade may be recorded without one (it is logged as such and still judged by every other rule).
+
+**Parallel completion and target changes (Beta.13):** Each team completes in its own worktree with its own lease, stamp, archive and approval record, so several teams can run Blueprint's `/complete` at the same moment. There is no repository-wide completion lock; only brief locks protect shared state, and none is held while a model, a test run or the network is in use. If another team's PR is merged while a team is completing, the local commit is not blocked: ESSPI notes the move (`completion.targetSeen`), keeps the valid completion (it is never run again), invalidates the PR Creation Approval at `complete-record`, and refuses to publish a stale approval. `esspi publish` also looks at the target again right before the push, before the PR is created and once more after it exists; a move found before the PR creates nothing, and one found after is recorded and reported for the normal sync. These looks narrow the race window but cannot close it: a move after the last look is found by the monitor's next poll. Build-plan lines added by other teams are reconciled addition-only without renumbering any feature; any other conflict goes through the conflict flow and a fresh signed approval.
+
+**Verification reuse (Beta.13):** If a sync changes only a closed list of Blueprint bookkeeping files (`blueprint/build-plan.md`, other features' archives under `blueprint/history/`, `blueprint/context/project-overview.md`), the independent verification of the same code is kept. You still receive a new report and are asked for PR Creation Approval again, because an approval never survives a target change. Any other change re-verifies.
+
+**Completion repair (Beta.13):** If `complete-record` rejects Blueprint's work commit and nothing was published, you can ask for a repair by typing `/esspi-ai-dev:coordinator team1 repair completion` (one use, 15 minutes, that team only). `esspi complete-repair team1 --plan` shows what would happen without changing anything. The repair keeps the rejected commit as evidence (`refs/esspi/recovery/...` and a patch in the run folder), rolls the branch back to the reviewed head with a soft reset (the only reset ESSPI performs), restores Blueprint's bookkeeping paths and verifies the result, so Blueprint's own `/complete` can run again. Your approval is kept only if everything it was given for still holds (plan and PR approvals, reviewed head and code, passed verification, unchanged target, same repository); otherwise a new report and approval are needed. It is resumable (`--resume`), limited to two per task, never touches another team, and refuses anything that may have been published or changed more than Blueprint's bookkeeping.
+
+**Dependency readiness (Beta.13):** After Plan Approval, `esspi deps-check team1` reports whether the team's worktree has its dependencies, and `esspi deps-prepare team1` installs what the approved plan listed. npm, pnpm, yarn and bun use the project's own lockfile and a frozen install (`npm ci`, `pnpm install --frozen-lockfile`, `yarn install --immutable` or `--frozen-lockfile`, `bun install --frozen-lockfile`) with install scripts off unless the plan says they are needed (`plan-submit --deps-scripts "<why>"`). The plan shows a "Dependencies" block. ESSPI never installs at `esspi start`, never before approval, never through a symlinked or foreign `node_modules`, and never rewrites the lockfile. A Node project **without a lockfile** is not treated as ready: you get an explicit warning, ESSPI installs nothing and does not generate a lockfile. Other stacks (PHP, Python, Ruby, Go, Rust, Java) are detect-only.
 
 **Build-plan registration:** A new feature gets its `blueprint/build-plan.md` entry when the plan is approved. ESSPI reserves the ID, shows the entry in the plan, and commits only that line after approval, so `/complete` checks off an existing item instead of adding one. If the target branch moved before `/complete`, ESSPI synchronizes first and asks for PR Creation Approval again.
 
@@ -350,6 +361,17 @@ esspi spec-check team1
 esspi spec-recover team1
 ```
 
+Completion, repair and dependency commands (Beta.13). The first three are run by the team's orchestrator; the repair runs only after you type the request shown:
+
+```bash
+esspi complete-precheck team1 --token <lease token>   # validate the STAGED completion before the one commit
+esspi complete-repair team1 --plan                    # read-only: what a repair would do and whether it is possible
+esspi complete-repair team1 [--resume]                # after you type: /esspi-ai-dev:coordinator team1 repair completion
+esspi deps-check team1                                # read-only dependency readiness
+esspi deps-prepare team1                              # frozen install of what the approved plan listed
+esspi report team1 --final                            # the team's current, redacted final report
+```
+
 Recovery does not grant approval, publish changes or restore deleted uncommitted work. Do not manually edit coordinator state. An idle Claude session cannot be woken automatically; it processes pending information when resumed or at its next checkpoint.
 
 ## Update and uninstall
@@ -397,6 +419,7 @@ Plugin uninstallation does not remove project files, Blueprint, branches, PRs, w
 - Beta.10 history, and Beta.9 completion and build-plan tests use Blueprint fixtures; live Blueprint/GitHub integration, multi-day and unattended workflows are not fully validated in this source README. Blueprint's own approval questions are skill instructions, not engine-enforced gates. ESSPI validates the Git result before publishing.
 - Requirements changes after archiving can require manual resolution; a late code or target change can invalidate Blueprint's optional recovery proof. Build-plan parent handling is limited to dotted-number prefixes.
 - Abrupt session closure may temporarily leave stale running indicators in a different session; resuming the original session corrects them. Disable the monitor before uninstalling to restore the previous status line.
+- **Beta.13 has not been validated live.** The new completion precheck, repair, parallel-completion and target-change handling, publishing re-checks and dependency readiness are covered by the automated suite (581 tests) and type checking only. No real Blueprint `/complete` was run in parallel by two teams, and nothing new was exercised against a live GitHub or Bitbucket Cloud repository; the tests use simulated Blueprint output, a fake provider and local Git repositories. The target looks during publishing narrow a race window and cannot eliminate it. Use a disposable repository first.
 - Parallel work may reduce elapsed time but increase token usage. Performance and cost savings are not established benchmarks.
 
 ## Development

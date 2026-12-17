@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.1.0-beta.13: private Beta (safer parallel completion)
+
+Makes Blueprint's `/complete` safer when several teams complete at the same time, without serializing them. No new agent, stage, approval gate, server, database or runtime dependency; the three human approvals and the manual merge are unchanged, and every Beta.12 guardrail stays in force. Beta.12 (`v0.1.0-beta.12`) remains available as a rollback.
+
+**Not validated live.** All of this is covered by the automated suite (581 tests, run at test concurrency 1) and TypeScript type checking. **No real Blueprint `/complete` was run in parallel by two teams, and no Beta.13 change was exercised against a live GitHub or Bitbucket Cloud repository.** The concurrency, target-change, repair and publishing-race tests use simulated Blueprint output, a fake hosting provider (and a fake `gh` for the GitHub adapter) and real Git against local bare repositories; a few tests use real `esspi` processes sharing one state file. A planned live validation was deliberately skipped to avoid model spend. Treat the points listed under "Remaining limitations" as unproven.
+
+### Completion precheck (`engine/completion.ts`)
+- New `esspi complete-precheck teamN --token <lease token>`: before Blueprint's one work commit, ESSPI checks the STAGED changes with the same rules `complete-record` applies afterwards (only Blueprint bookkeeping, the approved spec archived with an intact annotation, the item checked off, the active spec reset, the branch not on the remote, Blueprint's `baseCommit` an ancestor of HEAD). Problems are listed together with the supported place for any note; a failed precheck spends no attempt and changes no state.
+- A pass stores a per-task **stamp** (head, index tree, report and spec hashes, lease, archive). The shell guard allows the completion `git commit` only while the stamp still matches, and `complete-record` requires the commit's tree to equal the stamped tree. A stamp belongs to one task: one team's precheck never unlocks, blocks or invalidates another's.
+- Every completion the engine claims carries `precheckRequired`: a commit with no stamp (made around the guard, or a lost stamp) is a failed completion. Only a record that was already mid-completion under Beta.12 may be recorded without a stamp; it is still judged by every other rule and logged as `completion-without-precheck` (`legacy: true`).
+
+### Completion repair (`engine/repair.ts`)
+- New `esspi complete-repair teamN [--plan | --resume]`, run only on the developer's typed `/esspi-ai-dev:coordinator teamN repair completion` (one use, 15 minutes, that team only). It takes back a FAILED, provably unpublished completion commit so Blueprint's own `/complete` can run again: evidence first (`refs/esspi/recovery/<task>/<n>` plus a patch in the run folder), then the one `git reset --soft` ESSPI performs, bookkeeping paths restored, and the result verified. Resumable by phase; at most two repairs per task; refused when anything may have been published (remote branch, PR, remote branches containing the commit), when a lease is live, when the worktree has other changes, or when the commit changed more than Blueprint's bookkeeping (that is the revision loop). ESSPI never edits Blueprint's archive.
+- **Approval preservation:** the PR Creation Approval is kept only if everything it was given for still holds (signed plan and PR approvals, reviewed head and code, passed verification, unchanged target, same repository). Otherwise the task goes back to PREPARING_FINAL_REPORT for a new report and approval.
+- A repair in one team does not touch another team's lease, stamp, worktree or completion.
+
+### Parallel completion and target changes
+- There is **no repository-wide completion lock**. Leases, stamps, repair markers, publish and dependency locks are all per task; only brief locks protect shared state, registration and Git refs, and none is held during model-driven completion, tests or network calls. Blueprint's own parallel model (plain Git plus the host) is unchanged.
+- A target branch that moves while a team completes never blocks the local commit: the precheck records `completion.targetSeen` and logs one `completion-target-moved` event per target commit and stage. The binding checks stay where they were: `complete-record` invalidates the approval (back to PREPARING_FINAL_REPORT, completion kept, never re-run) and `publish` re-fetches the target and refuses a stale approval (`STALE_APPROVAL`) before any push or PR.
+- **Publishing looks at the target again** immediately before the push, after the push and before the PR is created (a move invalidates the approval; nothing is created), and once more after the PR exists (a move is recorded as `publish-target-moved`, the sync state becomes STALE and `esspi publish` prints a note). This narrows the window; it does not eliminate it, and a move after the last look is found only by the monitor's next poll. The push is a plain fast-forward, so a concurrent push to the task's branch is refused by the host and never forced.
+- Build-plan changes from other teams' merges reconcile addition-only (`planMerge`) without renumbering any feature ID; anything else goes through the conflict flow, fresh verification and a new signed approval.
+
+### Verification reuse
+- A sync, precomplete or merge that changes ONLY a closed list of Blueprint bookkeeping files (`blueprint/build-plan.md`, other features' archives under `blueprint/history/`, `blueprint/context/project-overview.md`) keeps the passed independent verification of the same code; a new report and PR Creation Approval are still required. Anything else re-verifies.
+
+### Dependency readiness (`engine/deps.ts`)
+- New `esspi deps-check teamN` (read-only) and `esspi deps-prepare teamN`. npm, pnpm, yarn and bun use the project's own lockfile and a frozen install (`npm ci`, `pnpm install --frozen-lockfile`, `yarn install --immutable|--frozen-lockfile`, `bun install --frozen-lockfile`) with install scripts OFF unless the approved plan says they are needed (`plan-submit --deps-scripts "<why>"`). The plan shows a "Dependencies" block (part of its hash). Never at `esspi start`, never before plan approval; one task's own worktree under a per-task lock; a symlinked or foreign `node_modules` is refused; the install may not change `package.json` or the lockfile. Other stacks are detect-only.
+- A Node project **with no lockfile** is never silently "ready": the plan, `deps-check` and `deps-prepare` carry an explicit warning, ESSPI installs nothing and never generates a lockfile.
+
+### Smaller improvements
+- `esspi report teamN --final` prints the team's current redacted final report to its own session.
+- One guardrail message format (what was blocked, rule, task state, why, what to do instead, the typed approval when one exists), in `engine/guardmsg.ts`.
+- One conflict vocabulary (minor-auto, minor-needs-decision, substantive, unclassified) in jobs, the monitor and sync output.
+- One rule for notes in the specification (step checkboxes, header Status / Build attempt / Branch, `## Build loop`, `## Notes for the AI`); drift reports name the `[step N]` and the supported place.
+- `esspi setup-check` exit codes (0 = nothing found, 2 = blockers, 5 = waiting / not saved yet); `advance VERIFYING` while already VERIFYING is an announced no-op.
+- Short registration descriptions end on a whole word, never mid-word.
+
+### Compatibility
+- Every new field is optional. A state written by Beta.12 loads unchanged (`tests/beta12-compat.test.ts`); tasks started under Beta.12 keep working, and a Beta.12 completion already in flight may finish without a stamp as described above. The shared `tests/completion-world.ts` is a fixture module, not a test.
+
+### Tests
+- New: completion concurrency (13, covering two and three teams, real processes, target changes at every stage, repair beside an active team, GitHub and Bitbucket), publish hardening (17: target races during the real push and PR creation, comment de-duplication, interrupted publishing), Beta.12 compatibility (7), completion repair (6), dependency readiness (7), verification reuse, guard messages, conflict classes, spec notes, final report, state transitions. Existing tests that committed a completion without the precheck now follow the real order. 581 tests, 0 failures.
+
+### Remaining limitations
+- Real Blueprint `/complete` in parallel, real timing between concurrent sessions, and real GitHub / Bitbucket behaviour for these changes are untested live. The comment-de-duplication tests use a fake provider and a fake `gh`; the Bitbucket adapter has its own existing tests.
+- Publishing's target looks narrow a race window and cannot close it; a target move after the last look is found by the monitor.
+- Repair covers bookkeeping-only, unpublished completions; anything published or touching reviewed code is outside it by design.
+- GitHub was not re-tested end to end for this release.
+
 ## 0.1.0-beta.12: private Beta (Bitbucket Cloud alongside GitHub)
 
 One plugin, one `/esspi-ai-dev:setup`, the same workflow, approval gates, monitoring, task history, parallel teams and automatic conflict resolution. No new agent, stage, approval gate, server, database, dependency or MCP server. **Verification status:** the Bitbucket flows listed under "Verified live" in `docs/BITBUCKET-LIVE-TEST.md` were run by hand against a real Bitbucket Cloud account (one private sandbox repository, free plan, one developer); request pacing, the reserve, 429 handling, batch reads for several teams, a server-side 401, headless dispatch and remote re-pointing were tested **offline only**; repository access tokens, the email + Basic form and the minimum token scopes are **unverified**. GitHub behaviour is unchanged and covered by the automated suite; it was not re-tested end to end on GitHub for this release. Details: `docs/BITBUCKET-SETUP.md` and `docs/BITBUCKET-LIVE-TEST.md`.

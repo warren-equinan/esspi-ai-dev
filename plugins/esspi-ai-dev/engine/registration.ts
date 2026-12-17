@@ -56,10 +56,23 @@ export function nextFreeId(plans: Array<string | null>, reserved: Array<number |
 
 const clean = (s: string): string => s.replace(/\*+/g, "").replace(/\s+/g, " ").trim();
 
+export const DESCRIPTION_LIMIT = 140;
+/** A build-plan description of at most DESCRIPTION_LIMIT characters that never ends in the middle of a word: the whole text when it fits, else the first sentence when that fits,
+ *  else the longest run of whole words that leaves room for "..." (a single unbroken word longer than the limit is the only case that is cut inside a word). */
+export function shortDescription(text: string, limit = DESCRIPTION_LIMIT): string {
+  if (text.length <= limit) return text;
+  const sentence = /^.{1,}?[.!?](?=\s|$)/.exec(text)?.[0];
+  if (sentence && sentence.length <= limit && sentence.length >= 20) return sentence;
+  const room = limit - 3;
+  let cut = text.lastIndexOf(" ", room);                       // a space at or before `room` ends the last whole word that fits
+  if (cut < 1) cut = room;
+  return `${text.slice(0, cut).replace(/[\s,;:(\-–—]+$/, "")}...`;
+}
+
 /** The line ESSPI registers for a new feature: Blueprint's own format (`- [ ] N. **Title** - description`), the description taken from the spec's Goal. */
 export function registrationLine(id: number, title: string, spec: string | null): string {
   const goal = spec ? /^## Goal\s*\n+([^\n#][^\n]*)/im.exec(spec)?.[1] : undefined;
-  const desc = clean(goal ?? "").slice(0, 140) || "Registered by ESSPI from the approved plan.";
+  const desc = shortDescription(clean(goal ?? "")) || "Registered by ESSPI from the approved plan.";
   return `- [ ] ${id}. **${clean(title)}** - ${desc}`;
 }
 

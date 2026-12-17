@@ -1,7 +1,8 @@
 // Spec contract protection. ESSPI observes AI Blueprint's feature spec (blueprint/context/current-feature.md); it never writes to it and does not
 // replace it. What the developer approves at Plan Approval includes the spec's CONTRACT: goal, scope, build steps with their "Done when" criteria,
-// files/areas, data contracts and testing. Blueprint's own progress bookkeeping (Status, Build attempt, ticked steps, notes) may change freely.
-// If the contract changes, the task returns to the plan gate for a fresh approval.
+// files/areas, data contracts and testing. The ONLY edits that never count are the ones PROGRESS_EDITS_RULE lists: a build step's checkbox, the header's Status / Build
+// attempt / Branch lines, and the "Build loop" and "Notes for the AI" sections. A note written anywhere else (for example as a line under a build step) IS a change of
+// contract. If the contract changes, the task returns to the plan gate for a fresh approval.
 //
 // Blueprint's /complete archives the verified spec to blueprint/history/{features,fixes,rollbacks}/ and resets the active file, so the check
 // accepts a matching ARCHIVED spec (extra annotation sections Blueprint appends to an archive are ignored; only the approved section names count).
@@ -59,18 +60,52 @@ export function parseContract(md: string, progress: string[] = DEFAULT_PROGRESS_
   return { hash, sections, names, unclassified };
 }
 
-/** Human-readable difference between the approved contract and the current one. */
-export function contractDiff(approved: Record<string, string[]>, current: Record<string, string[]>): string {
+/** A build step starts with a checkbox or a number; every other entry of "build steps" (a sub-bullet, a note, a paragraph) belongs to the step in front of it. */
+const STEP_START = /^(- \[[ xX~]\]|\d+[.)])\s/;
+/** The 1-based number of the build step an entry belongs to (0 = in front of the first step). */
+function owningStep(lines: string[], index: number): number {
+  let n = 0;
+  for (let i = 0; i <= index; i++) if (STEP_START.test(lines[i]!)) n++;
+  return n;
+}
+
+/**
+ * Human-readable difference between the approved contract and the current one. With `where`, every changed entry of "build steps" says which step it belongs to
+ * ("step 3"), so the exact lines to undo can be found without searching the whole spec.
+ */
+export function contractDiff(approved: Record<string, string[]>, current: Record<string, string[]>, where = false): string {
   const out: string[] = [];
+  const tag = (n: string, lines: string[], l: string): string => { if (!where || n !== "build steps") return ""; const s = owningStep(lines, lines.indexOf(l)); return s ? `[step ${s}] ` : "[before step 1] "; };
   for (const n of [...new Set([...Object.keys(approved), ...Object.keys(current)])].sort()) {
     const a = approved[n], c = current[n];
     if (!a) { out.push(`+ new section "${n}"`, ...(c ?? []).map((l) => `    + ${l}`)); continue; }
     if (!c) { out.push(`- section "${n}" removed`); continue; }
     const removed = a.filter((l) => !c.includes(l)), added = c.filter((l) => !a.includes(l));
-    if (removed.length || added.length) out.push(`~ section "${n}":`, ...removed.map((l) => `    - ${l}`), ...added.map((l) => `    + ${l}`));
+    if (removed.length || added.length) out.push(`~ section "${n}":`, ...removed.map((l) => `    - ${tag(n, a, l)}${l}`), ...added.map((l) => `    + ${tag(n, c, l)}${l}`));
   }
   return out.join("\n") || "(no textual difference)";
 }
+
+/**
+ * What a developer or agent may change in the spec while the plan stays approved, and where notes and evidence go instead. This is the ONE statement of the rule: the team
+ * skill, the Planning and Development agents and every rejection message use it, so they cannot disagree. (Everything else is part of the approved contract.)
+ */
+export const PROGRESS_EDITS_RULE = [
+  "Allowed progress edits to the spec without a new Plan Approval: tick or untick a build step's checkbox; change the header's Status, Build attempt or Branch lines; write anything under \"## Build loop\" or \"## Notes for the AI\" (and under a section named in config specProgressSections).",
+  "Not progress: any other added, removed or reworded line, including a note, result or sub-bullet written inside \"## Build steps\" (or under a step's Done when). Put notes under \"## Notes for the AI\" or in <runDir>/dev-notes.md, and test evidence in the checks of 'esspi verify-record'.",
+].join("\n");
+
+/** True when the difference contains an entry that is not a build step itself, added inside "build steps": the usual way a progress note ends up in the contract. */
+export function addedNoteInSteps(approved: Record<string, string[]>, current: Record<string, string[]>): boolean {
+  const a = approved["build steps"], c = current["build steps"];
+  return Boolean(a && c && c.some((l) => !a.includes(l) && !STEP_START.test(l)));
+}
+
+/** The text a rejection carries: why, the exact difference with step numbers, and (when it explains the cause) how to undo or relocate it. */
+export function driftText(d: { why: string; diff: string; hint?: string }): string { return [d.why, d.diff, d.hint].filter(Boolean).join("\n"); }
+
+const driftHint = (approved: Record<string, string[]> | undefined, current: Record<string, string[]>): string =>
+  `${addedNoteInSteps(approved ?? {}, current) ? "A note or sub-item was added inside \"Build steps\", which is part of the approved contract. " : ""}${PROGRESS_EDITS_RULE}\nRemove the lines marked + (restore those marked -) and run 'esspi spec-check' to confirm; only a real change of requirements needs a new plan.`;
 
 export const activeSpecPath = (worktree: string): string => join(worktree, "blueprint", "context", "current-feature.md");
 const readSafe = (f: string): string | null => (existsSync(f) && !lstatSync(f).isSymbolicLink() ? readFileSync(f, "utf8") : null);
@@ -134,7 +169,7 @@ export const isResetStub = (md: string | null): boolean => md === null || md.tri
 export type SpecStatus =
   | { kind: "ok"; via: "active" | "archive"; archive?: string }
   | { kind: "not-protected"; why: string }                       // no spec existed when the plan was approved: nothing to compare against
-  | { kind: "drift"; via: "active" | "archive" | "missing"; diff: string; why: string; searched?: string[] };
+  | { kind: "drift"; via: "active" | "archive" | "missing"; diff: string; why: string; hint?: string; searched?: string[] };
 
 export function specStatus(worktree: string, base: string, approved: { hash: string; names: string[] } | undefined, approvedSections: Record<string, string[]> | undefined, progress: string[]): SpecStatus {
   if (!approved) return { kind: "not-protected", why: "no Blueprint spec existed when the plan was approved" };
@@ -142,7 +177,7 @@ export function specStatus(worktree: string, base: string, approved: { hash: str
   const liveContract = live === null ? null : parseContract(live, progress);
   if (liveContract && liveContract.hash === approved.hash) return { kind: "ok", via: "active" };
   // A real work item in the active file that differs from what was approved is a change of requirements, whatever sits in the history folder.
-  if (liveContract && !isResetStub(live)) return { kind: "drift", via: "active", why: "the spec's requirements, scope or acceptance criteria changed after Plan Approval", diff: contractDiff(approvedSections ?? {}, liveContract.sections) };
+  if (liveContract && !isResetStub(live)) return { kind: "drift", via: "active", why: "the spec's requirements, scope or acceptance criteria changed after Plan Approval", diff: contractDiff(approvedSections ?? {}, liveContract.sections, true), hint: driftHint(approvedSections, liveContract.sections) };
   // After /complete the verified spec was archived and the active file reset to Blueprint's stub: the archive must match the approved contract on its own.
   const searched = archivedSpecs(worktree, base);
   const problems: string[] = []; let nearest: Record<string, string[]> | undefined;
@@ -155,7 +190,7 @@ export function specStatus(worktree: string, base: string, approved: { hash: str
     if (c.hash === approved.hash) return { kind: "ok", via: "archive", archive: f };
     nearest ??= c.sections; problems.push(`${f}: its spec differs from the approved contract`);
   }
-  if (nearest) return { kind: "drift", via: "archive", why: `the archived spec differs from the approved contract (${problems.join("; ")})`, diff: contractDiff(approvedSections ?? {}, nearest), searched };
+  if (nearest) return { kind: "drift", via: "archive", why: `the archived spec differs from the approved contract (${problems.join("; ")})`, diff: contractDiff(approvedSections ?? {}, nearest, true), hint: driftHint(approvedSections, nearest), searched };
   if (problems.length) return { kind: "drift", via: "archive", why: `no usable archived spec: ${problems.join("; ")}`, diff: "(archive rejected before comparison)", searched };
   return { kind: "drift", via: "missing", why: searched.length ? "the active spec was reset and no readable archived spec was found" : "Blueprint's active spec is missing or was reset, and no archived spec was found under blueprint/history/{features,fixes,rollbacks}/", diff: "(spec file not found)", searched };
 }

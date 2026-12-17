@@ -97,7 +97,9 @@ export interface Task {
   baseSha: string;
   createdAt: string;
   updatedAt: string;
-  plan?: { version: number; hash: string; file: string; submittedAt: string; files: string[]; specHash?: string; specContract?: { hash: string; names: string[]; unclassified: string[] }; preview?: PlanPreview };
+  plan?: { version: number; hash: string; file: string; submittedAt: string; files: string[]; specHash?: string; specContract?: { hash: string; names: string[]; unclassified: string[] }; preview?: PlanPreview; deps?: DepsPlan };
+  /** Beta.13: the last successful `esspi deps-prepare` (for status; not an approval). */
+  deps?: { at: string; pm: string; command: string; scripts: boolean; lockSha?: string };
   planFeedback?: string;
   /** Set when the spec-contract check returned this task to PLANNING: the state it interrupted, so `spec-recover` can resume exactly there once the spec validates again. */
   specDrift?: { from: TaskState; at: string; where: string; via: string; why: string };
@@ -116,6 +118,8 @@ export interface Task {
   conflict?: { version: number; hash: string; file: string; targetSha: string; headSha: string; files: string[]; submittedAt: string };
   sync: { state: SyncState; targetSha?: string; headSha?: string; checkedAt?: string; note?: string; conflictFiles?: string[] };
   pr?: PrRecord;
+  /** Beta.13: completion repairs of earlier completion records of this task (a repair that could not keep the approval drops the record; the two-repair limit still counts them). */
+  repairLog?: RepairEntry[];
   preview?: PreviewRecord;
   feature?: FeatureReservation;
   /** The build-plan registration approved WITH the plan (Beta.9): computed at plan-submit, shown in the plan text, ensured by the engine when the developer approves the plan. */
@@ -150,6 +154,8 @@ export interface ConflictJob {
   key: string;
   targetSha: string; headSha: string; files: string[];
   kind: "minor" | "substantive"; reasons: string[];            // the engine's deterministic classification (path, scope and size rules)
+  unclassified?: boolean;                                       // Beta.13: the merge check carried no classification, so the job is treated as needing the developer (never as minor)
+  auto?: boolean;                                               // Beta.13: whether the developer's config authorized automatic resolution of minor conflicts when the job was last looked at (display only; the engine re-reads the config before acting)
   state: JobState;
   attempts: number;
   createdAt: string; updatedAt: string;
@@ -187,6 +193,35 @@ export interface CompletionRecord {
   // set when validated
   finalHead?: string; finalCodeId?: string; archive?: string; archiveSha256?: string; validatedAt?: string;
   adopted?: boolean;                 // validated from Git evidence alone (an earlier order, or work that was re-reviewed after a material change)
+  /**
+   * Beta.13: the PRECHECK STAMP. `esspi complete-precheck` validated exactly what the index would commit (the same rules `complete-record` applies to the finished commit) and
+   * recorded what it looked at. The guard allows the completion `git commit` only while every field still matches; `complete-record` requires the commit's tree to equal `indexTree`.
+   * It lives in this task's own record: a team's stamp can never be used by, or invalidated by, another team.
+   */
+  precheck?: { at: string; head: string; indexTree: string; reportHash: string; specHash: string; lease: string; archive: string; archiveSha256: string };
+  /**
+   * Beta.13: set on every completion the engine claims (and on an older record the moment its /complete is started afresh). While set, `complete-record` refuses a commit that has no
+   * precheck stamp. Only a record WITHOUT this marker (one that was already mid-completion under Beta.12 when the engine was upgraded) may be recorded without a stamp.
+   */
+  precheckRequired?: boolean;
+  /** Beta.13: controlled repairs of an INVALID, never-published completion (`esspi complete-repair`). At most two per task; the last one whose phase is not done/aborted is the repair in progress. */
+  repairs?: RepairEntry[];
+  /** Beta.13: the newest target tip noticed while this completion was in flight, and the stage it was noticed in (informational; publishing re-checks everything). */
+  targetSeen?: { sha: string; at: string; stage: string };
+}
+
+/**
+ * One repair of a failed completion: the evidence is kept first (a local ref under refs/esspi/recovery/<task>/<n> and the patch in the task's run folder), then the invalid completion
+ * commit(s) are rolled back to the reviewed head with only Blueprint's bookkeeping paths restored, so Blueprint's own /complete can run again from a clean start. The phase makes it resumable.
+ */
+export interface RepairEntry {
+  n: number; phase: "evidence" | "reset" | "restore" | "verify" | "done" | "aborted";
+  at: string; updatedAt: string;
+  reviewedHead: string; fromHead: string; evidenceRef: string; patch?: string;
+  paths: Array<{ status: string; path: string }>;      // exactly what the rolled-back commits changed: the only paths the repair touches
+  reason: string;                                       // the failure that made the repair necessary
+  targetSha?: string;                                   // the freshly fetched target when the repair started
+  approvalKept?: boolean; note?: string; doneAt?: string;
 }
 
 /**
@@ -205,6 +240,13 @@ export interface Registration {
   registeredHead?: string;           // the head that carries the registration
   committed?: boolean;               // ESSPI made the registration commit (false = the item was already committed)
   registeredAt?: string;
+}
+
+/** Beta.13: what the plan says about dependencies (worked out by ESSPI, shown in the plan, part of its hash). `other` stacks are detect-only. */
+export interface DepsPlan {
+  stack: "node" | "other"; pm?: "npm" | "pnpm" | "yarn" | "bun"; lockfile?: string; lockSha?: string;
+  installable: boolean; noLockfile?: boolean; scripts: "off" | "on"; scriptsReason?: string; scriptsDefined?: string[]; detected?: string[];
+  command?: string; note: string;
 }
 
 export interface PlanPreview {
@@ -270,7 +312,7 @@ export interface SetupScope {
 
 /** A developer-typed request for an action that starts project code or changes the developer's environment (see authorize.ts). */
 export interface Authorization {
-  id: string; action: "preview" | "workspace" | "setup-apply" | "statusline"; scope: string; flags: string[];
+  id: string; action: "preview" | "workspace" | "setup-apply" | "statusline" | "complete-repair"; scope: string; flags: string[];
   at: string; expiresAt: string; consumedAt?: string; sig: string;
   /** Task-scoped authorization granted by approving a plan: bound to one task and one plan version, reusable until the plan changes or the task ends. */
   taskId?: string; planHash?: string;

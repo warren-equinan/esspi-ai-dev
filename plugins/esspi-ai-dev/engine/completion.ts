@@ -14,12 +14,13 @@ import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isApproved } from "./approval.ts";
 import { BUILD_PLAN_PATH, kebab, parseBuildPlan, judge, filesInDir } from "./blueprint.ts";
-import { approvedSections, progressSections, specCheck } from "./coordinator.ts";
+import { approvedSections, progressSections, reusableVerification, specCheck } from "./coordinator.ts";
+import { refusal } from "./guardmsg.ts";
 import { codeIdentity, fetchRemote, git, headSha, isAncestor, isClean, revParse } from "./git.ts";
 import { applyMerge, planMerge } from "./planmerge.ts";
 import { describeVerdict, planAtHead, recoveryProcedure, restoreRegistration, verdictFor, type PlanVerdict } from "./registration.ts";
 import { needWorktree } from "./recover.ts";
-import { archivedSpecs, isResetStub, namesPrototypes, parseAnnotation, parseContract, readActiveSpec, specKind, splitArchive, type CompletionAnnotation } from "./spec.ts";
+import { archivedSpecs, isResetStub, namesPrototypes, parseAnnotation, driftText, parseContract, readActiveSpec, specKind, splitArchive, type CompletionAnnotation } from "./spec.ts";
 import type { Store } from "./state.ts";
 import { teamKey, type CompletionRecord, type Task } from "./types.ts";
 import { EsspiError, newId, now, redact, sha256, shortHash } from "./util.ts";
@@ -34,6 +35,9 @@ const OVERVIEW = "blueprint/context/project-overview.md";
 const CONTEXT_FILES = ["blueprint/context/current-feature.md", "blueprint/context/findings.md", "blueprint/context/review.md"];
 
 const leaseLive = (r: CompletionRecord | undefined): boolean => Boolean(r?.lease && Date.parse(r.lease.heartbeatAt) + LEASE_MINUTES * 60_000 > Date.now());
+/** A completion repair that has started and not finished: while it runs nothing else may take the lease, check, commit or record in this task's worktree (other teams are unaffected). */
+export const repairActive = (r: CompletionRecord | undefined): boolean => Boolean(r?.repairs?.some((e) => e.phase !== "done" && e.phase !== "aborted"));
+const repairBusy = (): EsspiError => new EsspiError("REPAIR_IN_PROGRESS", "A completion repair is in progress for this task (started by the developer's typed request). Nothing else may change this worktree meanwhile. Finish it with 'esspi complete-repair team<N> --resume' (the engine resumes from the recorded phase).");
 const readSafe = (f: string): string | null => (existsSync(f) && !lstatSync(f).isSymbolicLink() ? readFileSync(f, "utf8") : null);
 const showAt = (wt: string, ref: string, path: string): string | null => { const r = git(wt, ["show", `${ref}:${path}`]); return r.code === 0 ? r.out : null; };
 
@@ -92,7 +96,7 @@ export function completionStatus(store: Store, task: Task): CompletionStatus {
   const st = specCheck(store, task);
   if (!arch) {
     if (st.kind === "ok") return { kind: "none" };
-    if (st.kind === "drift") return { kind: "invalid", reasons: [st.why] };
+    if (st.kind === "drift") return { kind: "invalid", reasons: [driftText(st)] };
     return { kind: "not-applicable", why: st.why };
   }
   const live = readActiveSpec(wt);
@@ -103,6 +107,17 @@ export function completionStatus(store: Store, task: Task): CompletionStatus {
   }
   if (!inHead) return { kind: "partial", phase: "archiving", why: `${arch.file} is staged or modified but not committed` };
   if (!isClean(wt)) return { kind: "partial", phase: "committed", why: "the work commit exists but the worktree has uncommitted changes" };
+  const reasons = archiveReasons(task, arch);
+  return reasons.length ? { kind: "invalid", reasons } : { kind: "valid", archive: arch.file, archiveSha256: sha256(arch.text) };
+}
+
+/**
+ * Everything the archive and the surrounding files must satisfy for a finished completion, whether the work commit exists (completionStatus) or is only staged (the precheck).
+ * `baseCommit` is Blueprint's own record (installed completion-archive.md): with pull-request landing, the merge base of the work branch and the local default branch when /complete
+ * began. The only thing that is always true of it, and the only thing checked, is that it is part of this branch's history (the default branch moving on is expected).
+ */
+function archiveReasons(task: Task, arch: Archive): string[] {
+  const wt = task.worktree;
   const reasons: string[] = [];
   const a = arch.annotation;
   if (!a) reasons.push(`${arch.file} has no Blueprint completion annotation (it was not produced by /complete)`);
@@ -110,11 +125,12 @@ export function completionStatus(store: Store, task: Task): CompletionStatus {
     if (a.branch !== `refs/heads/${task.branch}`) reasons.push(`the archive was written for ${a.branch ?? "an unknown branch"}, not ${task.branch}`);
     if (a.schemaVersion !== undefined && a.schemaVersion >= 2 && a.landing !== "pull-request") reasons.push(`the archive records landing "${a.landing}", but Team Mode lands by pull request`);
     if (!a.head || !isAncestor(wt, a.head, "HEAD")) reasons.push("the archive's recorded head is not part of this branch's history");
+    if (typeof a.baseCommit === "string" && a.baseCommit && !isAncestor(wt, a.baseCommit, "HEAD")) reasons.push("the archive's recorded base commit (Blueprint's merge base with the default branch) is not part of this branch's history");
   }
   reasons.push(...planProblems(task, specKind(arch.spec), readSafe(join(wt, BUILD_PLAN_PATH))), ...gateEvidenceProblems(wt));
   const landing = judge(filesInDir(wt)).landing;
   if (landing !== "pull-request") reasons.push(`blueprint/config.json has git.landing ${JSON.stringify(landing)}; Team Mode needs "pull-request"`);
-  return reasons.length ? { kind: "invalid", reasons } : { kind: "valid", archive: arch.file, archiveSha256: sha256(arch.text) };
+  return reasons;
 }
 
 // ---- the approval creates the claim ---------------------------------------------------------------------------------------------------------------------
@@ -137,7 +153,7 @@ export function onPrApproved(store: Store, task: Task, approvalId: string): "COM
     return "PUBLISHING";
   }
   const prior = task.completion;
-  task.completion = { ...base, state: "claimed", attempts: prior?.attempts ?? 0,
+  task.completion = { ...base, state: "claimed", attempts: prior?.attempts ?? 0, precheckRequired: true,
     failure: status.kind === "invalid" ? { at: now(), kind: "error", reason: status.reasons.join("; ") } : undefined };
   store.event("completion-claimed", { task: task.id, status: status.kind, report: shortHash(report.hash) });
   return "COMPLETING";
@@ -234,6 +250,7 @@ export function beginCompletion(store: Store, teamArg: string, opts: { token?: s
     const rec = task.completion;
     if (!rec || !task.report || !isApproved(s, task, "pr", task.report.hash, store)) { o.failure = new EsspiError("NOT_APPROVED", "There is no valid PR Creation Approval (or completion record) for this exact version."); return; }
     if (rec.state === "validated") { o.result = { token: "", run: false, phase: "validated", message: "Blueprint's completion is already validated. Do NOT run /complete again; run 'esspi publish'." }; return; }
+    if (repairActive(rec)) { o.failure = repairBusy(); return; }
     if (rec.lease && leaseLive(rec) && rec.lease.token !== opts.token) {
       o.failure = new EsspiError("COMPLETION_IN_PROGRESS", `Blueprint's /complete is already running for this task in another session (lease taken ${rec.lease.at}, renewed ${rec.lease.heartbeatAt}; it expires ${LEASE_MINUTES} minutes after the last renewal). Do not start a second one. If that session is gone, wait for the lease to expire or ask the developer to stop and resume the team.`);
       return;
@@ -264,20 +281,27 @@ export function beginCompletion(store: Store, teamArg: string, opts: { token?: s
           return;
         }
         const newHead = headSha(task.worktree);
+        // The verification of exactly this code survives only when everything that changed is recognized bookkeeping (same rule as `esspi sync`); the approval never survives.
+        const kept = pre.kind === "synced" && task.verification ? reusableVerification(store, task, head, newHead) : null;
         const patch: Partial<Task["sync"]> = pre.kind === "conflict"
           ? { state: "CONFLICT", targetSha: revParse(store.ctx.repoRoot, task.targetRef) ?? undefined, headSha: head, note: pre.why, conflictFiles: pre.files }
+          : kept?.ok ? { state: "UP_TO_DATE", targetSha: revParse(store.ctx.repoRoot, task.targetRef) ?? undefined, headSha: newHead, note: `${pre.why}; the verification was kept (only Blueprint bookkeeping changed); a new report and PR Creation Approval are required`, conflictFiles: undefined }
           : { state: "VERIFYING", targetSha: revParse(store.ctx.repoRoot, task.targetRef) ?? undefined, headSha: newHead, note: `${pre.why}; re-verification required`, conflictFiles: undefined };
         task.report = undefined; task.completion = undefined;
         task.sync = { ...task.sync, ...patch, checkedAt: now() };
-        if (pre.kind === "synced") task.verification = undefined;
-        transition(s, task, pre.kind === "synced" ? "VERIFYING" : "PREPARING_FINAL_REPORT", { store });
+        if (kept?.ok) { task.verification = kept.entry; store.event("verification-kept", { task: task.id, via: "precomplete", files: kept.files, n: kept.n }); }
+        else if (pre.kind === "synced") task.verification = undefined;
+        transition(s, task, pre.kind === "synced" && !kept?.ok ? "VERIFYING" : "PREPARING_FINAL_REPORT", { store });
         store.event("approval-invalidated", { task: task.id, why: `precomplete: ${pre.why.slice(0, 200)}`, before: "completion" });
-        o.failure = pre.kind === "synced"
+        o.failure = kept?.ok
+          ? new EsspiError("STALE_APPROVAL", `Before Blueprint's /complete, ESSPI checked the latest ${task.targetRef}: ${pre.why}. Only Blueprint bookkeeping changed (${kept.files.join(", ")}), so the independent verification of this exact code was KEPT; the reviewed version and the PR Creation Approval no longer match. Blueprint's /complete was NOT run and nothing was pushed. The task is PREPARING_FINAL_REPORT: prepare a new report (esspi report-prepare) and ask the developer again (PR Creation Approval). No new verification round is needed.`)
+          : pre.kind === "synced"
           ? new EsspiError("STALE_APPROVAL", `Before Blueprint's /complete, ESSPI checked the latest ${task.targetRef}: ${pre.why}. The branch changed, so the reviewed version and the PR Creation Approval no longer match. Blueprint's /complete was NOT run and nothing was pushed. The task is VERIFYING: verify independently again, prepare a new report and ask the developer again (PR Creation Approval).`)
           : new EsspiError("COMPLETION_CONFLICT", `Before Blueprint's /complete: ${pre.why}. Nothing was merged, Blueprint's /complete was NOT run and nothing was pushed; the approval was invalidated and the conflict goes through the existing conflict flow: write the proposed resolution (it may need a fresh plan approval, because ESSPI never renumbers an approved feature) and run 'esspi conflict-propose team${task.team} <file>'. The developer decides.`);
         return;
       }
     }
+    if (status.kind === "none") rec.precheckRequired = true;                                // nothing exists yet, so this run is a Beta.13 run: no unchecked commit is ever accepted for it
     if (fresh) rec.attempts += 1;
     rec.failure = opts.retry ? undefined : rec.failure;
     store.event("completion-lease", { task: task.id, phase: status.kind, attempt: rec.attempts, renewed: !fresh });
@@ -287,6 +311,7 @@ export function beginCompletion(store: Store, teamArg: string, opts: { token?: s
       `Run Blueprint's /complete now: read .claude/skills/complete/SKILL.md and follow it as if the developer had typed /complete. The developer's PR Creation Approval is the commit approval (report ${shortHash(rec.reportHash)}); do not ask the commit question again and do not ask for anything else.`,
       "Run its final gates (Verify, check, audit, review), archive the spec, check off the build-plan item and make the ONE work commit. STOP before Step 3 (landing): never push, run gh pr, or merge; ESSPI does that after validation.",
       `If /complete refuses (open P0/P1 finding, failed Verify, missing review): do not work around it. Run: esspi complete-fail team${task.team} --token ${token} --reason "<exact refusal>" [--needs-changes], and report it to the developer.`,
+      `BEFORE the one work commit, once Blueprint's changes are staged (git add), run: esspi complete-precheck team${task.team} --token ${token}. The commit is refused until it says OK; if it lists problems, correct the STAGED changes (for example a note written inside the spec's Build steps, or a file that is not Blueprint's bookkeeping) and run it again. Do not change anything between a successful precheck and the commit.`,
       `When it is done run: esspi complete-record team${task.team} --token ${token}`,
       `Keep this lease alive on a long run by repeating: esspi complete-begin team${task.team} --token ${token}`,
     ].join("\n") };
@@ -314,37 +339,44 @@ export function completionStatusText(store: Store, teamArg: string): string {
 
 // ---- complete-record: the engine's own validation -------------------------------------------------------------------------------------------------------
 
-interface Delta { shape: string[]; unexpected: string[]; material: boolean; archive?: string; spec?: string }
+export interface Delta { shape: string[]; unexpected: string[]; material: boolean; archive?: string; spec?: string }
 
 /** What changed between the reviewed head and now, judged against exactly what Blueprint's completion-recovery contract calls completion bookkeeping. */
-function deltaCheck(store: Store, task: Task, rec: CompletionRecord): Delta {
+export function deltaCheck(store: Store, task: Task, rec: CompletionRecord, source: "commit" | "index" = "commit"): Delta {
   const wt = task.worktree;
   const d: Delta = { shape: [], unexpected: [], material: false };
   const head = headSha(wt);
-  if (head === rec.reviewedHead) { d.shape.push("no work commit was made: HEAD is still the reviewed head (Blueprint's Step 2 did not run)"); return d; }
-  if (!isAncestor(wt, rec.reviewedHead, head)) { d.shape.push("the branch's history no longer contains the reviewed head"); return d; }
-  const revs = git(wt, ["rev-list", "--parents", `${rec.reviewedHead}..${head}`]).out.trim().split("\n").filter(Boolean);
-  if (revs.length !== 1) d.shape.push(`expected exactly ONE work commit on top of the reviewed head, found ${revs.length} (a duplicate or extra commit breaks Blueprint's recovery contract)`);
-  else if (revs[0]!.split(" ").length !== 2 || revs[0]!.split(" ")[1] !== rec.reviewedHead) d.shape.push("the work commit must have the reviewed head as its only parent");
+  // source = the staged index: the precheck, BEFORE the commit. HEAD must still be the reviewed head and what the commit would contain is the index (the caller has checked that the working tree equals it).
+  // The very same bookkeeping rules then apply to the index as to the finished commit.
+  const after = (path: string): string | null => showAt(wt, source === "index" ? "" : head, path);
+  if (source === "index") {
+    if (head !== rec.reviewedHead) { d.shape.push("HEAD is no longer the reviewed head (a commit already exists, or the branch moved)"); return d; }
+  } else {
+    if (head === rec.reviewedHead) { d.shape.push("no work commit was made: HEAD is still the reviewed head (Blueprint's Step 2 did not run)"); return d; }
+    if (!isAncestor(wt, rec.reviewedHead, head)) { d.shape.push("the branch's history no longer contains the reviewed head"); return d; }
+    const revs = git(wt, ["rev-list", "--parents", `${rec.reviewedHead}..${head}`]).out.trim().split("\n").filter(Boolean);
+    if (revs.length !== 1) d.shape.push(`expected exactly ONE work commit on top of the reviewed head, found ${revs.length} (a duplicate or extra commit breaks Blueprint's recovery contract)`);
+    else if (revs[0]!.split(" ").length !== 2 || revs[0]!.split(" ")[1] !== rec.reviewedHead) d.shape.push("the work commit must have the reviewed head as its only parent");
+  }
   const approved = approvedSections(store, task);
   const protos = namesPrototypes(approved);
   const arch = findArchive(store, task);
-  const rows = git(wt, ["diff", "--name-status", "--no-renames", rec.reviewedHead, head]).out.split("\n").filter(Boolean).map((l) => { const [status, ...p] = l.split("\t"); return { status: status!, path: p.join("\t") }; });
+  const rows = git(wt, source === "index" ? ["diff", "--cached", "--name-status", "--no-renames"] : ["diff", "--name-status", "--no-renames", rec.reviewedHead, head]).out.split("\n").filter(Boolean).map((l) => { const [status, ...p] = l.split("\t"); return { status: status!, path: p.join("\t") }; });
   const archives: string[] = [];
   for (const { status, path } of rows) {
     if (ARCHIVE.test(path) && status === "A") { archives.push(path); continue; }
     if (path === BUILD_PLAN_PATH && status === "M") {
-      const probs = planDiffProblems(task, specKind(arch?.spec ?? null), showAt(wt, rec.reviewedHead, path), showAt(wt, head, path));
+      const probs = planDiffProblems(task, specKind(arch?.spec ?? null), showAt(wt, rec.reviewedHead, path), after(path));
       if (probs.length) d.unexpected.push(...probs.map((p) => `${path}: ${p}`));
       continue;
     }
     if (path === OVERVIEW && status === "M") {
-      const a = (showAt(wt, rec.reviewedHead, path) ?? "").split("\n"), b = (showAt(wt, head, path) ?? "").split("\n");
+      const a = (showAt(wt, rec.reviewedHead, path) ?? "").split("\n"), b = (after(path) ?? "").split("\n");
       if (a.length !== b.length || a.some((l, i) => l !== b[i] && !/blueprint:source-hash/.test(l + (b[i] ?? "")))) d.unexpected.push(`${path}: more than the source-hash value changed`);
       continue;
     }
     if (CONTEXT_FILES.includes(path) && status === "M") {
-      if (path.endsWith("current-feature.md") && !isResetStub(showAt(wt, head, path))) d.unexpected.push(`${path}: the active spec was not reset to Blueprint's stub`);
+      if (path.endsWith("current-feature.md") && !isResetStub(after(path))) d.unexpected.push(`${path}: the active spec was not reset to Blueprint's stub`);
       continue;
     }
     if (status === "D" && /^prototypes\//.test(path)) {
@@ -435,6 +467,7 @@ export function recordCompletion(store: Store, teamArg: string, token: string): 
   needWorktree(t0);
   const rec0 = t0.completion;
   if (rec0.state === "validated") return { next: "PUBLISHING", detail: "Already validated." };
+  if (repairActive(rec0)) throw repairBusy();
   if (!rec0.lease || rec0.lease.token !== token) throw new EsspiError("LEASE_MISMATCH", "This session does not hold the completion lease (it expired, or another session took it). Run 'esspi complete-begin' first.");
   if (!t0.report || !isApproved(s0, t0, "pr", t0.report.hash, store)) throw new EsspiError("NOT_APPROVED", "There is no valid PR Creation Approval for this exact version.");
   const meta = s0.repo;
@@ -444,6 +477,15 @@ export function recordCompletion(store: Store, teamArg: string, token: string): 
   if (!isClean(wt)) { failRecord(store, t0.id, "shape", "the worktree has uncommitted changes (the work commit is incomplete)"); throw new EsspiError("COMPLETION_FAILED", "Blueprint's /complete left uncommitted changes. The work commit must be finished first (or /complete refused). PR creation is blocked; nothing was pushed."); }
   const status = completionStatus(store, t0);
   const delta = deltaCheck(store, t0, rec0);
+  // The precheck stamp is bound to the commit: what was committed is exactly the tree that was checked. A missing stamp is excused ONLY for a record that predates the precheck (no
+  // `precheckRequired` marker: it was already mid-completion under Beta.12 when the engine was upgraded); it is still judged by every other rule and recorded as such. Every record
+  // the Beta.13 engine claimed or started carries the marker, so a missing stamp there (a commit made around the guard, a lost or cleared stamp) is a failed completion.
+  const stamp = rec0.precheck;
+  if (stamp) {
+    const tree = git(wt, ["rev-parse", "HEAD^{tree}"]).out.trim();
+    if (tree !== stamp.indexTree) delta.shape.push("the work commit's tree is not the one 'esspi complete-precheck' approved (something was added, removed or changed after the precheck)");
+  } else if (rec0.precheckRequired) delta.shape.push("the work commit was made without a passing 'esspi complete-precheck' (the precheck is mandatory for every completion started by this version; nothing was pushed)");
+  else store.event("completion-without-precheck", { task: t0.id, legacy: true });
   const problems: string[] = [...delta.shape];
   if (status.kind === "invalid") problems.push(...status.reasons);
   else if (status.kind === "partial") problems.push(status.why);
@@ -482,6 +524,113 @@ export function recordCompletion(store: Store, teamArg: string, token: string): 
     outcome = { next: "PUBLISHING", detail: `Blueprint's completion is valid (${rec.archive} at ${shortHash(rec.finalHead!)}). Run 'esspi publish team${t.team}'.` };
   });
   return outcome;
+}
+
+// ---- complete-precheck: validate what the commit WILL contain, before it exists ---------------------------------------------------------------------------------
+
+interface TreeState { unstaged: string[]; untracked: string[]; tree: string | null }
+/** What `git commit` would record, and whether anything else is lying around: the index tree, files modified but not staged, files not tracked (ESSPI's own ignored run folder does not count). */
+function treeState(wt: string): TreeState {
+  const lines = (args: string[]): string[] => git(wt, args).out.split("\n").map((f) => f.trim()).filter(Boolean);
+  const w = git(wt, ["write-tree"]);
+  return { unstaged: lines(["diff", "--name-only", "--no-renames"]), untracked: lines(["ls-files", "--others", "--exclude-standard"]), tree: w.code === 0 ? w.out.trim() : null };
+}
+const listFiles = (xs: string[]): string => `${xs.slice(0, 5).join(", ")}${xs.length > 5 ? `, ... (${xs.length} in all)` : ""}`;
+
+export interface PrecheckResult { ok: boolean; problems: string[]; detail: string }
+
+/**
+ * Run by the orchestrator after /complete staged its work and BEFORE the one `git commit`. Deterministic, from Git and the files only. It applies the SAME rules as `complete-record`
+ * to the index (one archive that matches the approved spec, the spec reset, the build plan only checked off, the overview only re-hashed, nothing else), so a problem is found while it
+ * is still a staged change that can be corrected, instead of after an unpublished commit exists. On success it records the stamp the guard and `complete-record` check; on failure it
+ * records nothing, changes no state and spends no attempt: the problems are printed exactly.
+ */
+export function completePrecheck(store: Store, teamArg: string, token: string): PrecheckResult {
+  const s0 = store.read();
+  const t0 = store.activeTask(s0, teamKey(teamArg));
+  if (t0.state !== "COMPLETING" || !t0.completion) throw new EsspiError("WRONG_STATE", `The completion precheck runs only while Blueprint's /complete is running for this task (it is ${t0.state}).`);
+  needWorktree(t0);
+  const rec0 = t0.completion;
+  if (rec0.state === "validated") return { ok: true, problems: [], detail: "Blueprint's completion is already validated; there is nothing to check. Run 'esspi publish'." };
+  if (repairActive(rec0)) throw repairBusy();
+  if (!rec0.lease || rec0.lease.token !== token || !leaseLive(rec0)) throw new EsspiError("LEASE_MISMATCH", "This session does not hold a live completion lease. Run 'esspi complete-begin' first (the stamp belongs to the lease that made it).");
+  if (!t0.report || !isApproved(s0, t0, "pr", t0.report.hash, store)) throw new EsspiError("NOT_APPROVED", "There is no valid PR Creation Approval for this exact version.");
+  const wt = t0.worktree;
+  const moved = noteTargetMoved(store, t0, "precheck");
+  const problems: string[] = [];
+  const ts = treeState(wt);
+  if (ts.unstaged.length) problems.push(`files are modified but not staged (${listFiles(ts.unstaged)}): the commit would not contain them. Stage the ones that are part of Blueprint's completion with git add; restore the others`);
+  if (ts.untracked.length) problems.push(`files are untracked (${listFiles(ts.untracked)}): the commit would not contain them. Stage the ones that are part of Blueprint's completion; remove the others`);
+  if (!ts.tree) problems.push("the index cannot be written as a tree (unresolved entries)");
+  const delta = deltaCheck(store, t0, rec0, "index");
+  problems.push(...delta.shape);
+  if (delta.unexpected.length) problems.push(`changes that are not Blueprint's completion bookkeeping: ${delta.unexpected.slice(0, 8).join("; ")}`);
+  const arch = findArchive(store, t0);
+  if (!arch) {
+    const st = specCheck(store, t0);
+    problems.push(st.kind === "drift" ? driftText(st) : "the approved spec has not been archived (Blueprint's archival step has not run, or its archive is not staged)");
+  } else {
+    problems.push(...archiveReasons(t0, arch));
+    if (!isResetStub(readActiveSpec(wt))) problems.push("the active spec was not reset to Blueprint's stub");
+  }
+  const meta = s0.repo;
+  const remote = meta ? revParse(wt, `refs/remotes/${meta.remote}/${t0.branch}`) : null;
+  if (remote) problems.push(`the branch already exists on the remote (${shortHash(remote)}): Blueprint's own landing step must not run; ESSPI alone pushes`);
+  if (problems.length || !arch || !ts.tree) {
+    store.mutate((s) => { const t = s.tasks[t0.id]; if (t?.completion?.precheck) t.completion.precheck = undefined; store.event("completion-precheck-failed", { task: t0.id, problems: problems.length }); });
+    return { ok: false, problems, detail: `The completion precheck found ${problems.length} problem(s); nothing may be committed yet:\n${problems.map((p) => `  - ${p}`).join("\n")}\nCorrect the staged changes, then run 'esspi complete-precheck team${t0.team} --token ${token}' again. Nothing was committed, no attempt was spent.` };
+  }
+  const specHash = t0.plan?.specContract?.hash ?? "";
+  const stampNew = { at: now(), head: headSha(wt), indexTree: ts.tree, reportHash: t0.report.hash, specHash, lease: token, archive: arch.file, archiveSha256: sha256(arch.text) };
+  store.mutate((s) => {
+    const t = s.tasks[t0.id]!; const rec = t.completion!;
+    if (t.state !== "COMPLETING" || rec.lease?.token !== token || t.report?.hash !== stampNew.reportHash) throw new EsspiError("RACE", "The completion changed while it was being checked; run the precheck again.");
+    rec.precheck = stampNew;
+    store.event("completion-precheck-ok", { task: t.id, tree: shortHash(stampNew.indexTree), archive: stampNew.archive });
+  });
+  return { ok: true, problems: [], detail: `Precheck OK: the staged changes are exactly Blueprint's completion bookkeeping (${arch.file}; tree ${shortHash(ts.tree)}). Make the ONE work commit now, without changing anything first; if anything is staged, edited or unstaged after this, the precheck must be run again.${moved ? `\n${moved}` : ""}` };
+}
+
+/**
+ * The target moved while this completion was in flight (another team's PR merged, another developer pushed). Recorded once per new tip and stage and reported; NOTHING is blocked here: the work
+ * commit is local, Blueprint expects the default branch to advance, and a valid completion is never run again. What it does change is publishing: the approval no longer matches (`complete-record`
+ * renews it), and `publish` re-fetches the target and refuses a stale approval. Uses the local ref (the monitor and the caller's fetch keep it fresh); it claims no more than that.
+ */
+function noteTargetMoved(store: Store, task: Task, stage: string): string | null {
+  const rec = task.completion; if (!rec) return null;
+  const now2 = revParse(store.ctx.repoRoot, task.targetRef);
+  if (!now2 || now2 === rec.targetSha) return null;
+  if (rec.targetSeen?.sha !== now2 || rec.targetSeen.stage !== stage) {
+    store.mutate((s) => {
+      const r = s.tasks[task.id]?.completion; if (!r) return;
+      r.targetSeen = { sha: now2, at: now(), stage };
+      store.event("completion-target-moved", { task: task.id, stage, from: shortHash(rec.targetSha), to: shortHash(now2) });
+    });
+  }
+  return `Note: ${task.targetRef} moved since the report (${shortHash(rec.targetSha)} -> ${shortHash(now2)}). Finish this completion anyway; it stays valid and is never run again. Afterwards the approval is renewed ('esspi sync', a new report, the developer's PR Creation Approval); nothing is published on the old approval.`;
+}
+
+/**
+ * The guard's question before a `git commit` in a COMPLETING task: is there a stamp that still matches everything it was made from? Returns null (go ahead) or the refusal text.
+ * Computed only when a commit is attempted. It reads this task's own record and worktree, nothing of any other team.
+ */
+export function commitGate(store: Store, task: Task): string | null {
+  const rec = task.completion;
+  if (task.state !== "COMPLETING" || !rec || rec.state === "validated") return null;
+  const team = task.team, p = rec.precheck;
+  const no = (why: string): string => refusal({ blocked: "git commit", rule: "the completion commit is made only after the engine has checked exactly what it will contain", state: "COMPLETING", team, why,
+    instead: `stage Blueprint's completion changes with git add, then run 'esspi complete-precheck team${team} --token <your lease token>' and commit only when it says OK`, noApprovalCommand: true });
+  if (repairActive(rec)) return no("a completion repair is in progress for this task");
+  if (!p) return no("the engine has not checked what this commit will contain");
+  const wt = task.worktree;
+  if (headSha(wt) !== p.head) return no("the branch head changed since the precheck (a commit already exists or the branch moved)");
+  if (!rec.lease || rec.lease.token !== p.lease || !leaseLive(rec)) return no("the completion lease changed since the precheck");
+  if (task.report?.hash !== p.reportHash) return no("the approved report changed since the precheck");
+  if ((task.plan?.specContract?.hash ?? "") !== p.specHash) return no("the approved specification changed since the precheck");
+  const ts = treeState(wt);
+  if (ts.unstaged.length || ts.untracked.length) return no(`files changed after the precheck (${listFiles([...ts.unstaged, ...ts.untracked])})`);
+  if (ts.tree !== p.indexTree) return no("what is staged differs from what the precheck approved");
+  return null;
 }
 
 export const completionLeaseLive = leaseLive;

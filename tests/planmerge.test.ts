@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { recordDecision } from "../plugins/esspi-ai-dev/engine/approval.ts";
-import { beginCompletion, recordCompletion } from "../plugins/esspi-ai-dev/engine/completion.ts";
+import { beginCompletion, completePrecheck, recordCompletion } from "../plugins/esspi-ai-dev/engine/completion.ts";
 import { advance, conflictPropose, openStore, planSubmit, publish, reportPrepare, setProviderOverride, startTeam, syncTask, verifyRecord } from "../plugins/esspi-ai-dev/engine/coordinator.ts";
 import { deriveStages } from "../plugins/esspi-ai-dev/engine/livemon.ts";
 import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
@@ -159,7 +159,7 @@ function replan(h: ReturnType<typeof newFeature>, text = "# Plan v2\nBuild it ag
 }
 const ids = (wt: string) => [...planText(wt).matchAll(/^- \[.\] (\d+)\./gm)].map((m) => Number(m[1]));
 
-test("esspi sync: a team at the PR approval step is reconciled (both entries, ascending), verification and approval are invalidated, the report says what happened", () => {
+test("esspi sync: a team at the PR approval step is reconciled (both entries, ascending), the approval is invalidated, the verification of the same code is KEPT (only Blueprint bookkeeping changed), the report says what happened", () => {
   const h = newFeature("Dark mode");
   commitIn(h.t.worktree, "components/Darkmode.tsx", "export const D = 1;\n"); advance(h.store, "1", "VERIFYING"); assert.equal(verifyRecord(h.store, "1", PASS).next, "PREPARING_FINAL_REPORT");
   writeFileSync(join(h.t.runDir, "body.md"), "Adds dark mode.\n"); reportPrepare(h.store, "1", { title: "Add dark mode", bodyFile: join(h.t.runDir, "body.md") });
@@ -168,12 +168,12 @@ test("esspi sync: a team at the PR approval step is reconciled (both entries, as
   const r = syncTask(h.store, "1");
   assert.equal(r.result, "SYNCED"); assert.match(r.detail, /reconciled \(addition-only\): kept #5 "Dark mode" \(this branch\), #6 "Wishlist" \(the target\); no ID was changed[\s\S]*approval was invalidated/);
   const t = h.store.task(h.t.id);
-  assert.equal(t.state, "VERIFYING"); assert.equal(t.report, undefined); assert.equal(t.verification, undefined); assert.equal(t.sync.state, "VERIFYING"); assert.match(t.sync.note ?? "", /reconciled/);
+  // Beta.13 (verification reuse): the merge changed only blueprint/build-plan.md, a closed bookkeeping file, so the code identity is unchanged and the passed verification stays; the approval never does
+  assert.equal(t.state, "PREPARING_FINAL_REPORT"); assert.equal(t.report, undefined); assert.ok(t.verification?.passed, "the verification of this exact code is kept"); assert.match(t.sync.note ?? "", /reconciled/);
   assert.deepEqual(ids(t.worktree), [1, 2, 3, 4, 5, 6]); assert.equal(t.reconciliations!.length, 1); assert.equal(t.reconciliations![0]!.via, "sync");
   assert.equal(t.registration!.mode, "new", "the approved registration is untouched"); assert.match(planText(t.worktree), /^- \[ \] 5\. \*\*Dark mode\*\* - Add the Dark mode\.$/m);
   assert.ok(deriveStages(t, [], {}, new Date().toISOString()).length > 0, "the live monitor still derives its stages");
-  assert.equal(verifyRecord(h.store, "1", PASS).next, "PREPARING_FINAL_REPORT");
-  reportPrepare(h.store, "1", { title: "Add dark mode", bodyFile: join(t.runDir, "body.md") });
+  reportPrepare(h.store, "1", { title: "Add dark mode", bodyFile: join(t.runDir, "body.md") });                      // no new verification round: straight to the new report
   assert.match(readFileSync(h.store.task(h.t.id).report!.file, "utf8"), /Build plan: while synchronizing with origin\/main, ESSPI settled an addition-only conflict[\s\S]*#6 "Wishlist"[\s\S]*No ID was renumbered/);
 });
 
@@ -217,10 +217,10 @@ test("COMPLETING (precomplete): three teams register in a row, the last one reco
   toApproval(c);
   otherDevEdit(f, { [PLAN]: append("- [x] 5. **Dark mode** - merged") }); otherDevEdit(f, { [PLAN]: append("- [x] 6. **Wishlist** - merged") });
   assert.throws(() => beginCompletion(c.store, "3"), (e: Error & { code?: string }) => e.code === "STALE_APPROVAL" && /reconciled blueprint\/build-plan\.md \(addition-only\): kept #5 "Dark mode" \(the target\), #6 "Wishlist" \(the target\), #7 "Gallery" \(this branch\)/.test(e.message));
-  const t = c.store.task(c.t.id); assert.equal(t.state, "VERIFYING"); assert.deepEqual(ids(t.worktree), [1, 2, 3, 4, 5, 6, 7]); assert.equal(t.completion, undefined);
+  const t = c.store.task(c.t.id); assert.equal(t.state, "PREPARING_FINAL_REPORT"); assert.ok(t.verification?.passed, "bookkeeping-only: the verification of the same code is kept"); assert.deepEqual(ids(t.worktree), [1, 2, 3, 4, 5, 6, 7]); assert.equal(t.completion, undefined);
   assert.match(planText(t.worktree), /^- \[ \] 7\. \*\*Gallery\*\* - Add the Gallery\.$/m, "our approved entry is unchanged");
   // the normal path again; Blueprint's /complete only checks entry 7 off
-  assert.equal(verifyRecord(c.store, "3", PASS).next, "PREPARING_FINAL_REPORT"); reportPrepare(c.store, "3", { title: "Add Gallery", bodyFile: join(t.runDir, "body.md") });
+  reportPrepare(c.store, "3", { title: "Add Gallery", bodyFile: join(t.runDir, "body.md") });
   assert.equal(recordDecision(c.store, { team: "3", type: "pr", decision: "approve" }).task!.state, "COMPLETING");
   const begin = beginCompletion(c.store, "3"); assert.equal(begin.run, true);
   const wt = t.worktree; const headNow = sh(wt, "rev-parse", "HEAD");
@@ -229,7 +229,7 @@ test("COMPLETING (precomplete): three teams register in a row, the last one reco
   writeFileSync(join(archive, "07-gallery.md"), `${sp}\n\n<!-- blueprint:completion ${JSON.stringify({ schemaVersion: 2, specBytes: Buffer.byteLength(sp), specSha256: sha(sp), branch: `refs/heads/${t.branch}`, head: headNow, baseRef: "refs/heads/main", baseCommit: headNow, sourceTree: "c".repeat(40), landing: "pull-request", absentOptional: [] })} -->\n\n## Findings\n\nnone\n`);
   writeFileSync(join(wt, PLAN), readFileSync(join(wt, PLAN), "utf8").replace("- [ ] 7. **Gallery**", "- [x] 7. **Gallery**"));
   writeFileSync(join(wt, "blueprint", "context", "current-feature.md"), "# Current Feature\n\n> **Generated file.** Holds the one feature or fix being built in this checkout.\n\n_Nothing in progress. Run `/feature` or `/fix` to start._\n");
-  sh(wt, "add", "-A"); sh(wt, "commit", "-q", "-m", "feat: gallery");
+  sh(wt, "add", "-A"); assert.equal(completePrecheck(c.store, "3", begin.token).ok, true); sh(wt, "commit", "-q", "-m", "feat: gallery");
   assert.equal(recordCompletion(c.store, "3", begin.token).next, "PUBLISHING"); assert.equal(publish(c.store, "3").created, true);
   assert.equal(c.store.task(a.t.id).state, "DEVELOPING", "the other local teams are untouched");
 });

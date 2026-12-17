@@ -11,6 +11,7 @@ Arguments: `$ARGUMENTS`
 **Requests that need the developer's own typed message.** `preview` (start) outside the plan's authorization, `workspace open|enable|disable` and `setup` start project code or change
 the developer's environment, so `esspi` refuses them unless the developer typed that exact request (the hook records it: one use, 10 minutes, only the flags typed). If `esspi` answers
 "needs YOUR explicit request", relay the exact command to the developer and stop. Never add `--install`, `--live` or `--allow-shared-services` on your own, and never look for another way.
+`team<N> repair completion` is the same kind of request (one use, 15 minutes, that team only): it lets `esspi complete-repair team<N>` roll back a FAILED completion commit that was never published, so Blueprint's `/complete` can run again. `esspi complete-repair team<N> --plan` is read-only and needs nothing; run it to show the developer what would happen before asking them to type the request.
 The one exception is the **automatic preview**: approving a plan that shows a "Local preview" block authorizes `esspi preview start team<N> --auto` for that task (verified code, localhost,
 exactly what the plan showed). It cannot be combined with `--live`, `--install` or `--allow-shared-services`.
 

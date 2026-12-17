@@ -11,7 +11,7 @@ import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
 import { handlePrompt } from "../plugins/esspi-ai-dev/engine/hooks.ts";
 import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
 import { cleanupSetup } from "../plugins/esspi-ai-dev/engine/setup-cleanup.ts";
-import { buildBrief, formatSetupPlan, finishSetup, planSetup, prepareSetup, recordVerifyException, SETUP_BRANCH, setupBlockers } from "../plugins/esspi-ai-dev/engine/setup-landing.ts";
+import { buildBrief, formatSetupPlan, finishSetup, planSetup, prepareSetup, recordVerifyException, SETUP_BRANCH, setupBlockers, setupReady, setupWaiting } from "../plugins/esspi-ai-dev/engine/setup-landing.ts";
 import { discover, formatReport } from "../plugins/esspi-ai-dev/scripts/setup-project.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import { commitIn, fakeProvider, hostedAs, makeFixture, sh, type Fixture } from "./helpers.ts";
@@ -106,7 +106,9 @@ test("a fresh project: the plan comes from the COMMITTED target (an uncommitted 
   const text = formatSetupPlan(plan);
   assert.match(text, /AWAITING YOUR APPROVAL/); assert.match(text, /not on origin\/main \(a local, uncommitted install does not count/); assert.match(text, new RegExp(`approve ${plan.built.id}`));
   assert.match(text, /--claude/); assert.match(text, /never --force/);
-  assert.ok(setupBlockers(plan).length > 0);
+  assert.deepEqual(setupBlockers(plan), [], "waiting for the developer's approval is not a blocker (exit code 0, not 2)");
+  assert.equal(setupReady(plan), false, "...and it is not READY either");
+  assert.match(setupWaiting(plan)?.message ?? "", /waiting for your approval.*approve/);
   throwsCode(() => prepareSetup(store), "NEEDS_YOUR_REQUEST", new RegExp(`approve ${plan.built.id}`));
   recordAuthorization(store, { action: "setup-apply", scope: "*", flags: ["hash:deadbeef"] });
   throwsCode(() => prepareSetup(store), "NEEDS_YOUR_REQUEST");                          // a request for a different proposal does nothing

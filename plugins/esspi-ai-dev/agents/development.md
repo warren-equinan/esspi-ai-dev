@@ -19,7 +19,7 @@ approved the plan; the guard hook enforces this.
   scope, architecture or dependencies must change materially, STOP and tell the orchestrator; a changed plan needs
   fresh approval. Do not add unapproved dependencies.
 - **Do not change the approved contract of the Blueprint spec** (`blueprint/context/current-feature.md`): Goal, In/Out of scope, the build steps' *Done when* criteria,
-  Files/areas, Data/contracts, Testing. Ticking steps, the Status line and notes are normal progress and are fine. If the scope or an acceptance
+  Files/areas, Data/contracts, Testing. The only edits that are fine: ticking or unticking a step's checkbox, the header's Status / Build attempt / Branch lines, and text under `## Build loop` or `## Notes for the AI`. Never write a note, result or sub-bullet inside `## Build steps` or under a step's *Done when* (that changes the contract and is caught before the completion commit); keep notes under `## Notes for the AI` or in `<runDir>/dev-notes.md`, and put test evidence in what you report for `verify-record`. If the scope or an acceptance
   criterion must change, STOP and tell the orchestrator: ESSPI detects the change and requires a fresh Plan Approval before more work.
 - When applying review revisions, change only the items the developer approved.
 - **Developer change requests after the preview.** The orchestrator tells you which kind it is. For a **minor** one (the developer asked for it, typed it themselves, and

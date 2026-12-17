@@ -1,12 +1,15 @@
 // The `esspi` command: thin dispatcher over the coordinator. Deterministic; no model calls.
-import { existsSync, readdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { isInside, realish } from "./paths.ts";
 import {
   providerOf, repoRef,
   activateQueued, advance, cancel, cleanup, specCheck, specRecover, conflictPropose, pendingKind, requestChanges, connectRepo, describePending, logsFor, openStore, planSubmit, publish, reportPrepare,
   feedbackRoute, readTaskFile, resume, revisionsSubmit, startTeam, stop, syncComplete, syncTask, verifyRecord,
 } from "./coordinator.ts";
-import { beginCompletion, completeFail, completionStatusText, LEASE_MINUTES, recordCompletion } from "./completion.ts";
+import { beginCompletion, completeFail, completePrecheck, completionStatusText, LEASE_MINUTES, recordCompletion } from "./completion.ts";
+import { completeRepair } from "./repair.ts";
+import { depsCheck, depsPrepare } from "./deps.ts";
 import { ensureWatcher, monitorStatus, runWatcher, stopWatcher } from "./watcher.ts";
 import { formatNotes, markDelivered, unseenFor } from "./notify.ts";
 import { EsspiError, redact, shortHash } from "./util.ts";
@@ -21,7 +24,7 @@ import { previewStatus, startAutoPreview, startPreview, stopPreview, tailLog } f
 import { teamKey, TERMINAL_STATES, type Task, type TaskState } from "./types.ts";
 import { discover, formatReport } from "../scripts/setup-project.ts";
 import { checkBaseline } from "./blueprint.ts";
-import { applyLanding, finishSetup, formatLanding, formatSetupPlan, planLanding, planSetup, prepareSetup, recordVerifyException, setupBlockers } from "./setup-landing.ts";
+import { applyLanding, finishSetup, formatLanding, formatSetupPlan, planLanding, planSetup, prepareSetup, recordVerifyException, setupBlockers, setupReady, setupWaiting } from "./setup-landing.ts";
 import { cleanupSetup } from "./setup-cleanup.ts";
 import { detectConfigOf, detectHosting, blockedMessage, driftMessage, describeIdentity, identityOfMeta, selectedRemote } from "./hosting.ts";
 import { nounFor } from "./provider.ts";
@@ -107,6 +110,23 @@ function statusText(store: Store, scope: string): string {
   return out.join("\n");
 }
 
+/**
+ * `esspi report teamN --final`: the CURRENT final report of one team's task, read-only. It is the report the developer reviews before PR Creation Approval (evidence, findings with their
+ * details, what the approval does), printed from the file the engine wrote, redacted. It never prints state files, never reads another team's report (the shell guard also refuses it for a
+ * task-bound session), and says plainly when no current report exists instead of showing an older one.
+ */
+function finalReportText(store: Store, scope: string): string {
+  if (!/^(team)?\d+$/i.test(scope) && !resolveTaskRef(store.read(), scope)) throw new EsspiError("BAD_ARGS", "Usage: esspi report team<N> --final   (one team's current final report; 'all' and 'history' are not accepted here)");
+  const t = pickTask(store, scope);
+  if (!t) return `No task found for ${scope}.`;
+  const head = `Team ${t.team} (${t.id}) is ${t.state}.`;
+  if (!t.report) return `${head} It has no CURRENT final report: none was prepared yet, or the approved version was invalidated (new code, a moved target, a revision). 'esspi report-prepare' creates one after verification passed.`;
+  const dir = join(store.ctx.stateDir, "tasks", t.id);
+  const file = realish(t.report.file);
+  if (!isInside(file, realish(dir)) || !existsSync(file)) return `${head} Its final report file is missing or not where ESSPI wrote it; run 'esspi status team${t.team}' and prepare the report again.`;
+  return [`${head} Final report, approval version ${shortHash(t.report.hash)} (prepared ${t.report.preparedAt}).`, "", redact(readFileSync(file, "utf8"))].join("\n");
+}
+
 function reportText(store: Store, scope: string): string {
   let tasks = scopeTasks(store, scope);
   if (!tasks.length) { const last = /^(team)?\d+$/i.test(scope) ? pickTask(store, scope) : undefined; if (last) tasks = [last]; }   // a team with no active task shows its latest one
@@ -155,7 +175,7 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs <teamN|task id> | report <teamN|task id> | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-status, complete-record, complete-fail, advance, feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs <teamN|task id> | report <teamN|task id> [--final] | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-precheck, complete-repair (--plan | --resume), deps-check, deps-prepare,complete-status, complete-record, complete-fail, advance,feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
@@ -170,12 +190,14 @@ export function main(argv: string[]): number {
         const plan = planSetup(store);                              // read-only: fetches the remote, judges the COMMITTED target (never the working tree)
         const report = discover(store.ctx, { assessment: plan.built.a, detect: detectConfigOf(store), configFile: store.configFile, remote: selectedRemote(store, flag(args, "--remote")) ?? undefined });
         report.blockers.push(...setupBlockers(plan));
+        const waiting = setupWaiting(plan);                         // a normal waiting state (approval, merge, work in progress) is reported as WAITING, never as a blocker
         const monitorPlan = planStatusline(store.ctx.repoRoot);                       // read-only: the live monitor's proposal (only the user-level statusLine entry)
-        print(json ? JSON.stringify({ ...report, setup: { state: plan.state, id: plan.built.id, items: plan.built.a?.items ?? [], scope: plan.built.scope, steps: plan.steps, blockers: plan.built.blockers }, cleanup: cleaned, monitor: monitorPlan }, null, 2)
-          : `${formatReport(report)}\n\n${cleaned.action === "cleaned" || cleaned.action === "kept" && cleaned.detail.includes("merged") ? `${cleaned.detail}\n\n` : ""}${formatSetupPlan(plan)}\n\n${formatStatuslinePlan(monitorPlan)}`);
+        print(json ? JSON.stringify({ ...report, ready: setupReady(plan) && !report.blockers.length, waiting, setup: { state: plan.state, id: plan.built.id, items: plan.built.a?.items ?? [], scope: plan.built.scope, steps: plan.steps, blockers: plan.built.blockers }, cleanup: cleaned, monitor: monitorPlan }, null, 2)
+          : `${formatReport(report)}\n\n${cleaned.action === "cleaned" || cleaned.action === "kept" && cleaned.detail.includes("merged") ? `${cleaned.detail}\n\n` : ""}${formatSetupPlan(plan)}${waiting ? `\n\nWAITING (this is not an error): ${waiting.message}. An exit code of 0 only means no problem was found; readiness is the state line above.` : ""}\n\n${formatStatuslinePlan(monitorPlan)}`);
         if (apply) {
           const driftNote = driftMessage(store.read().repo);                                 // revalidating a moved remote is exactly what apply does, so that one note is not a reason to stop
           if (report.blockers.some((b) => b !== driftNote)) { print("\nNot saving: blockers must be resolved first."); return 2; }
+          if (waiting) { print(`\nNot saving yet: ${waiting.message}. Nothing is wrong. Exit code 5 means "not saved yet, still waiting"; run this again once that is done.`); return 5; }
           const wantWs = has(args, "--enable-workspace");
           const before = store.read().repo;
           const meta = connectRepo(store, { remote: flag(args, "--remote"), target: flag(args, "--target"), revalidate: true });
@@ -279,7 +301,7 @@ export function main(argv: string[]): number {
       case "spec-check": {
         const t = store.activeTask(store.read(), teamKey(args[0] ?? ""));
         const st = specCheck(store, t);
-        print(st.kind === "ok" ? `Spec contract OK (matches the approved contract${st.via === "archive" ? `; validated against the archived spec ${st.archive}` : ""}). Progress edits are fine.` : st.kind === "not-protected" ? `Spec not protected: ${st.why}.` : `SPEC CHANGED: ${st.why}.\n${st.diff}${st.searched ? `\nArchive locations searched: ${st.searched.length ? st.searched.join(", ") : "(none found)"}` : ""}\nFresh Plan Approval is required; this is enforced automatically at verify-record, report-prepare and publish. If the spec was not meant to change (Blueprint's /complete archived it), see: esspi spec-recover team${t.team}`);
+        print(st.kind === "ok" ? `Spec contract OK (matches the approved contract${st.via === "archive" ? `; validated against the archived spec ${st.archive}` : ""}). The allowed progress edits are: step checkboxes, Status / Build attempt / Branch, and the Build loop and Notes for the AI sections.` : st.kind === "not-protected" ? `Spec not protected: ${st.why}.` : `SPEC CHANGED: ${st.why}.\n${st.diff}${st.hint ? `\n${st.hint}` : ""}${st.searched ? `\nArchive locations searched: ${st.searched.length ? st.searched.join(", ") : "(none found)"}` : ""}\nFresh Plan Approval is required; this is enforced automatically at verify-record, report-prepare and publish. If the spec was not meant to change (Blueprint's /complete archived it), see: esspi spec-recover team${t.team}`);
         return st.kind === "drift" ? 3 : 0;
       }
       case "spec-recover": {
@@ -341,15 +363,24 @@ export function main(argv: string[]): number {
         print([...r.messages, r.reused ? "" : `Preview READY for team ${scope.replace(/^team/i, "")}: ${r.preview.url}`, r.reused ? `Preview: ${r.preview.url}` : "", `Showing: ${r.preview.mode === "live" ? "LIVE work in progress (UNVERIFIED, unstable)" : `verified code version ${shortHash(r.preview.codeId ?? "")}`} | command: ${r.preview.command} | log: ${r.preview.log}`, ...(r.preview.warnings ?? []).map((w) => `Warning: ${w}`), "A preview is for your own QA. It is not an approval and does not publish anything. Stop it with: /esspi-ai-dev:coordinator team" + scope.replace(/^team/i, "") + " preview stop"].filter(Boolean).join("\n"));
         return 0;
       }
-      case "report": print(reportText(store, args[0] ?? "all")); return 0;
+      case "report": {
+        if (has(args, "--final")) { print(finalReportText(store, args[0] ?? "")); return 0; }
+        print(reportText(store, args[0] ?? "all")); return 0;
+      }
       case "stop": { const t = stop(store, args[0] ?? ""); print(`Team ${t.team} paused at a safe point. Progress and files are preserved. Resume with: /esspi-ai-dev:coordinator team${t.team} resume`); return 0; }
       case "resume": { const t = resume(store, args[0] ?? ""); print(`Team ${t.team} resumed at ${t.state}.`); return 0; }
       case "cancel": { const r = cancel(store, args[0] ?? ""); print(`Team ${r.task.team} task cancelled; the team is free. Worktree and branch were kept${r.dirty ? " (it has uncommitted changes, preserved)" : ""}: ${r.task.worktree}`); return 0; }
-      case "advance": { const t = advance(store, args[0] ?? "", (args[1] ?? "") as TaskState); print(`Team ${t.team}: ${t.state}`); return 0; }
+      case "advance": {
+        const before = store.activeTask(store.read(), teamKey(args[0] ?? "")).state;
+        const t = advance(store, args[0] ?? "", (args[1] ?? "") as TaskState);
+        print(before === t.state && t.state === "VERIFYING" ? `Team ${t.team}: already VERIFYING; nothing changed (esspi sync, sync-complete and conflict-job finish put a task there by themselves). Go on with independent verification.` : `Team ${t.team}: ${t.state}`);
+        return 0;
+      }
       case "plan-submit": {
         const team = args.shift() ?? ""; const files = (flag(args, "--files") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
         const noPreview = flag(args, "--no-preview");
-        const r = planSubmit(store, team, args[0] ?? "", files, { noPreview });
+        const depsScripts = flag(args, "--deps-scripts");             // the plan says dependency install scripts are needed (shown to the developer, part of the plan hash)
+        const r = planSubmit(store, team, args[0] ?? "", files, { noPreview, depsScripts });
         print(`Plan v${r.version} recorded (version ${shortHash(r.hash)}). Waiting for the developer's decision; do NOT edit code.\n${r.warnings.map((w) => "Warning: " + w).join("\n")}`); return 0;
       }
       case "verify-record": {
@@ -370,6 +401,17 @@ export function main(argv: string[]): number {
         print(json ? JSON.stringify(r, null, 2) : [r.token ? `Lease token: ${r.token}  (valid ${LEASE_MINUTES} minutes after the last renewal; pass it to every complete-* command)` : "", `Phase: ${r.phase}. ${r.run ? "RUN /complete now." : "Do NOT run /complete."}`, r.message].filter(Boolean).join("\n"));
         return 0;
       }
+      case "complete-precheck": {
+        const r = completePrecheck(store, args[0] ?? "", flag(args, "--token") ?? "");
+        print(r.detail); return r.ok ? 0 : 3;
+      }
+      case "deps-check": { const r = depsCheck(store, args[0] ?? ""); print(r.detail); return r.ok ? 0 : 3; }
+      case "deps-prepare": { const r = depsPrepare(store, args[0] ?? ""); print(r.detail); return r.ok ? 0 : 3; }
+      case "complete-repair": {
+        // The read-only plan needs nothing; the repair itself needs the request the DEVELOPER typed ('/esspi-ai-dev:coordinator team<N> repair completion'), consumed once by the engine.
+        const r = completeRepair(store, args[0] ?? "", { plan: has(args, "--plan"), resume: has(args, "--resume") });
+        print(r.detail); return r.ok ? 0 : 3;
+      }
       case "complete-status": { print(completionStatusText(store, args[0] ?? "")); return 0; }
       case "complete-record": {
         const token = flag(args, "--token") ?? "";
@@ -379,7 +421,7 @@ export function main(argv: string[]): number {
         const token = flag(args, "--token") ?? ""; const reason = flag(args, "--reason") ?? ""; const needs = has(args, "--needs-changes");
         print(completeFail(store, args[0] ?? "", token, reason, needs)); return 0;
       }
-      case "publish": { const r = publish(store, args[0] ?? ""); print(`${r.created ? "Created" : "Updated"} PR #${r.pr.number}: ${r.pr.url}\nThis is NOT a merge. CI and human review happen in ${hostNoun()}; a human merges.`); return 0; }
+      case "publish": { const r = publish(store, args[0] ?? ""); print(`${r.created ? "Created" : "Updated"} PR #${r.pr.number}: ${r.pr.url}\nThis is NOT a merge. CI and human review happen in ${hostNoun()}; a human merges.${r.note ? `\nNOTE: ${r.note}` : ""}`); return 0; }
       case "pr-status": { tick(store, { force: true }); print(reportText(store, args[0] ?? "all")); return 0; }
       case "feedback-route": {
         const cls = args[1] as "minor" | "substantive" | "material";

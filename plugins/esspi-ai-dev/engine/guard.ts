@@ -5,6 +5,8 @@
 // actions is GitHub itself: branch protection, required reviews/CI and a least-privilege token.
 import { existsSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { commitGate, repairActive } from "./completion.ts";
+import { refusal } from "./guardmsg.ts";
 import { writeProblem } from "./minor.ts";
 import { exclusiveDeny, markHook } from "./conflictlease.ts";
 import { CorruptStateError } from "./fsx.ts";
@@ -164,9 +166,11 @@ export function decide(input: HookInput): Verdict {
       if (!session) return deny(`This session is not running inside ${owner.id}'s worktree; start Claude from that worktree. (Never edit another team's files.)`);
       if (session.id !== owner.id) return deny(`Team ${session.team} may not edit team ${owner.team}'s worktree.`);
       const writable = WRITE_STATES.includes(owner.state) || owner.sync.state === "SYNCING";
-      const planning = isInside(target, resolve(owner.worktree, "blueprint")) && blueprintWritable(owner.state);
+      const repairing = repairActive(owner.completion);
+      const planning = isInside(target, resolve(owner.worktree, "blueprint")) && blueprintWritable(owner.state) && !repairing;
+      if (repairing) return deny(refusal({ blocked: "this edit", rule: "a completion repair owns this worktree until it finishes", state: owner.state, team: owner.team, why: "the engine is rolling back a failed completion commit; an edit now could be lost or corrupt the rollback", instead: `wait for 'esspi complete-repair team${owner.team} --resume' to finish, then continue with 'esspi complete-begin team${owner.team}'`, noApprovalCommand: true }));
       if (!writable && !planning) {
-        return deny(`Code edits are blocked while the task is ${owner.state}. Implementation requires an approved plan for the exact current plan version.`);
+        return deny(refusal({ blocked: "this edit", rule: "code is edited only in DEVELOPING and REVISING, after the matching approval", state: owner.state, team: owner.team }));
       }
       // A revision cycle opened WITHOUT Revision Approval (the developer's own minor change request, or a routine repair) may touch only what a minor change may touch.
       if (owner.state === "REVISING" && owner.autoRevision) {
@@ -188,8 +192,9 @@ export function decide(input: HookInput): Verdict {
     const why = analyzeShell(cmd, {
       cwd, role, session, state, ctx, extraProtected: cfg.protectedPaths,
       writable: Boolean(session && (WRITE_STATES.includes(session.state) || session.sync.state === "SYNCING")),
-      planning: Boolean(session && blueprintWritable(session.state)),
-      completing: Boolean(session && session.state === "COMPLETING"),
+      planning: Boolean(session && blueprintWritable(session.state) && !repairActive(session.completion)),
+      completing: Boolean(session && session.state === "COMPLETING" && !repairActive(session.completion)),
+      commitGate: session && session.state === "COMPLETING" ? () => commitGate(store, session) : undefined,   // asked only when a `git commit` is attempted
       syncing: Boolean(session && session.sync.state === "SYNCING"),
     });
     return why ? deny(why) : allow;

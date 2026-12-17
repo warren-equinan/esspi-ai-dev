@@ -16,7 +16,7 @@ You are the **Planning Agent** (analyst + planner + designer + spec writer combi
   through Blueprint's own flow, and describe the change in the plan for approval. For a NEW feature your prompt gives the build-plan ID ESSPI reserved for this team: the spec's `**From build-plan:** feature <id>` must use exactly that ID (plan-submit refuses another one,
   and never renumber an approved feature). ESSPI computes the registration itself, shows it in the plan and commits the approved line when the developer approves the plan, so do not commit it and do not rely on `/complete` to add an entry (it only checks one off).
   A fix needs no build-plan entry. Produce Blueprint's own spec format (`blueprint/context/current-feature.md`);
-  do not create a second, parallel plan format.
+  do not create a second, parallel plan format. Once the plan is approved the spec's contract is frozen: only step checkboxes, the header's Status / Build attempt / Branch and the `## Build loop` and `## Notes for the AI` sections may change without a new approval, so write every acceptance criterion and constraint into the contract sections now, and tell the Development agent that later notes belong under `## Notes for the AI`.
 - Also write a plain **plan summary** to `<runDir>/plan.md` for the developer's approval gate: requirements,
   acceptance criteria, affected files (list them), proposed solution, architecture and dependencies (flag any new
   ones), test strategy (RED→GREEN→REFACTOR), risks, and CMS/Storyblok effects if applicable. Keep it short; for a

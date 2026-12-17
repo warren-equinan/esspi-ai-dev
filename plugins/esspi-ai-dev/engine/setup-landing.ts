@@ -143,8 +143,25 @@ export function formatSetupPlan(p: SetupPlan): string {
   return L.join("\n");
 }
 
-/** What stops `setup-check --apply` from saving metadata and calling the project ready. Warnings (no CI, no roadmap, old-but-compatible Blueprint) never do. */
-export const setupBlockers = (p: SetupPlan): string[] => (p.state === "ready" || p.state === "warning" ? [] : [`Team Mode setup is not complete (${STATE_TEXT[p.state].toLowerCase()}): ${p.requiredMissing.slice(0, 3).join("; ") || p.built.blockers.join("; ")}`]);
+/**
+ * Genuine problems: something is wrong and the developer has to fix it (no authentication, an unreadable remote, a malformed Blueprint config ...). Warnings (no CI, no roadmap,
+ * old-but-compatible Blueprint) and the normal WAITING states (see `setupWaiting`) are never blockers: a proposal that awaits the developer's approval is not an error.
+ */
+export const setupBlockers = (p: SetupPlan): string[] => (p.state === "blocked" ? [`Team Mode setup is blocked: ${p.requiredMissing.slice(0, 3).join("; ") || p.built.blockers.join("; ") || "the repository could not be assessed"}`] : []);
+
+/** True only when Team Mode may start teams (required items satisfied). `setup-check` exit code 0 does NOT mean this: read the state line, or use this. */
+export const setupReady = (p: SetupPlan): boolean => p.state === "ready" || p.state === "warning";
+
+/**
+ * A normal waiting state: nothing is wrong, somebody (the developer, or a merge) has to act next. It stops `setup-check --apply` from saving, exactly like a blocker, but it
+ * is reported as WAITING (exit code 5 for --apply, 0 for the plain check) and never as an error.
+ */
+export function setupWaiting(p: SetupPlan): { state: "awaiting-approval" | "awaiting-merge" | "setup-required"; message: string } | null {
+  if (p.state === "awaiting-approval") return { state: p.state, message: `setup is waiting for your approval: type /esspi-ai-dev:setup approve ${p.built.id} to approve exactly the proposal above` };
+  if (p.state === "awaiting-merge") return { state: p.state, message: `setup is waiting for its pull request to be merged in ${p.built.noun}${p.built.openPr?.url ? ` (${p.built.openPr.url})` : ""}` };
+  if (p.state === "setup-required") return { state: p.state, message: `setup is in progress${p.record?.worktree ? ` in ${p.record.worktree}` : ""}: finish the remaining steps there, then run esspi setup-finish` };
+  return null;
+}
 
 // ---- prepare ----------------------------------------------------------------------------------------------------------------------------------------------
 

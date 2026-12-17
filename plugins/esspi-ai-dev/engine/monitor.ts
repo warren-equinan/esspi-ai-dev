@@ -14,7 +14,7 @@ import { fetchRemote, git, headSha, isAncestor, revParse } from "./git.ts";
 import { tryLock } from "./fsx.ts";
 import { activateQueued, providerById, providerOf, repoRef, syncTask } from "./coordinator.ts";
 import { describeIdentity, driftMessage, hostingMatches, noteDrift, taskTarget } from "./hosting.ts";
-import { assessMerge, conflictText, ensureJob, postPendingComments, reapJobs } from "./conflictjob.ts";
+import { assessMerge, conflictClass, conflictText, ensureJob, postPendingComments, reapJobs } from "./conflictjob.ts";
 import { notify } from "./notify.ts";
 import { releaseSlot } from "./approval.ts";
 import type { Store } from "./state.ts";
@@ -284,9 +284,10 @@ function tickCycle(store: Store, opts: TickOptions): TickReport {
             say({ key: `moved:${t.id}:${sha}`, team: t.team, level: cur?.status === "conflict" && cfg.conflicts.detect ? "info" : undefined, text: `team ${t.team}: ${tref} moved${prs}${w?.subjects.length ? `: ${w.subjects.slice(0, 3).join("; ").slice(0, 160)}` : ""}.${overlap.length ? ` It touches your plan files: ${overlap.slice(0, 4).join(", ")}.` : ""}${verdict}${open}` });
           }
           if (cur?.status === "conflict" && cfg.conflicts.detect) {
-            const r = ensureJob(t, cur);
+            const r = ensureJob(t, cur, cfg.conflicts.autoMinor);
             if (r === "created" && t.conflictJob) {
-              const how = cfg.conflicts.dispatch === "headless" ? " A headless worker takes it up when the team is idle." : ` Resolve it at the team's next safe checkpoint: esspi conflict-job begin team${t.team}.`;
+              const resolves = conflictClass(t.conflictJob) === "minor-auto";                                // only an authorized minor conflict is resolved for you; everything else gets a written proposal that you decide on
+              const how = cfg.conflicts.dispatch === "headless" ? ` A headless worker takes it up when the team is idle${resolves ? "." : " and writes a resolution proposal; you decide."}` : ` ${resolves ? "Resolve it" : "Prepare the proposal"} at the team's next safe checkpoint: esspi conflict-job begin team${t.team}.`;
               say({ key: `conflict:${t.conflictJob.key}`, team: t.team, level: "warn", text: `${conflictText(t, t.conflictJob)}.${how}` });
             }
           }

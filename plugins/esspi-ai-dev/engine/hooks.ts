@@ -22,6 +22,7 @@ const RE = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(\d+)\s+(approve|
 export interface PromptHookResult { additionalContext?: string }
 
 const AUTH_PREVIEW = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(\d+)\s+preview(?!\s+(?:status|stop|logs)\b)\b(.*)$/i;
+const AUTH_REPAIR = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(\d+)\s+repair\s+completion\b/i;
 const AUTH_WORKSPACE = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+workspace\s+(open|enable|disable)\b(.*)$/i;
 const AUTH_MONITOR = /^\s*\/esspi-ai-dev:monitor\s+(enable|disable)\b/i;          // the slash command only: ordinary text such as "monitor disable logging" must never record a request
 const AUTH_SETUP = /^\s*\/?(?:esspi-ai-dev:)?setup\b(.*)$/i;
@@ -30,9 +31,10 @@ const flagsOf = (rest: string): string[] => [...new Set((rest.match(/--[a-z-]+/g
 export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: string; agent_type?: string }): PromptHookResult {
   if (input.agent_id || input.agent_type) return {};                                   // never from inside a sub-agent; only the developer's own message counts
   const first = (input.prompt ?? "").split("\n")[0] ?? "";
-  const typed = ((): { action: "preview" | "workspace" | "setup-apply" | "statusline"; scope: string; flags: string[] } | null => {
+  const typed = ((): { action: "preview" | "workspace" | "setup-apply" | "statusline" | "complete-repair"; scope: string; flags: string[] } | null => {
     let a: RegExpExecArray | null;
     if ((a = AUTH_PREVIEW.exec(first))) return { action: "preview", scope: a[1]!, flags: flagsOf(a[2] ?? "") };
+    if ((a = AUTH_REPAIR.exec(first))) return { action: "complete-repair", scope: a[1]!, flags: [] };
     if ((a = AUTH_WORKSPACE.exec(first))) return { action: "workspace", scope: a[1]!.toLowerCase(), flags: [] };
     if ((a = AUTH_MONITOR.exec(first))) return { action: "statusline", scope: a[1]!.toLowerCase(), flags: [] };
     if ((a = AUTH_SETUP.exec(first))) {

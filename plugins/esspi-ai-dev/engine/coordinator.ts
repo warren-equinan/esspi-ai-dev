@@ -15,6 +15,7 @@ import { Store } from "./state.ts";
 import { teamKey, type Check, type Finding, type RepoMeta, type RevisionEntry, type State, type Task, type TaskState } from "./types.ts";
 import { EsspiError, newId, now, redact, sha256, shortHash, slugify } from "./util.ts";
 import { canTransition, isTerminal, markState, transition, WRITE_STATES } from "./workflow.ts";
+import { DEPS_BEGIN, DEPS_END, depsBlock, planDeps } from "./deps.ts";
 import { planPreview, PREVIEW_BEGIN, PREVIEW_END, previewBlock, previewGate, stopOwnedPreview } from "./preview.ts";
 import { alignLocalDefault, assertBaselineReady, assertFeatureFree, checkBaseline, filesAtRef, planFeature, specBranch } from "./blueprint.ts";
 import { applyMerge, planMerge } from "./planmerge.ts";
@@ -29,7 +30,7 @@ import { writeOutcome } from "./outcome.ts";
 import { writeHistoryContext } from "./history.ts";
 import { jiraKeys, okJira } from "./historytext.ts";
 import { classifyConflict } from "./conflictcheck.ts";
-import { ensureJob, markResolvedByApproval, postPendingComments, supersedeJob } from "./conflictjob.ts";
+import { CONFLICT_CLASS_TEXT, conflictClass, ensureJob, markResolvedByApproval, postPendingComments, supersedeJob } from "./conflictjob.ts";
 import { jobKey } from "./conflictlease.ts";
 
 // ---- provider injection (tests use a fake; production uses the registry) -------------------------------
@@ -303,7 +304,7 @@ function archive(store: Store, task: Task, name: string, content: string): strin
 }
 
 // ---- planning gate ------------------------------------------------------------------------------------
-export function planSubmit(store: Store, teamArg: string, file: string, files: string[] = [], opts: { noPreview?: string } = {}): { version: number; hash: string; warnings: string[] } {
+export function planSubmit(store: Store, teamArg: string, file: string, files: string[] = [], opts: { noPreview?: string; depsScripts?: string } = {}): { version: number; hash: string; warnings: string[] } {
   // Best effort, outside the state lock: the registration is proposed against the freshest target (a feature another developer registered on another machine included).
   const repo0 = store.read().repo;
   if (repo0) fetchRemote(store.ctx.repoRoot, repo0.remote);
@@ -326,8 +327,10 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
       others: Object.values(s.tasks).filter((o) => o.id !== task.id && !isTerminal(o.state)),
     });
     if (proposed.problems.length) throw new EsspiError("REGISTRATION_INVALID", `The build-plan registration for "${task.feature?.title ?? task.title}" is not valid, so the plan was NOT submitted: ${proposed.problems.join("; ")}.`);
-    const stripped = stripRegistrationBlock(submitted.replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").trimEnd());
-    const text = `${stripped}\n\n${registrationBlock(proposed.reg, task.targetRef)}\n\n${previewBlock(preview, store.config().autoPreview, store.config().previewRetries)}\n`;
+    // Dependencies (Beta.13): ESSPI describes what an install would be (or that it installs nothing); a project with no manifest and no other stack gets no block, so such plans are unchanged.
+    const deps = planDeps(task, opts.depsScripts);
+    const stripped = stripRegistrationBlock(submitted.replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").replace(new RegExp(`${DEPS_BEGIN}[\\s\\S]*?${DEPS_END}\\s*`, "g"), "").trimEnd());
+    const text = `${stripped}\n\n${registrationBlock(proposed.reg, task.targetRef)}\n\n${previewBlock(preview, store.config().autoPreview, store.config().previewRetries)}\n${deps ? `\n${depsBlock(deps)}\n` : ""}`;
     if (isInside(realish(file), task.runDir)) atomicWrite(realish(file), text);                 // the developer reads this file: show the block there too
     const version = (task.plan?.version ?? 0) + 1;
     // The approval covers the plan AND Blueprint's feature specification: change either and the hash changes, so the old approval no longer matches.
@@ -338,7 +341,7 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
     if (spec !== null) { archive(store, task, `spec.v${version}.md`, spec); archive(store, task, `spec-contract.v${version}.json`, JSON.stringify(contract!.sections, null, 1)); }
     task.registration = { ...proposed.reg, planVersion: version };                              // a new plan version is a new proposal: it is ensured again at its approval
     if (task.feature && proposed.reg.id !== undefined && task.feature.id !== proposed.reg.id) task.feature = { ...task.feature, id: proposed.reg.id };   // still unapproved, so this is not a renumbering of an approved feature
-    task.plan = { version, hash, file: archived, submittedAt: now(), files, specHash: spec === null ? undefined : sha256(spec), specContract: contract && { hash: contract.hash, names: contract.names, unclassified: contract.unclassified }, preview };
+    task.plan = { version, hash, file: archived, submittedAt: now(), files, specHash: spec === null ? undefined : sha256(spec), specContract: contract && { hash: contract.hash, names: contract.names, unclassified: contract.unclassified }, preview, deps: deps ?? undefined };
     task.minor = undefined; task.feedback = undefined; task.autoRevision = undefined; task.clarification = undefined;   // a new plan version starts a new baseline
     if (contract?.unclassified.length) store.event("spec-unclassified-sections", { task: task.id, sections: contract.unclassified });
     // A new plan version always needs a fresh decision; earlier approvals no longer match the hash.
@@ -387,13 +390,13 @@ export function enforceSpecContract(store: Store, teamArg: string, where: string
   store.mutate((s) => {
     const t = s.tasks[t0.id]!;
     if (!POST_APPROVAL.includes(t.state)) return;
-    t.planFeedback = `Fresh Plan Approval needed: ${st.why}.\nChange to the approved contract:\n${st.diff}\nRe-submit the plan (esspi plan-submit) so the developer can approve the new scope.\nIf the spec was NOT meant to change (for example Blueprint's /complete archived it), run: esspi spec-recover team${t.team}. It resumes this task only when the spec, or its archive, matches the approved contract exactly.`;
+    t.planFeedback = `Fresh Plan Approval needed: ${st.why}.\nChange to the approved contract:\n${st.diff}\n${st.hint ? `${st.hint}\n` : ""}Re-submit the plan (esspi plan-submit) so the developer can approve the new scope.\nIf the spec was NOT meant to change (for example Blueprint's /complete archived it), run: esspi spec-recover team${t.team}. It resumes this task only when the spec, or its archive, matches the approved contract exactly.`;
     t.specDrift = { from: t.state, at: now(), where, via: st.via, why: st.why };
     t.verification = undefined; t.report = undefined;
     transition(s, t, "PLANNING", { store, reason: "spec-drift" });
     store.event("spec-drift", { task: t.id, where, via: st.via });
   });
-  throw new EsspiError("SPEC_DRIFT", `The Blueprint feature spec's approved contract changed (${st.why}). The task was returned to planning: a fresh Plan Approval is required before more work.\n${st.diff}`);
+  throw new EsspiError("SPEC_DRIFT", `The Blueprint feature spec's approved contract changed (${st.why}). The task was returned to planning: a fresh Plan Approval is required before more work.\n${st.diff}${st.hint ? `\n${st.hint}` : ""}`);
 }
 
 // ---- spec-recover: resume a task the spec check returned to planning when the spec still matches ------------
@@ -423,6 +426,37 @@ function restorableVerification(store: Store, task: Task): { entry: NonNullable<
   return { entry: { codeId: rec.codeId, headSha: headSha(task.worktree), passed: true, requiredCount: required.length, at: rec.at, checks: rec.checks, findings: rec.findings, hash: last.hash }, n: last.n };
 }
 
+/**
+ * The ONLY paths whose arrival (from the target branch, or from ESSPI's own reconciliation) is Blueprint's completion bookkeeping and cannot change what was verified. This is a closed
+ * list, not "everything under blueprint/": requirements, development standards, Blueprint's configuration (which holds the Verify command and the landing mode), the skills and every
+ * other context file are NOT here, so a change to any of them means verification must be recorded again.
+ */
+export const BOOKKEEPING_ONLY: readonly RegExp[] = [
+  /^blueprint\/build-plan\.md$/,                                              // another feature was registered or checked off (addition-only changes are also reconciled by planmerge)
+  /^blueprint\/history\/(features|fixes|rollbacks)\/[^/]+\.md$/,              // another feature's completion archive
+  /^blueprint\/context\/project-overview\.md$/,                               // the generated overview that /complete refreshes
+];
+
+export type VerificationReuse = { ok: true; entry: NonNullable<Task["verification"]>; n: number; files: string[] } | { ok: false; why: string };
+
+/**
+ * May the task's passed verification stay valid across a change of its branch head (a synchronization with the target, or the engine's own merge before /complete)? Only when ALL hold:
+ *   * the task's latest passed verification record is intact (its archived record matches the hash verify-record signed) and has no open P0-P2 finding;
+ *   * the code identity is exactly the verified one (implementation, dependencies, runtime and tool configuration, the verification commands in the repository, everything outside blueprint/ and .esspi/);
+ *   * every file that changed between the two heads is on the closed bookkeeping list above.
+ * It decides nothing about approvals: the caller still invalidates the report and the PR Creation Approval, because the target (and so what the developer approved) changed.
+ */
+export function reusableVerification(store: Store, task: Task, beforeHead: string, afterHead: string = headSha(task.worktree)): VerificationReuse {
+  const kept = restorableVerification(store, task);
+  if (!kept) return { ok: false, why: "there is no intact passed verification for exactly this code" };
+  const d = git(task.worktree, ["diff", "--name-only", "--no-renames", beforeHead, afterHead]);
+  if (d.code !== 0) return { ok: false, why: "the change between the two heads could not be listed" };
+  const files = d.out.split("\n").map((f) => f.trim()).filter(Boolean);
+  const other = files.filter((f) => !BOOKKEEPING_ONLY.some((r) => r.test(f)));
+  if (other.length) return { ok: false, why: `${other.length} changed file(s) are not recognized bookkeeping (${other.slice(0, 3).join(", ")}${other.length > 3 ? ", ..." : ""})` };
+  return { ok: true, entry: { ...kept.entry, headSha: afterHead }, n: kept.n, files };
+}
+
 export interface SpecRecoverResult { team: string; action: "recovered" | "not-needed" | "refused"; from: TaskState; to: TaskState; detail: string; restoredVerification: boolean; via?: string }
 
 /**
@@ -442,7 +476,7 @@ export function specRecover(store: Store, teamArg: string): SpecRecoverResult {
   if (!existsSync(t0.worktree)) return refuse(`The worktree is missing (${t0.worktree}). Use 'esspi recover team${t0.team}' first.`);
   const st = specCheck(store, t0);
   if (st.kind === "not-protected") return refuse("No spec contract was approved with this plan, so there is nothing to validate against.");
-  if (st.kind === "drift") return refuse(`The spec still does not match the approved contract (${st.why}). A requirements change needs a fresh Plan Approval: re-submit the plan.\n${st.diff}`);
+  if (st.kind === "drift") return refuse(`The spec still does not match the approved contract (${st.why}). A requirements change needs a fresh Plan Approval: re-submit the plan.\n${st.diff}${st.hint ? `\n${st.hint}` : ""}`);
   const restored = VERIFY_PATH.includes(back) ? restorableVerification(store, t0) : null;
   const to: TaskState = SAME_STATE.includes(back) ? back : restored ? "PREPARING_FINAL_REPORT" : "VERIFYING";
   return store.mutate((s): SpecRecoverResult => {
@@ -468,6 +502,12 @@ export function advance(store: Store, teamArg: string, to: TaskState): Task {
   return store.mutate((s) => {
     const task = lookup(store, s, teamArg);
     const from = task.state;
+    // `esspi sync`, `sync-complete`, a finished conflict job and the precomplete step already leave the task in VERIFYING. Asking for VERIFYING again is not a transition (and
+    // VERIFYING -> VERIFYING stays illegal in the table): it changes nothing, keeps the existing evidence, and says so. Every other repeat remains an error.
+    if (to === "VERIFYING" && from === "VERIFYING") {
+      store.event("advance-noop", { task: task.id, state: from });
+      return task;
+    }
     if (to === "VERIFYING" && from === "REVISING") {
       const ar = task.autoRevision;
       // A cycle opened WITHOUT Revision Approval is measured here, by the engine. If it went beyond what a minor change may be, it is not accepted:
@@ -672,7 +712,7 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
       "## Files NOT covered by verification", ...(uncovered.length ? ["These changed files are excluded from the verified code identity (Blueprint's own bookkeeping, such as spec progress). The published commit contains them; review them yourself:", ...uncovered.map((f) => `- ${f}`)] : ["- none: every changed file is covered by the verified code identity"]), "",
       "## Verification evidence", ...task.verification.checks.map((c) => `- [${c.status}] ${c.required ? "(required) " : ""}${c.name}${c.evidence ? ` — ${c.evidence}` : ""}`),
       task.verification.requiredCount === 0 ? "NOTE: no required checks were recorded for this task." : "",
-      "", "## Open findings", ...(task.verification.findings.length ? task.verification.findings.map((f) => `- ${f.severity} ${f.title}`) : ["- none"]),
+      "", "## Open findings", ...(task.verification.findings.length ? task.verification.findings.map((f) => `- ${f.severity} ${f.title}${f.files?.length ? ` (${f.files.slice(0, 5).join(", ")})` : ""}${f.detail ? ` — ${f.detail.replace(/\s+/g, " ").slice(0, 400)}` : ""}`) : ["- none"]),
       "", "## Revision history", ...(history.length ? history : ["- none"]),
       "", `Autonomous repair cycles used: ${task.retries}. Developer feedback cycles: ${task.feedbackCycles ?? 0}. Verifications recorded: ${task.verificationLog?.length ?? 1}.`,
     ];
@@ -686,7 +726,7 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
 }
 
 // ---- the publishing gate: the only code path that pushes or opens a PR -------------------------------------
-export interface PublishResult { pr: { number: number; url: string }; created: boolean }
+export interface PublishResult { pr: { number: number; url: string }; created: boolean; note?: string }
 
 export function publish(store: Store, teamArg: string): PublishResult {
   const id = lookup(store, store.read(), teamArg).id;
@@ -761,7 +801,12 @@ function publishInner(store: Store, teamArg: string): PublishResult {
     throw new EsspiError("REMOTE_DIVERGED", `${meta.remote}/${bare} (${shortHash(remoteTip)}) holds commits that this branch (${shortHash(head)}) does not contain: someone else pushed to it. Nothing was pushed and nothing was forced. Look at those commits first (git log ${head.slice(0, 8)}..${remoteTip.slice(0, 8)}); ESSPI will not overwrite them.`);
   }
   if (remoteTip !== head) {
-    const push = git(task.worktree, ["push", "--set-upstream", meta.remote, `${bare}:${bare}`], 120_000); // never --force
+    // One more short look immediately before the irreversible step (the earlier checks ran a few network calls ago). It narrows the window; it cannot close it: nothing makes
+    // "check the target, push, open the PR" atomic on a hosting service, which is why the same question is asked again after the PR exists (see below).
+    const before = targetLook(store, meta.remote, task.targetRef, report.targetSha);
+    if (before.err) throw new EsspiError("OFFLINE", `Cannot re-verify ${task.targetRef} immediately before the push (${before.err}). Nothing was pushed; your approval is still valid. Run publish again.`);
+    if (before.moved) { store.event("publish-target-moved", { task: task.id, stage: "before-push", approved: shortHash(report.targetSha), now: shortHash(before.sha) }); return invalidate(`${task.targetRef} moved just before the push; nothing was pushed`); }
+    const push = git(task.worktree, ["push", "--set-upstream", meta.remote, `${bare}:${bare}`], 120_000); // never --force; the host refuses a non-fast-forward, so a concurrent push to this branch cannot be overwritten
     if (push.code !== 0) throw new EsspiError("PUSH_FAILED", `Push failed (nothing was force-pushed): ${redact(push.err.trim())}. Fix the cause and run publish again.`);
   } else store.event("publish-push-skipped", { task: task.id, head: shortHash(head) });                 // the exact commit is already on the remote branch
 
@@ -773,6 +818,11 @@ function publishInner(store: Store, teamArg: string): PublishResult {
     else if (!existing.ok) throw hostingFailure("PR_LOOKUP", existing, nounFor(meta.provider), `The branch is pushed and no pull request was created; your approval is still valid. Run publish again once ${nounFor(meta.provider)} answers: it looks for an existing pull request first, so it can never create a second one.`);
   }
   if (!pr) {
+    // The branch is already on the remote. If the target moved since the approval, the version the developer approved is no longer what a PR would show: stop before creating it. The pushed
+    // branch is harmless (a fast-forward of the same work; a later publish after the sync pushes on top of it) and no pull request exists to be duplicated.
+    const beforePr = targetLook(store, meta.remote, task.targetRef, report.targetSha);
+    if (beforePr.err) throw new EsspiError("OFFLINE", `The branch is pushed, but ${task.targetRef} could not be re-verified before the pull request (${beforePr.err}). No pull request was created; your approval is still valid. Run publish again: it finds the pushed branch and continues.`);
+    if (beforePr.moved) { store.event("publish-target-moved", { task: task.id, stage: "before-pr", approved: shortHash(report.targetSha), now: shortHash(beforePr.sha) }); return invalidate(`${task.targetRef} moved after the push and before the pull request; the branch is pushed, no pull request was created`); }
     const c = provider.createPr(ref, { head: bare, base: task.targetRef.slice(meta.remote.length + 1), title: report.title, body });
     // A failure that says nothing about whether the request arrived (timeout, connection lost, server error) may still have created the pull request. Publishing again is the safe answer:
     // it finds that pull request by its branch before creating anything. A 429 or an auth refusal means it was NOT created.
@@ -790,8 +840,30 @@ function publishInner(store: Store, teamArg: string): PublishResult {
     transition(s, t, "WAITING_CI", { store });
     store.event("published", { task: t.id, pr: pr!.number, created });
   });
+  // What no check can prevent: the target moving after the last look and while the pull request was being created. It is looked for here, once the PR exists, and recorded so the developer
+  // and the monitor handle it through the normal sync flow. The PR stays valid and merging stays a human decision.
+  let note: string | undefined;
+  try {
+    const after = targetLook(store, meta.remote, task.targetRef, report.targetSha);
+    if (!after.err && after.moved) {
+      note = `${task.targetRef} moved (${shortHash(report.targetSha)} -> ${shortHash(after.sha)}) while the pull request was being published. The pull request exists and nothing was merged; the branch needs a sync at its next safe checkpoint ('esspi sync team${task.team}'), which keeps or invalidates approvals by the usual rules.`;
+      store.mutate((s) => {
+        const t = s.tasks[task.id]!;
+        if (t.sync.targetSha !== after.sha) t.sync = { ...t.sync, state: "STALE", targetSha: after.sha, checkedAt: now(), note: `${task.targetRef} moved while the pull request was being published; sync needed at next safe checkpoint` };
+        store.event("publish-target-moved", { task: t.id, stage: "after-pr", approved: shortHash(report.targetSha), now: shortHash(after.sha) });
+      });
+    }
+  } catch { /* informational: the monitor notices a moved target on its own */ }
   try { postPendingComments(store, provider, ref); } catch { /* the comment is a courtesy; the publish already succeeded */ }
-  return { pr: pr!, created };
+  return { pr: pr!, created, note };
+}
+
+/** One fetch and one comparison with the target tip the developer approved. `err` set = the target could not be verified (the caller decides; before an irreversible step that is a stop). */
+function targetLook(store: Store, remote: string, targetRef: string, approved: string): { sha: string; moved: boolean; err?: string } {
+  const f = fetchRemote(store.ctx.repoRoot, remote);
+  if (!f.ok) return { sha: "", moved: false, err: f.err };
+  const sha = revParse(store.ctx.repoRoot, targetRef) ?? "";
+  return { sha, moved: sha !== approved };
 }
 
 /** A hosting-service failure as an error the developer can act on: a rate limit says how long to wait (and that nothing was lost); everything else keeps its own code. Never carries a credential. */
@@ -937,28 +1009,43 @@ export function syncTask(store: Store, teamArg: string): SyncOutcome {
   if (plan.status === "conflict") {
     mark("CONFLICT", `${plan.files.length} conflicted file(s)${plan.why ? ` (${plan.why})` : ""}`, { targetSha, headSha: head, conflictFiles: plan.files });
     const cls = classifyConflict(store, task, plan.files, head, targetSha);
-    store.mutate((s) => { const t = s.tasks[task.id]!; ensureJob(t, { targetSha, headSha: head, status: "conflict", files: plan.files, why: plan.why, at: now(), kind: cls.kind, reasons: cls.reasons }); });   // the same ONE job the monitor created, or it is created now
+    store.mutate((s) => { const t = s.tasks[task.id]!; ensureJob(t, { targetSha, headSha: head, status: "conflict", files: plan.files, why: plan.why, at: now(), kind: cls.kind, reasons: cls.reasons }, store.config().conflicts.autoMinor); });   // the same ONE job the monitor created, or it is created now
     store.event("sync-conflict", { task: task.id, files: plan.files, why: plan.why });
-    return { team, result: "CONFLICT", detail: `Conflicts in: ${plan.files.join(", ")}${plan.why && plan.files.length === 1 ? ` (${plan.why})` : ""}. Propose a resolution with 'conflict-propose'; no files were changed.` };
+    const jobNow = store.task(task.id).conflictJob;
+    return { team, result: "CONFLICT", detail: `Conflicts in: ${plan.files.join(", ")}${plan.why && plan.files.length === 1 ? ` (${plan.why})` : ""}. This conflict is ${jobNow ? CONFLICT_CLASS_TEXT[conflictClass(jobNow)] : "unclassified: it is treated as needing your decision"}. Propose a resolution with 'conflict-propose'; no files were changed.` };
   }
 
   const m = applyMerge(store.ctx.repoRoot, task.worktree, plan, task.targetRef);
   if (!m.ok) { mark("UNKNOWN", m.reason, { targetSha }); return { team, result: "UNKNOWN", detail: `Merge did not complete: ${m.reason}. Nothing was changed.` }; }
   const newHead = m.newHead;
   const reconciledNote = plan.status === "reconciled" ? `blueprint/build-plan.md reconciled (addition-only): kept ${plan.kept.join(", ")}` : "";
+  let kept = { ok: false, why: "" } as VerificationReuse;                                  // assigned inside the state callback below (a plain annotation would be narrowed to "not reusable")
   store.mutate((s) => {
     const t = s.tasks[task.id]!;
     const touched = changedFiles(t.worktree, `${head}`);
     const planHit = (t.plan?.files ?? []).filter((f) => touched.includes(f));
-    t.sync = { state: "VERIFYING", targetSha, headSha: newHead, checkedAt: now(), note: `synced cleanly; re-verification required${reconciledNote ? `; ${reconciledNote}` : ""}` };
+    const postReport = ["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PUBLISHING"].includes(t.state);
+    // A verification survives ONLY when what arrived from the target is recognized bookkeeping (see reusableVerification); the report and the approval never do.
+    kept = postReport && t.verification ? reusableVerification(store, t, head, newHead) : { ok: false, why: "" };
     if (plan.status === "reconciled") (t.reconciliations ??= []).push({ at: now(), via: "sync", kept: plan.kept, head: newHead, target: targetSha });
     t.report = undefined; // any change to head/target invalidates publishing approval
-    if (t.verification) t.verification = undefined;
-    if (["PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PUBLISHING"].includes(t.state)) transition(s, t, "VERIFYING", { store });
-    else if (planHit.length && (t.state === "WAITING_PLAN_APPROVAL")) { transition(s, t, "PLANNING", { store }); t.planFeedback = `Target changed files in your plan (${planHit.join(", ")}); replan.`; }
+    if (kept.ok) {
+      t.sync = { state: "UP_TO_DATE", targetSha, headSha: newHead, checkedAt: now(), note: `synced cleanly; the verification was kept (only Blueprint bookkeeping changed: ${kept.files.slice(0, 3).join(", ")}${kept.files.length > 3 ? ", ..." : ""}); a new report and PR Creation Approval are required${reconciledNote ? `; ${reconciledNote}` : ""}` };
+      t.verification = kept.entry;
+      if (t.state !== "PREPARING_FINAL_REPORT") transition(s, t, "PREPARING_FINAL_REPORT", { store });
+      store.event("verification-kept", { task: t.id, via: "sync", files: kept.files, n: kept.n });
+    } else {
+      t.sync = { state: "VERIFYING", targetSha, headSha: newHead, checkedAt: now(), note: `synced cleanly; re-verification required${reconciledNote ? `; ${reconciledNote}` : ""}` };
+      if (t.verification) t.verification = undefined;
+      if (postReport) transition(s, t, "VERIFYING", { store });
+      else if (planHit.length && (t.state === "WAITING_PLAN_APPROVAL")) { transition(s, t, "PLANNING", { store }); t.planFeedback = `Target changed files in your plan (${planHit.join(", ")}); replan.`; }
+    }
     store.event("sync-merged", { task: t.id, newHead: shortHash(newHead), target: shortHash(targetSha), reconciled: plan.status === "reconciled" ? plan.kept : undefined });
   });
-  return { team, result: "SYNCED", detail: `Merged ${task.targetRef} (${shortHash(targetSha)}) into ${task.branch}.${reconciledNote ? ` ${reconciledNote}; no ID was changed.` : ""} Re-verification is required and publishing approval was invalidated.` };
+  const base = `Merged ${task.targetRef} (${shortHash(targetSha)}) into ${task.branch}.${reconciledNote ? ` ${reconciledNote}; no ID was changed.` : ""}`;
+  return { team, result: "SYNCED", detail: kept.ok
+    ? `${base} Only Blueprint bookkeeping changed (${kept.files.join(", ")}), so the independent verification of this exact code was KEPT. Publishing approval was invalidated: prepare a new report (esspi report-prepare) and the developer's PR Creation Approval is needed again.`
+    : `${base} Re-verification is required and publishing approval was invalidated.` };
 }
 
 export function conflictPropose(store: Store, teamArg: string, file: string): { hash: string } {

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { test } from "node:test";
 import { recordDecision } from "../plugins/esspi-ai-dev/engine/approval.ts";
-import { beginCompletion, completeFail, completionStatus, completionStatusText, recordCompletion } from "../plugins/esspi-ai-dev/engine/completion.ts";
+import { beginCompletion, completeFail, completePrecheck, completionStatus, completionStatusText, recordCompletion } from "../plugins/esspi-ai-dev/engine/completion.ts";
 import { advance, describePending, openStore, planSubmit, publish, reportPrepare, resume, setProviderOverride, startTeam, stop, syncTask, verifyRecord } from "../plugins/esspi-ai-dev/engine/coordinator.ts";
 import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
 import { handlePrompt, handleSessionStart } from "../plugins/esspi-ai-dev/engine/hooks.ts";
@@ -111,7 +111,11 @@ function simulateComplete(h: H, o: { stage?: "commit" | "staged"; extra?: (wt: s
   writeFileSync(specFile(wt), STUB);
   o.extra?.(wt);
   sh(wt, "add", "-A");
-  if ((o.stage ?? "commit") === "commit") sh(wt, "commit", "-q", "-m", "feat: header");
+  if ((o.stage ?? "commit") === "commit") {
+    const lease = h.store.task(h.t.id).completion?.lease;                                                 // the orchestrator's own order: precheck what is staged (a failure is simply left unstamped), then commit
+    if (lease) { try { completePrecheck(h.store, h.t.team, lease.token); } catch { /* the test's own record step reports what is wrong */ } }
+    sh(wt, "commit", "-q", "-m", "feat: header");
+  }
 }
 const lsRemote = (h: H) => sh(h.f.work, "ls-remote", "--heads", "origin", h.t.branch);
 
@@ -199,8 +203,10 @@ test("interrupted completion: the phase comes from Git and Blueprint's own recov
   assert.equal(completionStatus(h.store, task(h)).kind, "partial");
   throwsCode(() => recordCompletion(h.store, "1", b.token), "COMPLETION_FAILED");                                     // not committed: refused, nothing pushed
   assert.equal(lsRemote(h), "");
+  const r = beginCompletion(h.store, "1", { retry: true });                                                           // the refused record cleared the lease; another attempt takes a new one
+  assert.equal(completePrecheck(h.store, "1", r.token).ok, true);                                                      // recovery follows the same order: the staged work is checked first
   sh(h.t.worktree, "commit", "-q", "-m", "feat: header");                                                             // Blueprint's recovery finishes the commit
-  const c = beginCompletion(h.store, "1", { token: b.token, retry: true });
+  const c = beginCompletion(h.store, "1", { token: r.token, retry: true });
   assert.equal(c.run, false); assert.match(c.message, /Do NOT run \/complete again/);                                 // already committed: nothing to run again
   assert.equal(recordCompletion(h.store, "1", c.token).next, "PUBLISHING");
   void a;
@@ -362,7 +368,7 @@ test("guard: Blueprint files and the work commit are writable ONLY while COMPLET
   assert.equal(g("Bash", { command: "git rm -r prototypes" }), "allow");
   assert.equal(g("Edit", { file_path: join(wt, "blueprint", "build-plan.md"), old_string: "a", new_string: "b" }), "allow");
   assert.equal(g("Bash", { command: "rm -rf prototypes" }), "allow");
-  assert.equal(g("Bash", { command: 'git commit -m "feat: header"' }), "allow");
+  assert.equal(g("Bash", { command: 'git commit -m "feat: header"' }), "deny", "Beta.13: the completion commit waits for the engine's precheck stamp (tests/complete-precheck.test.ts covers the allowed case)");
   assert.equal(g("Write", { file_path: join(wt, "components", "Header.tsx"), content: "x" }), "deny");
   assert.equal(g("Bash", { command: "rm -rf components" }), "deny");
   assert.equal(g("Bash", { command: "git push origin HEAD" }), "deny");

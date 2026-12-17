@@ -5,7 +5,8 @@
 //   preview start     runs the project's own `dev` script (and, with --install, dependency install scripts): agent-authored code
 //   workspace open/enable/disable   launches VS Code / changes ESSPI configuration
 //   setup --apply     saves repository metadata (remote/target), may enable the workspace view and the live monitor (a statusLine entry in the user settings)
-//   statusline enable|disable   adds / removes the live monitor's statusLine entry in the developer's Claude Code settings
+//   complete-repair   rolls back a failed, never-published completion commit so Blueprint's /complete can run again (the engine validates everything else itself)
+//   statusline enable|disable  adds / removes the live monitor's statusLine entry in the developer's Claude Code settings
 // Mechanism = the same as plan/PR approvals: the UserPromptSubmit hook records the typed request (signed with the coordinator's key, 10 minutes, single use) and
 // the CLI consumes it. An agent cannot type a prompt, cannot read the key, and the CLI has no verb to create one.
 import { newId, now } from "./util.ts";
@@ -16,7 +17,7 @@ import type { Authorization, Task } from "./types.ts";
 
 export type AuthAction = Authorization["action"];
 /** How long a typed request stays usable. Setup is a conversation, so its request lasts longer; everything else is "do it now". */
-const TTL_MIN: Record<AuthAction, number> = { preview: 10, workspace: 10, "setup-apply": 60, statusline: 10 };
+const TTL_MIN: Record<AuthAction, number> = { preview: 10, workspace: 10, "setup-apply": 60, statusline: 10, "complete-repair": 15 };
 
 const payload = (a: Omit<Authorization, "sig" | "consumedAt">): string => JSON.stringify([a.id, a.action, a.scope, [...a.flags].sort(), a.at, a.expiresAt, a.taskId ?? "", a.planHash ?? ""]);
 
@@ -40,6 +41,7 @@ const HOW: Record<AuthAction, (scope: string) => string> = {
   workspace: (sc) => `/esspi-ai-dev:coordinator workspace ${sc}`,
   "setup-apply": () => "/esspi-ai-dev:setup",
   statusline: (sc) => `/esspi-ai-dev:monitor ${sc}`,
+  "complete-repair": (t) => `/esspi-ai-dev:coordinator team${t} repair completion`,
 };
 
 /**

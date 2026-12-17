@@ -5,15 +5,15 @@
 // checking one off, and the (unchanged, strict) validator refused it. Now the engine registers the approved feature when the plan is approved, and /complete only checks it off.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { recordDecision } from "../plugins/esspi-ai-dev/engine/approval.ts";
-import { beginCompletion, completeFail, completionStatus, recordCompletion } from "../plugins/esspi-ai-dev/engine/completion.ts";
+import { beginCompletion, completeFail, completePrecheck, completionStatus, recordCompletion } from "../plugins/esspi-ai-dev/engine/completion.ts";
 import { advance, conflictPropose, openStore, planSubmit, publish, reportPrepare, revisionsSubmit, setProviderOverride, startTeam, syncTask, verifyRecord } from "../plugins/esspi-ai-dev/engine/coordinator.ts";
 import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
 import { deriveStages } from "../plugins/esspi-ai-dev/engine/livemon.ts";
-import { insertLine, nextFreeId, registrationLine, restoreRegistration, verdictFor } from "../plugins/esspi-ai-dev/engine/registration.ts";
+import { DESCRIPTION_LIMIT, insertLine, nextFreeId, registrationLine, restoreRegistration, shortDescription, verdictFor } from "../plugins/esspi-ai-dev/engine/registration.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import type { Task } from "../plugins/esspi-ai-dev/engine/types.ts";
 import { transition } from "../plugins/esspi-ai-dev/engine/workflow.ts";
@@ -122,7 +122,11 @@ function simulateComplete(h: H, x: T, o: { plan?: (t: string) => string; stage?:
   writeFileSync(f, (o.plan ?? check)(readFileSync(f, "utf8")));
   writeFileSync(specFile(wt), STUB);
   sh(wt, "add", "-A");
-  if ((o.stage ?? "commit") === "commit") sh(wt, "commit", "-q", "-m", `feat: ${x.title}`);
+  if ((o.stage ?? "commit") === "commit") {
+    const lease = task(h, x).completion?.lease;                                                           // the orchestrator's own order: precheck what is staged (a failure is simply left unstamped), then commit
+    if (lease) { try { completePrecheck(h.store, x.team, lease.token); } catch { /* the test's own record step reports what is wrong */ } }
+    sh(wt, "commit", "-q", "-m", `feat: ${x.title}`);
+  }
 }
 /** Another developer (another laptop: a throwaway clone) edits blueprint/build-plan.md and pushes it to origin/main, as a merged PR would. */
 function otherDev(f: Fixture, edit: (text: string) => string, msg = "other developer's merged PR"): void {
@@ -322,13 +326,13 @@ test("another team's PR merged while this one waited (different files): COMPLETI
   const prApprovals = () => h.store.read().approvals.filter((a) => a.type === "pr").length;
   throwsCode(() => beginCompletion(h.store, "1"), "STALE_APPROVAL", /merged origin\/main[\s\S]*was NOT run[\s\S]*PR Creation Approval/);
   let t = task(h, h);
-  assert.equal(t.state, "VERIFYING"); assert.equal(t.report, undefined); assert.equal(t.completion, undefined); assert.equal(t.sync.state, "VERIFYING");
+  // Beta.13: only Blueprint bookkeeping (build-plan.md) arrived, so the independent verification of this exact code is KEPT; the report and the approval are not.
+  assert.equal(t.state, "PREPARING_FINAL_REPORT"); assert.equal(t.report, undefined); assert.equal(t.completion, undefined); assert.equal(t.sync.state, "UP_TO_DATE"); assert.equal(t.verification?.passed, true);
   assert.equal(sh(t.worktree, "merge-base", "--is-ancestor", "origin/main", "HEAD"), "", "the branch contains the new target"); assert.notEqual(sh(t.worktree, "rev-parse", "HEAD"), old);
   assert.equal(existsSync(join(t.worktree, "blueprint", "history", "features")), false, "no archive was made"); assert.match(planText(t.worktree), /^- \[x\] 1\. \*\*Header\*\*/m);
   assert.equal(countLines(planText(t.worktree), /\*\*Dark mode\*\*/), 1);
   assert.equal(syncTask(h.store, "1").result, "UP_TO_DATE", "nothing is left to synchronize");
-  // verify again, a new report, the developer's approval again, then the same completion
-  assert.equal(verifyRecord(h.store, "1", PASS).next, "PREPARING_FINAL_REPORT");
+  // no new verification round: a new report, the developer's approval again, then the same completion
   reportPrepare(h.store, "1", { title: "Add Dark mode", bodyFile: join(t.runDir, "body.md") });
   assert.equal(approvePr(h, h).task!.state, "COMPLETING"); assert.equal(prApprovals(), 2, "the existing PR Creation Approval process was used again");
   const b = beginCompletion(h.store, "1"); assert.equal(b.run, true); simulateComplete(h, h);
@@ -344,13 +348,13 @@ test("a registration that went missing from the branch is restored BEFORE /compl
   toApproval(h, h);
   const reviewed = task(h, h).completion!.reviewedHead;
   throwsCode(() => beginCompletion(h.store, "1"), "STALE_APPROVAL", /restored the approved build-plan item 5 "Dark mode"/);
-  const t = task(h, h); assert.equal(t.state, "VERIFYING");
+  const t = task(h, h); assert.equal(t.state, "PREPARING_FINAL_REPORT", "the restored line is bookkeeping: the verification was kept"); assert.equal(t.verification?.passed, true);
   assert.equal(sh(t.worktree, "rev-list", "--count", `${reviewed}..HEAD`), "1", "exactly one repair commit"); assert.equal(sh(t.worktree, "show", "--name-only", "--format=", "HEAD"), PLAN);
   assert.match(sh(t.worktree, "log", "-1", "--format=%s"), /restore build-plan item 5 "Dark mode" before completion/);
   assert.equal(countLines(planText(t.worktree), /^- \[ \] 5\. \*\*Dark mode\*\*/), 1); assert.equal(existsSync(join(t.worktree, "blueprint", "history", "features")), false, "/complete did not run");
   assert.equal(restoreRegistration(t.worktree, t.registration!).restored, false, "restoring again is a no-op: no duplicate entry, no duplicate commit");
   assert.equal(sh(t.worktree, "rev-list", "--count", `${reviewed}..HEAD`), "1");
-  verifyRecord(h.store, "1", PASS); reportPrepare(h.store, "1", { title: "Add Dark mode", bodyFile: join(t.runDir, "body.md") }); assert.equal(approvePr(h, h).task!.state, "COMPLETING");
+  reportPrepare(h.store, "1", { title: "Add Dark mode", bodyFile: join(t.runDir, "body.md") }); assert.equal(approvePr(h, h).task!.state, "COMPLETING");
   const b = beginCompletion(h.store, "1"); assert.equal(b.run, true); simulateComplete(h, h);
   assert.equal(recordCompletion(h.store, "1", b.token).next, "PUBLISHING");
 });
@@ -383,15 +387,14 @@ test("Team 1 merges before Team 2, and Team 2 before Team 1: the later team's ne
     const [done, later] = first === "1" ? [a, b] : [b, a]; const id = done.t.feature!.id;
     otherDev(h.f, (t) => `${t.trimEnd()}\n- [x] ${id}. **${done.title}** - merged\n`, `team ${done.team} merged`);
     throwsCode(() => beginCompletion(h.store, later.team), "STALE_APPROVAL", /reconciled blueprint\/build-plan\.md \(addition-only\): kept[\s\S]*no ID was changed[\s\S]*was NOT run/);
-    let t = task(h, later); assert.equal(t.state, "VERIFYING"); assert.equal(t.report, undefined); assert.equal(t.completion, undefined);
+    let t = task(h, later); assert.equal(t.state, "PREPARING_FINAL_REPORT", "bookkeeping only: the verification is kept"); assert.equal(t.report, undefined); assert.equal(t.completion, undefined);
     assert.match(planText(t.worktree), new RegExp(`^- \\[x\\] ${id}\\. \\*\\*${done.title}\\*\\* - merged$`, "m"), "the other team's entry is kept exactly as written, checkbox included");
     assert.match(planText(t.worktree), new RegExp(`^- \\[ \\] ${later.t.feature!.id}\\. \\*\\*${later.title}\\*\\*`, "m"), "our approved entry is kept exactly");
     const order = [...planText(t.worktree).matchAll(/^- \[.\] (\d+)\./gm)].map((m) => Number(m[1])); assert.deepEqual(order, [...order].sort((x, y) => x - y), "ascending IDs");
-    assert.equal(t.reconciliations!.length, 1); assert.equal(t.reconciliations![0]!.via, "precomplete"); assert.equal(t.sync.state, "VERIFYING");
+    assert.equal(t.reconciliations!.length, 1); assert.equal(t.reconciliations![0]!.via, "precomplete"); assert.equal(t.sync.state, "UP_TO_DATE"); assert.equal(t.verification?.passed, true);
     assert.equal(sh(t.worktree, "rev-list", "--parents", "-1", "HEAD").split(" ").length, 3, "a merge commit with two parents");
     assert.equal(task(h, done).state, "COMPLETING", "the other team is untouched: independent branches, worktrees and approvals");
-    // the normal gates again, then the same completion
-    assert.equal(verifyRecord(h.store, later.team, PASS).next, "PREPARING_FINAL_REPORT");
+    // the normal gates again (a new report and the developer's approval; no new verification round), then the same completion
     reportPrepare(h.store, later.team, { title: `Add ${later.title}`, bodyFile: join(t.runDir, "body.md") });
     assert.match(readFileSync(task(h, later).report!.file, "utf8"), /Build plan: while synchronizing with origin\/main, ESSPI settled an addition-only conflict[\s\S]*No ID was renumbered/);
     assert.equal(approvePr(h, later).task!.state, "COMPLETING");
@@ -403,7 +406,7 @@ test("Team 1 merges before Team 2, and Team 2 before Team 1: the later team's ne
   // different existing items: a merged checkoff of item 1 never disturbs the team completing item 2
   const g = world(); const x = plan(g, "1", "Footer"); assert.ok(approvePlan(g, x).ok); toApproval(g, x);
   otherDev(g.f, (t) => t.replace("- [ ] 1. **Header**", "- [x] 1. **Header**"));
-  throwsCode(() => beginCompletion(g.store, "1"), "STALE_APPROVAL", /merged origin\/main/); assert.equal(task(g, x).sync.state, "VERIFYING"); assert.equal(task(g, x).reconciliations, undefined, "a clean Git merge is not a reconciliation");
+  throwsCode(() => beginCompletion(g.store, "1"), "STALE_APPROVAL", /merged origin\/main/); assert.equal(task(g, x).sync.state, "UP_TO_DATE", "bookkeeping only: the verification is kept"); assert.equal(task(g, x).reconciliations, undefined, "a clean Git merge is not a reconciliation");
 });
 
 test("a target that changes while the PR Creation Approval waits is handled the same way; and a worktree with uncommitted changes is never synchronized", () => {
@@ -462,7 +465,7 @@ test("after /complete the target moves and brings a duplicate of our ID: the com
   otherDev(h.f, withLineFirst("- [ ] 5. **Wishlist** - another developer, same ID"));                              // lands while /complete ran
   const r = recordCompletion(h.store, "1", b.token); assert.equal(r.next, "PREPARING_FINAL_REPORT");
   assert.equal(syncTask(h.store, "1").result, "SYNCED");                                                          // Git merges it cleanly: the duplicate ID is now in the branch
-  assert.equal(verifyRecord(h.store, "1", PASS).next, "PREPARING_FINAL_REPORT");
+  assert.equal(task(h, h).state, "PREPARING_FINAL_REPORT");                                                       // (only bookkeeping arrived: the verification is kept)
   // Git merged it cleanly, so the branch now has two entries for ID 5. Every later gate still sees it:
   const st = completionStatus(h.store, task(h, h)); assert.equal(st.kind, "invalid"); assert.match(st.kind === "invalid" ? st.reasons.join() : "", /feature ID 5 belongs to "Wishlist"[\s\S]*not renumber/);
   throwsCode(() => reportPrepare(h.store, "1", { title: "Add Dark mode", bodyFile: join(task(h, h).runDir, "body.md") }), "REGISTRATION_CONFLICT", /Refusing to prepare the report: feature ID 5 belongs to "Wishlist"/);
@@ -505,4 +508,148 @@ test("security and monitoring are unchanged: blueprint/ stays unwritable while d
   simulateComplete(h, h); recordCompletion(h.store, "1", b.token);
   // the approvals are still only the developer's typed decisions: nothing in this file created one outside recordDecision
   assert.ok(h.store.read().approvals.every((a) => a.sig && a.decision === "approve"));
+});
+
+// ---- Beta.13: a registered description never ends in the middle of a word ------------------------------------------------------------------------
+test("registrationLine / shortDescription: whole text when it fits, first sentence when that fits, else whole words plus '...'; never mid-word; the title is never shortened", () => {
+  const short = "Let a developer switch between light and dark themes.";
+  assert.equal(shortDescription(short), short);
+  assert.equal(shortDescription("x".repeat(DESCRIPTION_LIMIT)), "x".repeat(DESCRIPTION_LIMIT), "exactly at the limit is kept");
+  const twoSentences = "Add a dark mode switch to the header that remembers the choice. It also needs to respect the operating system preference and avoid a flash of the wrong theme on load.";
+  assert.equal(shortDescription(twoSentences), "Add a dark mode switch to the header that remembers the choice.");
+  const long = "Replace the hand written session handling with the shared authentication library across the dashboard billing and settings pages while keeping every existing cookie name and expiry unchanged for users";
+  const d = shortDescription(long);
+  assert.ok(d.length <= DESCRIPTION_LIMIT, `${d.length}`);
+  assert.ok(d.endsWith("..."));
+  const body = d.slice(0, -3);
+  assert.ok(long.startsWith(body), "a prefix of the original");
+  assert.match(long.slice(body.length), /^\s/, "the cut falls on a word boundary");
+  assert.doesNotMatch(body, /\s$/); assert.doesNotMatch(body, /[,;:]$/);
+  assert.equal(shortDescription("y".repeat(300)).length, DESCRIPTION_LIMIT, "an unbroken word longer than the limit is the only mid-word cut");
+  const line = registrationLine(4, "A very long feature title that is far longer than the description limit would ever allow for a description", `## Goal\n\n${long}\n`);
+  assert.match(line, /^- \[ \] 4\. \*\*A very long feature title that is far longer than the description limit would ever allow for a description\*\* - .*\.\.\.$/);
+  assert.equal(registrationLine(4, "T", null), "- [ ] 4. **T** - Registered by ESSPI from the approved plan.");
+});
+
+// ---- Beta.13: the completion PRECHECK and its stamp ---------------------------------------------------------------------------------------------------
+// `esspi complete-precheck` validates what the commit WILL contain (the staged index) with the same rules `complete-record` applies to the finished commit; the guard refuses the
+// completion `git commit` unless the task's own stamp still matches; `complete-record` requires the commit's tree to be the stamped tree.
+
+/** Stage what a correct /complete leaves (archive of `spec`, item checked off, spec reset) WITHOUT committing, from an arbitrary spec text. */
+function stageComplete(h: H, x: T, o: { spec?: string } = {}): void {
+  const t = task(h, x); const wt = t.worktree; const head = sh(wt, "rev-parse", "HEAD");
+  mkdirSync(join(wt, "blueprint", "history", "features"), { recursive: true });
+  writeFileSync(join(wt, "blueprint", "history", "features", `${String(t.feature!.id).padStart(2, "0")}-${t.slug}.md`), archiveOf(o.spec ?? x.spec, head, t.branch));
+  const f = join(wt, PLAN);
+  writeFileSync(f, readFileSync(f, "utf8").replace(new RegExp(`- \\[ \\] ${t.feature!.id}\\. \\*\\*`), `- [x] ${t.feature!.id}. **`));
+  writeFileSync(specFile(wt), STUB);
+  sh(wt, "add", "-A");
+}
+const commitDecision = (h: H, x: T) => decide({ tool_name: "Bash", tool_input: { command: 'git commit -m "feat: work"' }, cwd: task(h, x).worktree } as never);
+const denyReason = (d: { decision: string }) => (d.decision === "deny" ? (d as unknown as { reason: string }).reason : "");
+const strayFile = (wt: string, name = "Late.tsx") => { mkdirSync(join(wt, "components"), { recursive: true }); writeFileSync(join(wt, "components", name), "export const L = 1;\n"); };
+
+test("precheck OK: the stamp is recorded, the guard then allows the ONE commit, complete-record accepts it, and the stamp is bound to the commit's tree", () => {
+  const h = boot(); toApproval(h, h);
+  const b = beginCompletion(h.store, "1"); assert.equal(b.run, true); assert.match(b.message, /complete-precheck team1 --token/);
+  assert.match(denyReason(commitDecision(h, h)), /Blocked: git commit[\s\S]*Task state: COMPLETING[\s\S]*the engine has not checked what this commit will contain[\s\S]*complete-precheck team1/, "no commit before the precheck");
+  stageComplete(h, h);
+  assert.match(denyReason(commitDecision(h, h)), /has not checked/, "staging alone does not unlock the commit");
+  const r = completePrecheck(h.store, "1", b.token);
+  assert.equal(r.ok, true, r.detail); assert.match(r.detail, /Precheck OK/);
+  const stamp = task(h, h).completion!.precheck!;
+  const wt = task(h, h).worktree;
+  assert.equal(stamp.head, task(h, h).completion!.reviewedHead); assert.equal(stamp.indexTree, sh(wt, "write-tree")); assert.equal(stamp.lease, b.token); assert.equal(stamp.reportHash, task(h, h).report!.hash);
+  assert.equal(commitDecision(h, h).decision, "allow");
+  sh(wt, "commit", "-q", "-m", "feat: work");
+  assert.equal(sh(wt, "rev-parse", "HEAD^{tree}"), stamp.indexTree);
+  assert.match(denyReason(commitDecision(h, h)), /the branch head changed since the precheck/, "a second commit (extra or amend) is refused: it would break Blueprint's recovery contract");
+  assert.equal(recordCompletion(h.store, "1", b.token).next, "PUBLISHING");
+});
+
+test("precheck catches a spec note inside Build steps BEFORE any commit exists: exact diff with the step, the supported place for the note, no stamp, no attempt spent, no state change", () => {
+  const h = boot(); toApproval(h, h);
+  const b = beginCompletion(h.store, "1"); const attempts = task(h, h).completion!.attempts;
+  stageComplete(h, h, { spec: h.spec.replace("*Done when:* it renders.", "*Done when:* it renders.\n  - Note: used the existing component; 12 tests green.") });
+  const r = completePrecheck(h.store, "1", b.token);
+  assert.equal(r.ok, false);
+  assert.match(r.detail, /\[step 1\]/); assert.match(r.detail, /Note: used the existing component/); assert.match(r.detail, /Notes for the AI/); assert.match(r.detail, /dev-notes\.md/); assert.match(r.detail, /Nothing was committed, no attempt was spent/);
+  const t = task(h, h);
+  assert.equal(t.completion!.precheck, undefined); assert.equal(t.completion!.attempts, attempts); assert.equal(t.state, "COMPLETING"); assert.equal(t.completion!.failure, undefined);
+  assert.equal(sh(t.worktree, "rev-parse", "HEAD"), t.completion!.reviewedHead, "no commit exists");
+  assert.match(denyReason(commitDecision(h, h)), /has not checked/);
+  // the correction is a staged change, not a rollback: put the archive right, stage, precheck again
+  stageComplete(h, h);
+  assert.equal(completePrecheck(h.store, "1", b.token).ok, true); assert.equal(commitDecision(h, h).decision, "allow");
+});
+
+test("precheck refuses what is not Blueprint's bookkeeping: loose files, a missing archive, a base commit outside this branch's history, and a foreign lease", () => {
+  const h = boot(); toApproval(h, h);
+  const b = beginCompletion(h.store, "1"); const wt = task(h, h).worktree;
+  assert.match(completePrecheck(h.store, "1", b.token).problems.join("\n"), /archived|archive/, "nothing staged yet");
+  stageComplete(h, h);
+  strayFile(wt);
+  let r = completePrecheck(h.store, "1", b.token);
+  assert.match(r.problems.join("\n"), /files are untracked \(components\/Late\.tsx\)/);
+  sh(wt, "add", "-A");
+  r = completePrecheck(h.store, "1", b.token);
+  assert.match(r.problems.join("\n"), /changes that are not Blueprint's completion bookkeeping: A\s+components\/Late\.tsx/);
+  sh(wt, "reset", "-q", "--", "components/Late.tsx"); rmSync(join(wt, "components", "Late.tsx"));
+  writeFileSync(join(wt, PLAN), readFileSync(join(wt, PLAN), "utf8") + "\n"); r = completePrecheck(h.store, "1", b.token);
+  assert.match(r.problems.join("\n"), /files are modified but not staged \(blueprint\/build-plan\.md\)/);
+  sh(wt, "add", "-A");
+  const arch = sh(wt, "ls-files", "blueprint/history/features").trim();
+  writeFileSync(join(wt, arch), readFileSync(join(wt, arch), "utf8").replace(/"baseCommit":"[0-9a-f]{40}"/, `"baseCommit":"${"d".repeat(40)}"`)); sh(wt, "add", "-A");
+  r = completePrecheck(h.store, "1", b.token);
+  assert.match(r.problems.join("\n"), /base commit/i);
+  throwsCode(() => completePrecheck(h.store, "1", "L-not-the-lease"), "LEASE_MISMATCH");
+});
+
+test("the stamp stops matching the moment anything it was made from changes: untracked file, staged tree, the lease, the report; each refusal says which", () => {
+  const h = boot(); toApproval(h, h);
+  const b = beginCompletion(h.store, "1"); const wt = task(h, h).worktree;
+  stageComplete(h, h); assert.equal(completePrecheck(h.store, "1", b.token).ok, true); assert.equal(commitDecision(h, h).decision, "allow");
+  writeFileSync(join(wt, "extra.txt"), "x"); assert.match(denyReason(commitDecision(h, h)), /files changed after the precheck \(extra\.txt\)/);
+  sh(wt, "add", "-A"); assert.match(denyReason(commitDecision(h, h)), /what is staged differs from what the precheck approved/);
+  sh(wt, "reset", "-q", "--", "extra.txt"); rmSync(join(wt, "extra.txt")); assert.equal(commitDecision(h, h).decision, "allow", "back to exactly the stamped tree: allowed again");
+  const lease = task(h, h).completion!.lease!;
+  h.store.mutate((s) => { s.tasks[h.t.id]!.completion!.lease = { ...lease, token: "L-other" }; });
+  assert.match(denyReason(commitDecision(h, h)), /the completion lease changed since the precheck/);
+  h.store.mutate((s) => { s.tasks[h.t.id]!.completion!.lease = lease; });
+  assert.equal(commitDecision(h, h).decision, "allow");
+  h.store.mutate((s) => { s.tasks[h.t.id]!.report!.hash = "f".repeat(64); });
+  assert.match(denyReason(commitDecision(h, h)), /the approved report changed since the precheck/);
+});
+
+test("complete-record rejects a commit whose tree is not the stamped one (a commit made around the guard), and a commit with no stamp at all (only a genuine Beta.12 record is excused: tests/beta12-compat.test.ts)", () => {
+  const a = boot(); toApproval(a, a);
+  const ba = beginCompletion(a.store, "1"); stageComplete(a, a); assert.equal(completePrecheck(a.store, "1", ba.token).ok, true);
+  const wa = task(a, a).worktree;
+  strayFile(wa);                                                                                         // added after the stamp; committed directly, around the guard
+  sh(wa, "add", "-A"); sh(wa, "commit", "-q", "-m", "feat: work");
+  throwsCode(() => recordCompletion(a.store, "1", ba.token), "COMPLETION_MATERIAL", /tree is not the one 'esspi complete-precheck' approved/);
+  // a completion this engine claimed carries `precheckRequired`: a commit that never went through the precheck is a failed completion, never excused
+  const g = boot(); toApproval(g, g);
+  const bg = beginCompletion(g.store, "1"); stageComplete(g, g); sh(task(g, g).worktree, "commit", "-q", "-m", "feat: work");     // committed around the guard: no precheck ever ran
+  assert.equal(task(g, g).completion!.precheck, undefined); assert.equal(task(g, g).completion!.precheckRequired, true);
+  throwsCode(() => recordCompletion(g.store, "1", bg.token), "COMPLETION_FAILED", /without a passing 'esspi complete-precheck'/);
+  assert.equal(task(g, g).state, "COMPLETING"); assert.ok(task(g, g).completion!.failure);
+});
+
+test("two teams completing at once: each stamp is its own; one team's precheck or failure never allows, blocks or invalidates the other's commit", () => {
+  const h = world(); const a = plan(h, "1", "Dark mode"), b = plan(h, "2", "Wishlist");
+  assert.ok(approvePlan(h, a).ok); assert.ok(approvePlan(h, b).ok); toApproval(h, a); toApproval(h, b);
+  const ba = beginCompletion(h.store, "1"), bb = beginCompletion(h.store, "2");
+  assert.notEqual(ba.token, bb.token);
+  stageComplete(h, a); stageComplete(h, b);
+  assert.equal(completePrecheck(h.store, "1", ba.token).ok, true);
+  assert.equal(commitDecision(h, a).decision, "allow"); assert.match(denyReason(commitDecision(h, b)), /has not checked/, "team 1's stamp does not unlock team 2");
+  throwsCode(() => completePrecheck(h.store, "2", ba.token), "LEASE_MISMATCH");                          // a lease from another team is never accepted
+  const wt2 = task(h, b).worktree; writeFileSync(join(wt2, "stray.txt"), "x");
+  assert.equal(completePrecheck(h.store, "2", bb.token).ok, false, "team 2 has a problem");
+  assert.equal(commitDecision(h, a).decision, "allow", "team 1 is untouched by team 2's failed precheck");
+  rmSync(join(wt2, "stray.txt")); assert.equal(completePrecheck(h.store, "2", bb.token).ok, true);
+  assert.equal(commitDecision(h, b).decision, "allow");
+  sh(task(h, a).worktree, "commit", "-q", "-m", "feat: a"); sh(task(h, b).worktree, "commit", "-q", "-m", "feat: b");
+  assert.equal(recordCompletion(h.store, "2", bb.token).next, "PUBLISHING"); assert.equal(recordCompletion(h.store, "1", ba.token).next, "PUBLISHING");
 });

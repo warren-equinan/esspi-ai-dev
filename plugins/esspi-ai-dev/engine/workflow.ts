@@ -22,9 +22,10 @@ const T: Record<string, TaskState[]> = {
   COMPLETING: ["PUBLISHING", "PREPARING_FINAL_REPORT", "PROPOSING_REVISIONS", "VERIFYING"],
   PUBLISHING: ["PR_CREATED", "WAITING_PR_CREATION_APPROVAL", "PREPARING_FINAL_REPORT"],
   PR_CREATED: ["WAITING_CI"],
-  WAITING_CI: ["WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PROPOSING_REVISIONS", "VERIFYING", "COMPLETED"],
-  WAITING_HUMAN_REVIEW: ["WAITING_HUMAN_MERGE", "WAITING_CI", "PROPOSING_REVISIONS", "VERIFYING", "COMPLETED"],
-  WAITING_HUMAN_MERGE: ["COMPLETED", "WAITING_CI", "PROPOSING_REVISIONS", "VERIFYING"],
+  // PREPARING_FINAL_REPORT from the three published states: only when the engine KEPT a verification that is still valid for the code (target change that was bookkeeping only); gated below.
+  WAITING_CI: ["WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PROPOSING_REVISIONS", "VERIFYING", "PREPARING_FINAL_REPORT", "COMPLETED"],
+  WAITING_HUMAN_REVIEW: ["WAITING_HUMAN_MERGE", "WAITING_CI", "PROPOSING_REVISIONS", "VERIFYING", "PREPARING_FINAL_REPORT", "COMPLETED"],
+  WAITING_HUMAN_MERGE: ["COMPLETED", "WAITING_CI", "PROPOSING_REVISIONS", "VERIFYING", "PREPARING_FINAL_REPORT"],
 };
 
 /** States from which a task may be paused, blocked, failed or cancelled. */
@@ -91,6 +92,9 @@ export function transition(s: State, task: Task, to: TaskState, opts: { store?: 
     if (!byApproval && !byAuto) {
       throw new EsspiError("GATE_REVISIONS", "Applying revisions requires approval of the exact current revision proposal (or a developer-typed minor change request / a bounded routine repair).");
     }
+  }
+  if (to === "PREPARING_FINAL_REPORT" && ["WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"].includes(from) && !task.verification?.passed) {
+    throw new EsspiError("GATE_VERIFICATION", "A published task goes back to the report only with a verification that passed and was kept; otherwise it must be verified again first.");
   }
   if (to === "COMPLETING" && from !== "COMPLETING") {
     // Blueprint's /complete (archive, build-plan update, work commit) is authorized by the very approval that authorizes the PR: the exact current report, signed.

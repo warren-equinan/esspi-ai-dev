@@ -7,6 +7,7 @@
 // publishing, GitHub's own protections. Nothing here should be described as complete isolation.
 import { existsSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { refusal } from "./guardmsg.ts";
 import { isInside, realish } from "./paths.ts";
 import type { RepoCtx } from "./paths.ts";
 import { credentialPaths, expandHome, globRoot, searchReaches, userClaudeSettings } from "./protect.ts";
@@ -17,6 +18,7 @@ export interface ShellCtx {
   cwd: string; role: string | null; session: Task | null; state: State; ctx: RepoCtx;
   writable: boolean;   // the task may edit code now (approved plan: DEVELOPING / REVISING, or an approved conflict resolution)
   planning: boolean;   // planning documents (and, while COMPLETING, Blueprint's completion bookkeeping) may be written
+  commitGate?: () => string | null;   // COMPLETING only: null = the completion commit may be made now, else why not (the precheck stamp must match what is about to be committed)
   completing?: boolean; // Blueprint's /complete is authorized and running: the throwaway prototypes/ folder may also be deleted (the engine accepts that only when the approved spec names it)
   syncing: boolean;    // an approved conflict resolution is in progress (git merge allowed)
   extraProtected: string[];
@@ -91,6 +93,9 @@ const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = 
   "revisions-submit": { roles: [null, "verification", "advanced-review"], why: "Revision proposals come from the verification side or the Team Orchestrator." },
   "report-prepare": { roles: [null], why: "Only the Team Orchestrator prepares the final report." },
   "complete-begin": { roles: [null], why: "Blueprint's /complete is run by the Team Orchestrator session only, once, after PR Creation Approval." },
+  "complete-precheck": { roles: [null], why: "Only the Team Orchestrator session checks what Blueprint's completion commit will contain." },
+  "complete-repair": { roles: [null], why: "Only the Team Orchestrator session repairs a failed completion, and only for its own team after the developer typed the request." },
+  "deps-prepare": { roles: [null], why: "Only the Team Orchestrator session installs the dependencies the developer's approved plan lists, and only in its own team's worktree." },
   "complete-status": { roles: [null], why: "Only the Team Orchestrator session reads the completion record." },
   "complete-record": { roles: [null], why: "Only the Team Orchestrator session submits Blueprint's completion for validation." },
   "complete-fail": { roles: [null], why: "Only the Team Orchestrator session reports a refused /complete." },
@@ -111,7 +116,7 @@ const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = 
   credentials: { roles: [null], why: "Credential checks are run by the developer's orchestrator session, never by sub-agents." },
 };
 /** Verbs that act on ONE team's task: a task-bound session may only target its own team. */
-const TEAM_BOUND = new Set(["plan-submit", "verify-record", "revisions-submit", "report-prepare", "complete-begin", "complete-status", "complete-record", "complete-fail", "advance", "publish", "conflict-propose", "sync-complete", "request-changes", "stop", "resume", "cancel"]);
+const TEAM_BOUND = new Set(["plan-submit", "verify-record", "revisions-submit", "report-prepare", "complete-begin", "complete-precheck", "complete-repair", "deps-check", "deps-prepare", "complete-status", "complete-record", "complete-fail", "advance", "publish", "conflict-propose", "sync-complete", "request-changes", "stop", "resume", "cancel"]);
 
 /** Environment variables an agent must not set: they redirect ESSPI's state, git's repository/index/config, or credential lookup. */
 const PROTECTED_ENV = /^(ESSPI_[A-Z_]+|HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|PATH|GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_CONFIG[A-Z_]*|GIT_SSH(_COMMAND)?|GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|NODE_OPTIONS|BASH_ENV|ENV)$/;
@@ -158,6 +163,7 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
     return t.map((x) => realish(x));
   };
   const targets = protectedTargets();
+  const shown = (w: string): string => w.replace(/\/\/[^/@\s]+@/g, "//").replace(/(token|secret|password|key)=\S+/gi, "$1=…").slice(0, 60);   // the offending word, shortened and without anything credential-like
   const label = (t: string): string => (t === realish(c.ctx.stateDir) || t.startsWith(realish(c.ctx.stateDir)) ? "ESSPI's private state" : credentialPaths(c.extraProtected).map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "a credential store or ESSPI's monitor configuration" : userClaudeSettings().map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "the developer's Claude Code settings" : t.endsWith("hooks") || t.endsWith("config") ? "the repository's git hooks/config" : "another team's files");
 
   // esspi paths must stand alone: its output names the private state folder.
@@ -191,7 +197,7 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
         const code = words[ci + 1]!; const squash = code.toLowerCase().replace(/[^a-z0-9]/g, "");
         const bad = SQUASH_DENY.find((p) => squash.includes(p));
         if (bad) return "Inline code that reaches for publishing, credentials or ESSPI's private state is not allowed.";
-        if (bound && !c.writable && !c.planning && INLINE_WRITE.some((r) => r.test(code))) return `Inline code that writes files is blocked while the task is ${bound.state} (no approved plan to implement).`;
+        if (bound && !c.writable && !c.planning && INLINE_WRITE.some((r) => r.test(code))) return refusal({ blocked: "inline code that writes files", rule: "files are written only in DEVELOPING and REVISING (and in your run folder)", state: bound.state, team: bound.team });
       }
     }
 
@@ -203,7 +209,7 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
       else if (HTTP_CLIENTS.has(tool)) { const r = netVerdict(tool, args, words); if (r) return r; }
       else if (BB_CLI_TOOLS.has(tool)) { const r = bbCliVerdict(tool, args); if (r) return r; }
       else if (tool === "esspi") { const r = esspiVerdict(args, c, bound); if (r) return r; }
-      if (/(?:^|\/)engine\/(?:cli|coordinator|approval|state|workflow|guard|hooks|httpworker|httpsync|httpallow|credentials|ratebudget|bitbucket|provider|hosting)\.ts$|esspi-ai-dev\/engine\b/.test(words[i]!) || /CLAUDE_PLUGIN_ROOT/.test(words[i]!)) return "ESSPI's engine modules may not be run or imported directly; use the 'esspi' command.";
+      if (/(?:^|\/)engine\/(?:cli|coordinator|approval|state|workflow|guard|hooks|httpworker|httpsync|httpallow|credentials|ratebudget|bitbucket|provider|hosting)\.ts$|esspi-ai-dev\/engine\b/.test(words[i]!) || /CLAUDE_PLUGIN_ROOT/.test(words[i]!)) return refusal({ blocked: "a command that names one of ESSPI's engine files (running, importing or reading it in the shell)", rule: "ESSPI is operated only through the 'esspi' command", why: "running or importing an engine file would skip the checks that command makes, and the shell cannot tell a read from a run", instead: "use the Read tool to read a file, or the 'esspi' command to operate ESSPI", noApprovalCommand: true });
     }
 
     // working-directory tracking and path judgement
@@ -226,9 +232,9 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
       else root = realish(isAbsolute(exp) ? exp : resolve(sim, exp));
       if (own(root)) continue;
       for (const t of targets) {
-        if (isInside(root, t)) return `This command touches ${label(t)}, which this session may not use.`;
+        if (isInside(root, t)) return refusal({ blocked: `this command (the word "${shown(words[k]!)}" points into ${label(t)})`, rule: "a session may use only its own worktree and run folder", state: bound?.state, team: bound?.team, why: `${label(t)} belongs to ESSPI, to another team or to the developer`, instead: "work with paths inside your own worktree", noApprovalCommand: true });
         // the path is a folder ABOVE a protected one: harmless for cd/ls/pwd, but not for anything that walks or copies it
-        if (isInside(t, root) && (isGlob ? searchReaches(root, rec, depthN, t) : rec && (!NON_TRAVERSING.has(cmdName) || words.some((x) => RECURSIVE_FLAGS.test(x))))) return `This command would reach ${label(t)} (the path is a folder above it). Work inside your own worktree.`;
+        if (isInside(t, root) && (isGlob ? searchReaches(root, rec, depthN, t) : rec && (!NON_TRAVERSING.has(cmdName) || words.some((x) => RECURSIVE_FLAGS.test(x))))) return refusal({ blocked: `this command (the word "${shown(words[k]!)}" is a folder above ${label(t)} and the command walks into folders)`, rule: "a recursive command may not walk into another team's files, ESSPI's state, credentials or the repository's git hooks and configuration", state: bound?.state, team: bound?.team, why: "the path or pattern covers more than your own worktree", instead: "name a folder inside your own worktree, or use the Grep and Glob tools", noApprovalCommand: true });
       }
     }
     // a path assembled at runtime that names a protected store
@@ -246,10 +252,10 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
         const bare = c.completing ? words.filter((w, k) => k > first && !w.startsWith("-") && !/[\/]/.test(w) && !/[$`*?]/.test(w) && existsSync(resolve(sim, w))) : [];
         const cands = [...new Set([...redirectTargets, ...words.filter((w) => !w.startsWith("-") && /[\/]/.test(w)), ...bare])];
         const ok = cands.length > 0 && cands.every((w) => w === "/dev/null" || roots.some((r) => isInside(realish(resolve(sim, expandHome(w))), r)));
-        if (!ok) return `File-writing commands are blocked while the task is ${bound.state} (no approved plan to implement). Writing inside your own .esspi/run folder${c.planning ? " or blueprint/" : ""} is allowed.`;
+        if (!ok) return refusal({ blocked: "this file-writing command", rule: "files are written only in DEVELOPING and REVISING; only your run folder" + (c.planning ? " and blueprint/" : "") + " are writable in this step", state: bound.state, team: bound.team });
       }
     }
-    if (bound && c.planning && words.some((w, k) => ["npm", "pnpm", "yarn"].includes(basename(w)) && ["install", "i", "add"].includes(words[k + 1] ?? ""))) return "Installing dependencies before plan approval is not allowed.";
+    if (bound && c.planning && words.some((w, k) => ["npm", "pnpm", "yarn"].includes(basename(w)) && ["install", "i", "add"].includes(words[k + 1] ?? ""))) return refusal({ blocked: "installing dependencies", rule: "dependencies are part of the approved plan", state: bound.state, team: bound.team, why: "an install runs third-party code and changes what the plan covers", instead: "list the dependency in the plan you submit with 'esspi plan-submit'; the developer approves it with the plan" });
   }
   return null;
 }
@@ -262,11 +268,11 @@ function gitVerdict(args: string[], c: ShellCtx, bound: Task | null, own: (p: st
   const all = args;
   if (/[$`]/.test(sub)) return "A git subcommand assembled from a variable or substitution is not allowed (it could be a push or other forbidden operation).";
   if (["push", "send-pack", "receive-pack", "http-push"].includes(sub)) return "Pushing is done only by 'esspi publish', after PR Creation Approval.";
-  if (sub === "remote" && ["add", "set-url", "remove", "rm", "rename", "set-head", "set-branches"].includes(nonFlags(rest)[0] ?? "")) return "Changing Git remotes needs developer approval.";
-  if (sub === "branch" && rest.some((a) => /^-[a-zA-Z]*[dDmMcC]|^--(delete|move|copy)$/.test(a))) return "Deleting, renaming or copying branches needs approval.";
+  if (sub === "remote" && ["add", "set-url", "remove", "rm", "rename", "set-head", "set-branches"].includes(nonFlags(rest)[0] ?? "")) return refusal({ blocked: "changing a Git remote", rule: "remotes are the developer's own configuration", state: bound?.state, team: bound?.team, why: "ESSPI pins the repository identity of every task, and a changed remote would silently change where work is published", instead: "leave remotes as they are; repository changes go through 'esspi setup-check' by the developer", noApprovalCommand: true });
+  if (sub === "branch" && rest.some((a) => /^-[a-zA-Z]*[dDmMcC]|^--(delete|move|copy)$/.test(a))) return refusal({ blocked: "deleting, renaming or copying a branch", rule: "task branches are managed by ESSPI", state: bound?.state, team: bound?.team, why: "each task's branch is tied to its worktree and its approvals", instead: "use 'esspi cancel' or 'esspi recover' when a task itself must end or be rebuilt", noApprovalCommand: true });
   if (sub === "worktree" && ["remove", "prune", "move", "add", "lock", "unlock", "repair"].includes(nonFlags(rest)[0] ?? "")) return "Worktrees are managed by 'esspi' only.";
-  if (sub === "reset" && rest.includes("--hard")) return "Discarding changes needs approval.";
-  if (sub === "clean" && rest.some((a) => /^-[a-zA-Z]*f/.test(a) || a === "--force")) return "Deleting untracked files needs approval.";
+  if (sub === "reset" && rest.includes("--hard")) return refusal({ blocked: "git reset --hard", rule: "uncommitted work is never discarded wholesale by an agent", state: bound?.state, team: bound?.team, why: "it would destroy changes that were not committed", instead: "restore a single file with 'git checkout -- <file>'", noApprovalCommand: true });
+  if (sub === "clean" && rest.some((a) => /^-[a-zA-Z]*f/.test(a) || a === "--force")) return refusal({ blocked: "git clean -f", rule: "untracked files are never deleted wholesale by an agent", state: bound?.state, team: bound?.team, why: "it would delete files git does not track, including your own notes", instead: "remove the specific file you created, by name", noApprovalCommand: true });
   if (sub === "rebase" || sub === "pull") return "No rebase or pull: synchronization is done by 'esspi sync' (merge, no history rewriting).";
   if (sub === "switch" || (sub === "checkout" && rest.indexOf("--") < 0)) {       // `git checkout -- <file>` and `git checkout <rev> -- <file>` restore files; anything else moves branches
     return "Switching or creating branches is not allowed inside a task worktree (use 'git checkout -- <file>' to restore files).";
@@ -278,10 +284,11 @@ function gitVerdict(args: string[], c: ShellCtx, bound: Task | null, own: (p: st
   if (sub === "config") {
     const key = nonFlags(rest)[0] ?? "";
     if (/alias\./i.test(key) || rest.includes("--global") || rest.includes("--system") || /^(core\.(hooksPath|sshCommand|editor|pager)|credential\.|url\.|include|remote\.)/i.test(key)) {
-      if (nonFlags(rest).length >= 2 || rest.includes("--unset") || rest.includes("--add") || rest.includes("--replace-all")) return "Changing git configuration (aliases, hooks, credentials, remotes, global settings) needs developer approval.";
+      if (nonFlags(rest).length >= 2 || rest.includes("--unset") || rest.includes("--add") || rest.includes("--replace-all")) return refusal({ blocked: "changing git configuration", rule: "aliases, hooks, credentials, remotes and global settings are the developer's own", state: bound?.state, team: bound?.team, why: "a changed git configuration could redirect or bypass ESSPI's checks", instead: "reading the configuration is fine", noApprovalCommand: true });
     }
   }
   if (bound?.conflictJob?.merging && ["commit", "merge", "reset", "revert", "cherry-pick", "am", "stash", "restore"].includes(sub)) return "ESSPI started this merge and commits it itself, after it has checked the resolution ('esspi conflict-job finish'). Edit the conflicted files only; do not run git commit, merge, reset or stash.";
+  if (sub === "commit" && bound && c.commitGate) { const g = c.commitGate(); if (g) return g; }
   if (sub === "merge" && !c.syncing) return "Merging is done by 'esspi sync' (or, after 'approve conflicts', inside the task worktree).";
   if (all.some((a) => /^--(git-dir|work-tree)(=|$)/.test(a)) && bound) return "Redirecting git to another repository or work tree is not allowed.";
   return null;
@@ -365,6 +372,12 @@ function esspiVerdict(args: string[], c: ShellCtx, bound: Task | null): string |
   if (/[$`]/.test(verb)) return "An esspi verb assembled from a variable or substitution is not allowed.";
   const rule = CLI_RULES[verb];
   if (rule && !rule.roles.includes(c.role)) return `'esspi ${verb}' is not available to ${c.role ?? "this session"}. ${rule.why}`;
+  if (verb === "report" && args.includes("--final") && bound) {
+    // The final report's CONTENT (evidence, findings, what the approval does) is the task's own: a team session may read only its own, by team number or by its own task id.
+    const ref = nonFlags(args)[1] ?? "";
+    const m = /^(?:team)?(\d+)$/i.exec(ref);
+    if (m ? m[1] !== bound.team : ref !== bound.id) return refusal({ blocked: `reading ${ref ? `'${ref}'` : "a final report"}`, rule: "a team may read only its own final report", state: bound.state, team: bound.team, why: `this session belongs to team ${bound.team}`, instead: `run 'esspi report team${bound.team} --final'`, noApprovalCommand: true });
+  }
   if (TEAM_BOUND.has(verb)) {
     const m = /^(?:team)?(\d+)$/.exec(nonFlags(args)[1] ?? "");
     if (!bound) return `'esspi ${verb}' must run from inside the task worktree of the team it acts on.`;
