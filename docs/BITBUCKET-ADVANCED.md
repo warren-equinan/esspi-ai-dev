@@ -151,7 +151,7 @@ Symptom: `claude plugin marketplace update esspi-marketplace` fails ("could not 
 5. **Still failing?** Run `git ls-remote <source URL> HEAD` in the same terminal: if that fails, the problem is SSH, not Claude Code or ESSPI. If it works in your terminal but not from Claude Code, Claude Code was started without your agent: quit it, load the key (`ssh-add <key>`) and start `claude` from that terminal. As a last resort, the HTTPS source (`https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git`, with a credential helper) is an alternative you configure yourself.
 
 ### Updating from Beta.13 to Beta.14
-Update as above. State (`~/.esspi-ai-dev/`) is kept and Beta.13 tasks, approvals and history continue to work; ticket data (schema 2) is created only when you start your first ticket. See the [README, section 12](../README.md#12-updating-esspi-ai-dev). Roll back by installing the `v0.1.0-beta.13` tag: a repository that already contains an active ticket cannot be operated by a Beta.13 plugin (it refuses with a clear message), so finish or cancel tickets first.
+Update as above. State (`~/.esspi-ai-dev/`) is kept and Beta.13 tasks, approvals and history continue to work; ticket data (schema 2) is created only when you start your first ticket. See the [README, section 12](../README.md#updating-esspi). Roll back by installing the `v0.1.0-beta.13` tag: a repository that already contains an active ticket cannot be operated by a Beta.13 plugin (it refuses with a clear message), so finish or cancel tickets first.
 
 ## Verification status of Beta.12 on Bitbucket Cloud
 Details and the dated record are in [BITBUCKET-LIVE-TEST.md](BITBUCKET-LIVE-TEST.md) (results section). Read this before relying on a feature.

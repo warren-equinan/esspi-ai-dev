@@ -12,7 +12,7 @@ claude plugin marketplace update esspi-marketplace
 claude plugin update esspi-ai-dev@esspi-marketplace
 claude plugin list                                      # must show esspi-ai-dev 0.1.0-beta.14
 ```
-Quit every running Claude Code session and start a new one (the update applies after a restart). Fresh install and troubleshooting: the README ([section 5](../README.md#5-installing-esspi-ai-dev) and [section 12](../README.md#12-updating-esspi-ai-dev)), [`BITBUCKET-SETUP.md`](BITBUCKET-SETUP.md), [`GITHUB-SETUP.md`](GITHUB-SETUP.md).
+Quit every running Claude Code session and start a new one (the update applies after a restart). Fresh install and troubleshooting: the README ([section 5](../README.md#3-install-esspi-ai-dev) and [section 12](../README.md#updating-esspi)), [`BITBUCKET-SETUP.md`](BITBUCKET-SETUP.md), [`GITHUB-SETUP.md`](GITHUB-SETUP.md).
 
 **VS Code companion extension** (needed only for automatic terminal launching; VS Code on Windows must use **Remote-WSL**, with the extension installed *in WSL*):
 ```bash
@@ -84,4 +84,4 @@ Pick tickets of the right size: a clearly two-slice ticket for the collaborative
 - **State folder problems:** `esspi doctor team2` and `esspi recover team2 --dry-run` (a worker is an ordinary numbered team to these commands).
 
 ## 7. What to report
-For each failure: the command or step, the exact message, `esspi ticket status T1`, `esspi mail status`, and the relevant lines of the Live Monitor. Do not paste tokens, passwords or private keys. Known limitations are in the [SECURITY-MODEL.md](SECURITY-MODEL.md) and the README ([section 14](../README.md#14-platform-compatibility-and-known-limitations)) and the CHANGELOG.
+For each failure: the command or step, the exact message, `esspi ticket status T1`, `esspi mail status`, and the relevant lines of the Live Monitor. Do not paste tokens, passwords or private keys. Known limitations are in the [SECURITY-MODEL.md](SECURITY-MODEL.md) and the README ([section 14](../README.md#platform-support)) and the CHANGELOG.

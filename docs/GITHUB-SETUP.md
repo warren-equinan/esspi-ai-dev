@@ -31,7 +31,7 @@ Your project uses Bitbucket Cloud instead? Use [BITBUCKET-SETUP.md](BITBUCKET-SE
 | Automatic Ticket Delegation | **Not supported.** It works on **Linux and WSL2 only**. |
 | VS Code companion extension | **Not supported** on native Windows. Use VS Code with Remote-WSL. |
 
-**Windows developers: the best choice is WSL2.** Install Claude Code inside WSL and follow the Bash commands in WSL. More in the [platform table](../README.md#14-platform-compatibility-and-known-limitations).
+**Windows developers: the best choice is WSL2.** Install Claude Code inside WSL and follow the Bash commands in WSL. More in the [platform table](../README.md#platform-support).
 
 ### Why there are two kinds of authentication
 
@@ -354,7 +354,7 @@ When the project is ready, start your first task inside Claude Code:
 /esspi-ai-dev:team 1 "Implement a search feature"
 ```
 
-ESSPI writes a plan and waits for your approval. The full walk-through is in [the README, section 7](../README.md#7-using-independent-team-development). For tickets with several workers (Linux and WSL2 only) see [section 8](../README.md#8-using-automatic-ticket-delegation).
+ESSPI writes a plan and waits for your approval. The full walk-through is in [the README, section 7](../README.md#option-a--independent-teams). For tickets with several workers (Linux and WSL2 only) see [section 8](../README.md#option-b--automatic-ticket-delegation-beta14).
 
 ---
 
@@ -394,4 +394,4 @@ Tick every line. If one is not true, go back to the step in brackets.
 | Windows: `ssh -T` works but `git fetch` fails | Git for Windows uses its own `ssh.exe` | `git config --global core.sshCommand "C:/Windows/System32/OpenSSH/ssh.exe"` |
 | Windows key does not work in WSL | Windows and WSL do not share keys or agents | Create a separate key inside WSL (Steps 3 to 5) |
 
-More: [SSH-SETUP.md](SSH-SETUP.md) (keys and agent), [README troubleshooting](../README.md#13-common-problems-and-solutions), and [GITHUB-ADVANCED.md](GITHUB-ADVANCED.md) (what ESSPI does on GitHub, protected branches, organization SSO, GitHub Enterprise).
+More: [SSH-SETUP.md](SSH-SETUP.md) (keys and agent), [README troubleshooting](../README.md#troubleshooting), and [GITHUB-ADVANCED.md](GITHUB-ADVANCED.md) (what ESSPI does on GitHub, protected branches, organization SSO, GitHub Enterprise).

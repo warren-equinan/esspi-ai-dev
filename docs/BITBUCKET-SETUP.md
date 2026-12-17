@@ -31,7 +31,7 @@ Your project uses GitHub instead? Use [GITHUB-SETUP.md](GITHUB-SETUP.md). Bitbuc
 | Automatic Ticket Delegation | **Not supported.** It works on **Linux and WSL2 only**. |
 | VS Code companion extension | **Not supported** on native Windows. Use VS Code with Remote-WSL. |
 
-**Windows developers: the best choice is WSL2.** Install Claude Code inside WSL and follow the Bash commands in WSL. More in the [platform table](../README.md#14-platform-compatibility-and-known-limitations).
+**Windows developers: the best choice is WSL2.** Install Claude Code inside WSL and follow the Bash commands in WSL. More in the [platform table](../README.md#platform-support).
 
 ### Two credentials, two jobs
 
@@ -482,7 +482,7 @@ When the project is ready, start your first task inside Claude Code:
 /esspi-ai-dev:team 1 "Implement a search feature"
 ```
 
-ESSPI writes a plan and waits for your approval. The full walk-through is in [the README, section 7](../README.md#7-using-independent-team-development). For tickets with several workers (Linux and WSL2 only) see [section 8](../README.md#8-using-automatic-ticket-delegation).
+ESSPI writes a plan and waits for your approval. The full walk-through is in [the README, section 7](../README.md#option-a--independent-teams). For tickets with several workers (Linux and WSL2 only) see [section 8](../README.md#option-b--automatic-ticket-delegation-beta14).
 
 ---
 
@@ -522,4 +522,4 @@ Tick every line. If one is not true, go back to the step in brackets.
 | `claude plugin marketplace update` fails | Claude Code cannot reach your SSH key or agent | Run `ssh -T git@ssh.bitbucket.org` in the same terminal. Fix the agent. More in [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md#marketplace-update-troubleshooting-the-esspi-marketplace-is-a-bitbucket-ssh-remote) |
 | Windows key or file not found in WSL | Windows and WSL do not share anything | Repeat the steps inside WSL |
 
-More: [SSH-SETUP.md](SSH-SETUP.md) (keys and agent), [README troubleshooting](../README.md#13-common-problems-and-solutions), and [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md) (alternative tokens, remote selection, Pipelines, request budget, full verification history).
+More: [SSH-SETUP.md](SSH-SETUP.md) (keys and agent), [README troubleshooting](../README.md#troubleshooting), and [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md) (alternative tokens, remote selection, Pipelines, request budget, full verification history).
