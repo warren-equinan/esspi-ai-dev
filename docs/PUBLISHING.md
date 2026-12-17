@@ -69,7 +69,7 @@ refs identical to GitHub. Not confirmed: Claude Code's **background auto-update*
 
 ## Security review items before wider rollout
 - Hooks are guardrails, not a boundary: confirm GitHub branch protection, required reviews/CI and least-privilege tokens on target repos.
-- Decide your permission policy for sessions (`esspi permissions` prints recommended deny rules). ESSPI manages no OS sandbox; Claude Code's own sandbox is a separate choice (see README, "Isolation and security").
+- Decide your permission policy for sessions (`esspi permissions` prints recommended deny rules). ESSPI manages no OS sandbox; Claude Code's own sandbox is a separate choice (see [SECURITY-MODEL.md](SECURITY-MODEL.md)).
 
 ## Release 0.1.0-beta.14 (developer preview)
 - **Version** `0.1.0-beta.14` in `package.json`, `package-lock.json` and `plugins/esspi-ai-dev/.claude-plugin/plugin.json` (checked by `tests/release.test.ts`); CHANGELOG entry and README header name it. `plugin.json` `homepage`/`repository` still name the GitHub copy (a test pins that form).

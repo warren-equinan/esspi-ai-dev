@@ -1,5 +1,9 @@
 # SSH keys for GitHub and Bitbucket Cloud (shared reference)
 
+> **Beginner? Start with your provider's guide instead:** [GITHUB-SETUP.md](GITHUB-SETUP.md) or [BITBUCKET-SETUP.md](BITBUCKET-SETUP.md). They contain every command you need, in order. Come back here for extra topics: using several keys, a key with a different filename, keeping the agent running, Windows and WSL differences, and troubleshooting.
+>
+> **Windows and WSL are separate.** A key created in Windows is not available in WSL, and the other way round. Do the setup in the environment where you run Claude Code.
+
 This page is the shared SSH reference for [`GITHUB-SETUP.md`](GITHUB-SETUP.md) and [`BITBUCKET-SETUP.md`](BITBUCKET-SETUP.md). It covers keys, the SSH agent, several keys at once and troubleshooting, on Linux, WSL, macOS and native Windows (PowerShell). The provider guides add the provider-specific steps (where to paste the public key, the test command, the remote format).
 
 **Where to run each command.** Every command here is run **by you, in your own terminal**. Never ask an AI session to generate, load, print, move or paste a private key, and never paste a private key (a file without `.pub`) into a chat, ticket, repository or message. ESSPI never reads your SSH keys; Git and SSH do. ESSPI's agent shell guard also refuses agent commands that name `~/.ssh`.

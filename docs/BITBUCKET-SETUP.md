@@ -1,188 +1,525 @@
-# Using ESSPI AI-Dev with Bitbucket Cloud (supported since Beta.12; current in Beta.14)
+# Bitbucket Cloud setup for ESSPI AI-Dev
 
-Companion guides: [`GITHUB-SETUP.md`](GITHUB-SETUP.md) (GitHub) and [`SSH-SETUP.md`](SSH-SETUP.md) (SSH keys and the agent, Linux, WSL, macOS and Windows). Run every command yourself, in your own terminal; ESSPI's AI sessions never handle your keys or tokens.
+Use this guide when **your project is hosted on Bitbucket Cloud**. Follow the steps from top to bottom. At the end, ESSPI AI-Dev is installed and your project is ready for `/esspi-ai-dev:setup`.
 
-ESSPI supports **GitHub** and **Bitbucket Cloud**. It is the same plugin, the same `/esspi-ai-dev:setup` command and the same workflow, approval gates, monitoring, task history and automatic conflict resolution. The provider is detected from the repository's **selected remote** (see "Which remote ESSPI uses" below; `origin` unless you choose another). **Bitbucket Data Center / Server is recognised and refused with a clear message** (its API is different and was not verified); it is not implemented.
+Your project uses GitHub instead? Use [GITHUB-SETUP.md](GITHUB-SETUP.md). Bitbucket Data Center / Server is **not** supported.
 
-## What ESSPI does on Bitbucket, and what it never does
-- Reads: the repository, pull requests (one, a batch, or by source branch), commit statuses of the PR head (Pipelines CI), PR comments (only to avoid posting the same comment twice).
-- Writes, only after **PR Creation Approval** and only through `esspi publish`: pushes the branch with your own Git credentials, **creates one pull request**, posts one conflict-update comment.
-- **Never**: merges, declines, approves, edits or deletes a pull request, changes a branch restriction, force-pushes, or pushes to a protected branch. These API paths are not in ESSPI's allow-list (`engine/httpallow.ts`), so there is no code path that can send them. A human merges in Bitbucket.
+## Before you start
 
-## Two different credentials
-| Purpose | Used by | Where it lives |
-|---|---|---|
-| **Git** (fetch / push) | `git` | Your own SSH key or Git credential helper. ESSPI never reads or stores it. |
-| **Bitbucket REST API** (PRs, CI status) | ESSPI's engine only | `credentials.json`, a file **you** create (below) |
+**Two different repositories are involved.** They do not have to be on the same provider.
 
-The two are independent: SSH is only for `git fetch` and `git push`; every pull request, CI status and comment goes through the API token.
+| | What it is | Example |
+| --- | --- | --- |
+| **The plugin repository** | Where ESSPI AI-Dev itself is downloaded from (the "marketplace source"). You pick GitHub or Bitbucket in Step 12. | `eye-clinic-practice-env/esspi-ai-dev` (Bitbucket) or `warren-equinan/esspi-ai-dev` (GitHub) |
+| **Your project repository** | The code you develop with ESSPI. This guide is for a project on **Bitbucket Cloud**. | `<workspace>/<repo>` |
 
-**Git over SSH, notes from the live test**
-- Bitbucket Cloud's SSH host is `ssh.bitbucket.org` (the older `bitbucket.org` SSH host no longer accepts connections). Use `git@ssh.bitbucket.org:<workspace>/<repo>.git`; ESSPI treats it as `bitbucket.org`.
-- A repository **Access key** is read-only. To push, add the key as a **personal SSH key** (Personal settings, SSH keys) or use HTTPS with a credential helper. Remove a key you created only for testing, and only if no other repository uses it.
-- ESSPI fetches every 15 seconds, so a passphrase-protected key needs a running `ssh-agent` in the terminal you start Claude Code from (`eval "$(ssh-agent -s)"; ssh-add <key>`). The agent is not inherited by other terminals.
+**Where to run each command.** Everything in Steps 1 to 12 runs in **your own normal terminal**, not inside Claude Code. Step 13 starts Claude Code.
 
-## 0. Fresh Git (SSH) setup for Bitbucket Cloud
+| Your system | Terminal to use |
+| --- | --- |
+| Linux, or Windows with WSL | Bash (the WSL terminal on Windows) |
+| Native Windows | PowerShell (not Git Bash) |
 
-Run these in **your own terminal** (Linux and WSL: Bash; native Windows: PowerShell, which ESSPI does not validate as a platform). The shared SSH details (keys, agent, several keys, troubleshooting, Windows) are in [`SSH-SETUP.md`](SSH-SETUP.md); this section is the Bitbucket-specific path.
+> **Windows and WSL are separate.** A key or a credentials file created in Windows is *not* available in WSL, and the other way round. Do this guide in the environment where you will run Claude Code. If you run Claude Code in WSL, use the Bash commands inside WSL.
+>
+**Setting up authentication is not the same as ESSPI supporting your system.** This guide shows PowerShell commands so you can prepare SSH and API access on native Windows. That is all they do.
 
-1. **Reuse or create a key** ([`SSH-SETUP.md`](SSH-SETUP.md) A1 and A2). Your key belongs to your Bitbucket **account**; which repositories you can reach is decided by your workspace and repository permissions.
-2. **Load it into an agent** and start Claude Code from that same terminal (A3).
-3. **Add the public key to your account**: Bitbucket, *Personal settings*, *SSH keys*, *Add key*; paste the single `.pub` line (copy it as in A4). Use a **personal** SSH key, not a repository *Access key*: an access key is read-only, so pushes would fail. Never share the private key.
-4. **Test:**
-   ```bash
-   ssh -T git@ssh.bitbucket.org
-   ```
-   Atlassian's documentation says the answer looks like `authenticated via ssh key. You can use git to connect to Bitbucket. Shell access is disabled`. Atlassian's current instructions and this project's live test both use the host **`ssh.bitbucket.org`**, with the remote form `git@ssh.bitbucket.org:<workspace>/<repo>.git`. ESSPI also recognises the older `git@bitbucket.org:...` form and treats both as `bitbucket.org`. To see which key is offered: `ssh -vT git@ssh.bitbucket.org`.
-5. **Check repository access** and point the remote at SSH (ESSPI never edits remotes; you do):
-   ```bash
-   git ls-remote git@ssh.bitbucket.org:<workspace>/<repo>.git HEAD
-   git remote -v
-   git remote set-url origin git@ssh.bitbucket.org:<workspace>/<repo>.git
-   git fetch origin
-   ```
-6. **Clone with SSH** (a new copy): `git clone git@ssh.bitbucket.org:<workspace>/<repo>.git`.
-7. **Pin the key to Bitbucket** when you have several keys (`~/.ssh/config`, [`SSH-SETUP.md`](SSH-SETUP.md) A5):
-   ```text
-   Host ssh.bitbucket.org bitbucket.org
-     User git
-     IdentityFile ~/.ssh/<key-name>
-     IdentitiesOnly yes
-     AddKeysToAgent yes
-   ```
-8. **Safe write test** (only in a throwaway or test repository): push a new scratch branch and delete it again. Never test on a protected branch.
+| On native Windows (PowerShell) | Status |
+| --- | --- |
+| SSH key, SSH agent and the API credentials file | Works with the PowerShell commands in this guide. |
+| Running ESSPI independent teams | **Not validated** by the maintainers. |
+| Automatic Ticket Delegation | **Not supported.** It works on **Linux and WSL2 only**. |
+| VS Code companion extension | **Not supported** on native Windows. Use VS Code with Remote-WSL. |
 
-**Existing credentials.** If `ssh -T git@ssh.bitbucket.org` already authenticates and `git ls-remote` lists the repository, SSH is done; do not create another key.
+**Windows developers: the best choice is WSL2.** Install Claude Code inside WSL and follow the Bash commands in WSL. More in the [platform table](../README.md#14-platform-compatibility-and-known-limitations).
 
-**SSH and the API token are separate.** An SSH key lets `git` fetch and push; it does **not** authenticate ESSPI's pull-request, CI-status and comment requests. Those use the Bitbucket API token of the next section. An API token does not give Git access either. ESSPI needs both.
+### Two credentials, two jobs
 
-## 1. Create a token (least privilege)
-Bitbucket's *pull request write* permission can also merge at the API level, so give ESSPI a token that is limited to **one repository** wherever you can.
+| | SSH key | API token |
+| --- | --- | --- |
+| Used for | `git fetch` and `git push` (your code) | Pull requests, CI status and one comment (everything ESSPI does through the Bitbucket API) |
+| Used by | `git` | ESSPI's engine only |
+| Where it lives | `~/.ssh/` and your SSH agent | `credentials.json`, a file **you** create (Step 9) |
+| Steps | 2 to 7 | 8 to 11 |
 
-**What was actually tested (live, Beta.12 candidate, free Bitbucket Cloud plan):** a **scoped Atlassian API token** (Atlassian account > Security > API tokens > *Create API token with scopes*, app Bitbucket) with FOUR scopes, `read:repository:bitbucket`, `read:pullrequest:bitbucket`, `write:repository:bitbucket` and `write:pullrequest:bitbucket`. It was recorded in `credentials.json` as an entry of type `repository-access-token`, and every ESSPI request with it succeeded. That means:
-- **Not verified:** that repository access tokens exist on your plan (they did not appear in the repository's settings on the test account), that their permissions are the ones named in option A, that the documented email + Basic form (`user-api-token`) works live, and that the three scopes in option B are **enough** (the tested token also had `write:repository`; ESSPI does not need it, but the smaller set was not run).
-- ESSPI never checks what a token may do; a missing permission shows up as a refused request, and publishing is the first real write test.
+- **A working SSH key does not mean the API is configured.** SSH cannot create pull requests or read CI.
+- **An API token does not give Git access.** It cannot fetch or push.
+- ESSPI needs **both**.
+- **Never share private keys, passphrases or API tokens with an AI agent**, in a chat or in a command. ESSPI's guard refuses commands that try to read them, but the safe habit is to never paste them anywhere except the places named in this guide.
 
-**Option A: repository access token** (limited to one repository, so it is the narrowest choice if your plan offers it; *unverified, see above*). Bitbucket > repository > Repository settings > Access tokens > Create. Intended permissions: **Repositories: Read**, **Pull requests: Read** and **Write**. Nothing else. Whether your plan offers repository access tokens is not something ESSPI can check; if the menu is missing, use option B.
+### What can I skip?
 
-**Option B: scoped user API token** (works on a free Bitbucket Cloud account; the kind the live test used). Atlassian account > Security > API tokens > *Create API token with scopes*, app **Bitbucket**, scopes: `read:repository:bitbucket`, `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket` (the intended minimum; the live test ran with `write:repository:bitbucket` as well). The documented form for this token is type `user-api-token` with your **Atlassian account email** (Basic authentication); ESSPI does this for you. The token acts as you, with access to every repository you can reach, so keep the scopes as narrow as you can. Give it a short expiry and revoke it from your Atlassian account page when you are done, and leave your other tokens alone.
+| If this already works | You can skip |
+| --- | --- |
+| `ssh -T git@ssh.bitbucket.org` says `authenticated via ssh key` | Steps 2 to 6 |
+| `git ls-remote git@ssh.bitbucket.org:<workspace>/<repo>.git HEAD` prints a commit hash | Step 7 |
+| You already have a locked-down `credentials.json` with an entry for your repository | Steps 8 to 11 |
+| `claude plugin list` shows `esspi-ai-dev` | Step 12 |
 
-Do not select admin, delete, webhook or pipeline-write scopes, and avoid `write:repository:bitbucket` unless you find ESSPI needs it (the live test did not isolate that).
+Always do Step 1, Step 13 and Step 14. Installing the plugin from **GitHub** and developing on Bitbucket? You still need the API steps (8 to 11) for your Bitbucket project.
 
-## 2. Create the credential file yourself
-ESSPI never creates, edits or prints credentials, and refuses a file other users can read.
+---
 
-Location: `~/.config/esspi-ai-dev/credentials.json` (Linux, macOS; `$XDG_CONFIG_HOME` is honoured) or `%APPDATA%\esspi-ai-dev\credentials.json` (Windows). `esspi credentials check` prints the exact path.
+## Step 1. Check the required tools
+
+Run in your normal terminal. **Linux / WSL (Bash)** and **Windows (PowerShell)**: the same commands.
+
+```text
+git --version
+ssh -V
+node --version
+claude --version
+```
+
+Expected result: each command prints a version. You need **Git 2.38 or newer** and **Node.js 22.18 or newer**. You do **not** need the GitHub CLI (`gh`) for a Bitbucket project.
+
+`ssh` missing on Windows: see [SSH-SETUP.md](SSH-SETUP.md#b1-check-openssh).
+
+## Step 2. Check whether you already have an SSH key
+
+An SSH key is a **pair of files**: a private key (for example `<key-name>`) and a public key (`<key-name>.pub`). The name can be anything. It does not have to be `id_ed25519`.
+
+**Linux / WSL (Bash)**
+
+```bash
+ls -la ~/.ssh
+ssh-add -l
+```
+
+**Windows (PowerShell)**
+
+```powershell
+Get-ChildItem "$env:USERPROFILE\.ssh"
+ssh-add -l
+```
+
+How to read the result:
+
+- Files that come in pairs (`work_key` and `work_key.pub`) are keys. Note the name of the one you want. This is your `<key-name>`.
+- `ssh-add -l` printing a line with a fingerprint: that key is loaded in your SSH agent.
+- `The agent has no identities.`: the agent runs, but no key is loaded (Step 5).
+- `Could not open a connection to your authentication agent.`: no agent in this terminal (Step 5).
+- No key files at all: go to Step 3.
+
+Is the key already on Bitbucket? Print its fingerprint and compare it with your keys in Bitbucket (Personal Bitbucket settings, SSH keys):
+
+```text
+ssh-keygen -lf ~/.ssh/<key-name>.pub
+```
+
+On PowerShell use `ssh-keygen -lf "$env:USERPROFILE\.ssh\<key-name>.pub"`. If it is there as a **personal** key, skip Steps 3 and 4.
+
+## Step 3. Generate an SSH key (only if you need one)
+
+Skip this step if you already have a key you want to use. Use an existing key if it is yours, is modern (Ed25519, or RSA with 3072 bits or more) and has a passphrase.
+
+**Linux / WSL (Bash)**
+
+```bash
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+ssh-keygen -t ed25519 -f ~/.ssh/<key-name> -C "bitbucket-<your-machine>"
+```
+
+**Windows (PowerShell)**
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.ssh" | Out-Null
+ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\<key-name>" -C "bitbucket-<your-machine>"
+```
+
+Replace `<key-name>` with a name you choose, for example `bitbucket_work`. The `-C` text is only a label.
+
+When asked, **enter a passphrase**.
+
+Expected result: two new files, `<key-name>` (private) and `<key-name>.pub` (public).
+
+On Linux and WSL the private key must not be readable by others. If SSH later complains: `chmod 600 ~/.ssh/<key-name>`.
+
+## Step 4. Add the public key to your Bitbucket account
+
+Copy the **public** key (the `.pub` file). Never copy the private key.
+
+**Linux / WSL (Bash)**: print it and copy the single line, or use one of these:
+
+```bash
+cat ~/.ssh/<key-name>.pub
+clip.exe < ~/.ssh/<key-name>.pub                       # WSL: copies to the Windows clipboard
+xclip -selection clipboard < ~/.ssh/<key-name>.pub     # Linux with xclip installed
+```
+
+**Windows (PowerShell)**
+
+```powershell
+Get-Content "$env:USERPROFILE\.ssh\<key-name>.pub" | Set-Clipboard
+```
+
+Then in Bitbucket:
+
+1. Click your profile picture, then **Personal Bitbucket settings**.
+2. Open **SSH keys** (it can be listed under **Security**).
+3. Click **Add key**, give it a label, paste the line, and save.
+
+**Use a personal SSH key, not a repository "Access key".** A repository access key is read-only, so `git push` would fail.
+
+## Step 5. Start the SSH agent and load your key
+
+The agent holds your unlocked key. This matters for ESSPI: Claude Code cannot type your passphrase, and ESSPI runs `git fetch` about every 15 seconds. The key must be loaded **before** you start Claude Code.
+
+**Linux / WSL (Bash)**
+
+```bash
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/<key-name>
+ssh-add -l
+```
+
+**Windows (PowerShell)**: the first time, open PowerShell **as administrator** and run the first two lines once. Then use a normal PowerShell for the rest.
+
+```powershell
+Get-Service -Name ssh-agent | Set-Service -StartupType Manual     # administrator, one time
+Start-Service ssh-agent                                           # administrator
+ssh-add "$env:USERPROFILE\.ssh\<key-name>"
+ssh-add -l
+```
+
+Expected result:
+
+- `ssh-agent -s` prints `Agent pid <number>`.
+- `ssh-add` asks for your passphrase and prints `Identity added: ...`.
+- `ssh-add -l` lists your key.
+
+**Use the exact filename of your key.** If your key is `~/.ssh/work_key`, run `ssh-add ~/.ssh/work_key`. To make SSH always use that key for Bitbucket, add this to `~/.ssh/config` (Windows: `$env:USERPROFILE\.ssh\config`):
+
+```text
+Host ssh.bitbucket.org bitbucket.org
+  User git
+  IdentityFile ~/.ssh/<key-name>
+  IdentitiesOnly yes
+  AddKeysToAgent yes
+```
+
+> **Each new Bash terminal needs its own agent.** Run the two lines of this step again in every new terminal, and start `claude` from that same terminal. More options: [SSH-SETUP.md](SSH-SETUP.md).
+
+## Step 6. Test Bitbucket SSH authentication
+
+**Linux / WSL (Bash)** and **Windows (PowerShell)**: the same command.
+
+```text
+ssh -T git@ssh.bitbucket.org
+```
+
+Use the host **`ssh.bitbucket.org`**. In ESSPI's live test the older `bitbucket.org` SSH host no longer accepted connections, and Atlassian's personal-key guide uses `ssh.bitbucket.org` too. The first time, SSH asks whether to trust the host key: check the fingerprint against [Atlassian's SSH key guide](https://support.atlassian.com/bitbucket-cloud/docs/set-up-personal-ssh-keys-on-linux/) before you type `yes`.
+
+Expected result: a message saying you are authenticated, followed by a note that shell access is disabled. Atlassian documents it as:
+
+```text
+authenticated via ssh key.
+
+You can use git to connect to Bitbucket. Shell access is disabled
+```
+
+If you see `Permission denied (publickey)`, see [Troubleshooting](#troubleshooting).
+
+## Step 7. Verify access to your project repository
+
+Go to your project folder and check the Git remote.
+
+```text
+git remote -v
+```
+
+Expected result: `origin` points to your Bitbucket repository in the SSH form `git@ssh.bitbucket.org:<workspace>/<repo>.git`.
+
+If it shows an `https://` URL or the old `git@bitbucket.org:` form, change it yourself (ESSPI never edits your remotes):
+
+```text
+git remote set-url origin git@ssh.bitbucket.org:<workspace>/<repo>.git
+git fetch origin
+```
+
+Then check read access without changing anything:
+
+```text
+git ls-remote git@ssh.bitbucket.org:<workspace>/<repo>.git HEAD
+```
+
+Expected result: one line with a commit hash and `HEAD`.
+
+Optional write test (only in a throwaway repository, never on a protected branch): push a new scratch branch and delete it again with `git push origin <branch>` and `git push origin --delete <branch>`.
+
+## Step 8. Create the Bitbucket API token
+
+ESSPI uses the API token to read pull requests and CI status, to create **one** pull request after you approve it, and to post at most one comment. It never merges, declines, approves or deletes a pull request.
+
+**Two different things have the word "token" in Bitbucket. Do not mix them up.**
+
+| | Scoped API token (**recommended**) | Repository access token |
+| --- | --- | --- |
+| Belongs to | **You** (your Atlassian account) | **One repository** (a bot-like token) |
+| Created at | Atlassian account, Security, API tokens | Bitbucket, Repository settings, Access tokens |
+| Works for | Every repository you can reach | That one repository |
+| Plan | Works on the free plan | Depends on your plan; it did **not** appear on the maintainers' free test account |
+| Documented way to use it | Your Atlassian **email** plus the token (Basic authentication) | Bearer token, no email |
+| ESSPI entry type | `user-api-token` | `repository-access-token` |
+| Live-tested by the maintainers? | **No** (the email form). See the note below. | **No** |
+
+This guide uses the **scoped API token**. A repository access token is covered in [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md#token-types-the-full-story) if your plan offers it.
+
+**Recommended: an API token with scopes.** It works on the free plan.
+
+1. Open <https://id.atlassian.com/manage-profile/security/api-tokens> (Atlassian account, **Security**, **API tokens**).
+2. Click **Create API token with scopes**.
+3. Give it a name (for example `esspi-<your-machine>`) and an **expiry date**. Atlassian allows at most one year. A short expiry is safer.
+4. Choose **Bitbucket** as the app.
+5. Select exactly these three scopes and nothing else:
+   - `read:repository:bitbucket`
+   - `read:pullrequest:bitbucket`
+   - `write:pullrequest:bitbucket`
+6. Create the token and **copy it now**. Atlassian shows it only once.
+
+Do not select admin, delete, webhook or pipeline-write scopes.
+
+> **Good to know.**
+>
+> - The token acts as **you**, in every repository you can reach. Keep the scopes narrow and the expiry short. Revoke it from your Atlassian account when you no longer need it.
+> - Write the token **only** into the file in Step 9. Never paste it into a chat, a command line or a repository file.
+> - Scopes cannot be edited later. If you need different ones, create a new token.
+> - **Verification status (honest summary).** Atlassian's documentation says an API token with scopes is used with your **Atlassian account email** and the token (Basic authentication). ESSPI does exactly that with the `user-api-token` entry in Step 9. **This email form has not been live-tested by the maintainers, and neither has the three-scope minimum.** What the maintainers did live-test (Beta.12, free plan) was a scoped API token with four scopes (the three above plus `write:repository:bitbucket`), entered in `credentials.json` as a **different entry type**. That method is the alternative in Step 9. If a check fails with an "Unauthorized" message, use it.
+
+## Step 9. Create the ESSPI credentials.json file
+
+ESSPI never creates, edits or prints this file. You create it yourself, **outside every repository**.
+
+| Your system | File location |
+| --- | --- |
+| Linux / WSL | `~/.config/esspi-ai-dev/credentials.json` (`$XDG_CONFIG_HOME` is honoured if set) |
+| Native Windows | `%APPDATA%\esspi-ai-dev\credentials.json` |
+
+Create the folder and an empty file first, lock them down (Step 10 explains why), and **then** edit the file in a text editor. This way the token never appears in your command history.
+
+**Linux / WSL (Bash)**
+
+```bash
+mkdir -p ~/.config/esspi-ai-dev
+chmod 700 ~/.config/esspi-ai-dev
+touch ~/.config/esspi-ai-dev/credentials.json
+chmod 600 ~/.config/esspi-ai-dev/credentials.json
+nano ~/.config/esspi-ai-dev/credentials.json        # or any editor you like
+```
+
+**Windows (PowerShell)**
+
+```powershell
+New-Item -ItemType Directory -Force "$env:APPDATA\esspi-ai-dev" | Out-Null
+New-Item -ItemType File -Force "$env:APPDATA\esspi-ai-dev\credentials.json" | Out-Null
+notepad "$env:APPDATA\esspi-ai-dev\credentials.json"
+```
+
+Paste this into the file and replace the placeholders:
 
 ```json
 {
   "version": 1,
   "credentials": {
-    "bitbucket.org/<workspace>/<repo>": { "type": "repository-access-token", "token": "<paste the token>" }
+    "bitbucket.org/<workspace>/<repo>": {
+      "type": "user-api-token",
+      "email": "<your Atlassian account email>",
+      "token": "<paste the API token from Step 8>"
+    }
   }
 }
 ```
-or, for a user API token (you may key it by `bitbucket.org` or `bitbucket.org/<workspace>` to cover several repositories; the most specific key wins):
+
+Rules:
+
+- `"version": 1` is required.
+- The key `bitbucket.org/<workspace>/<repo>` limits the entry to one repository. You can use `bitbucket.org/<workspace>` for a whole workspace or `bitbucket.org` for everything. The most specific key wins. To cover several projects, add more entries inside `"credentials"`.
+- `email` is your **Atlassian account email**, not your Bitbucket username.
+- The token is one string with no spaces (8 to 4096 characters).
+- Save the file. The JSON must be valid: quotes and commas matter.
+
+### Alternative entry (only if the recommended entry is refused)
+
+Use this **only** if ESSPI reports "Unauthorized" or HTTP 401 with the entry above, and you have checked your email, token, expiry and scopes. It is the method the maintainers **did** live-test in Beta.12. Replace the entry in `credentials.json` with:
+
 ```json
 {
   "version": 1,
   "credentials": {
-    "bitbucket.org": { "type": "user-api-token", "email": "<your Atlassian account email>", "token": "<paste the token>" }
+    "bitbucket.org/<workspace>/<repo>": {
+      "type": "repository-access-token",
+      "token": "<paste the SAME scoped API token from Step 8>"
+    }
   }
 }
 ```
-Tokens must be one printable string with no spaces (8-4096 characters).
 
-**Lock it down** (ESSPI checks this every time and refuses to use an unsafe file):
-- Linux / macOS / WSL: `mkdir -p ~/.config/esspi-ai-dev && chmod 700 ~/.config/esspi-ai-dev && chmod 600 ~/.config/esspi-ai-dev/credentials.json`
-- Windows (PowerShell): `icacls "$env:APPDATA\esspi-ai-dev\credentials.json" /inheritance:r /grant:r "$($env:USERNAME):(R,W)"`
+Read this carefully:
 
-Do not paste a token into the chat, a command line, a repository file or an environment variable you export in a shared shell.
+- It is still your **scoped API token** from Step 8. It is **not** a repository access token. The entry type is called `repository-access-token` only because that is the name of the entry type that sends the token as a Bearer token with no email.
+- **The email form (recommended) is the one Atlassian documents. This Bearer form is the one that worked in the live test.** Neither is guaranteed for your account, which is why both are described honestly here.
+- The live test token also had `write:repository:bitbucket`. ESSPI is not known to need it, but the three-scope set was never tested alone. If both entry types fail, add that scope on a **new** token as a last step.
+- A **real** repository access token (created in a repository's settings) also uses this entry type, but ESSPI has not verified that it exists on your plan or which permissions it needs. See [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md#token-types-the-full-story).
 
-**Environment fallback** (less safe, because every process started from that shell inherits it): `ESSPI_BITBUCKET_ACCESS_TOKEN`, or `ESSPI_BITBUCKET_EMAIL` plus `ESSPI_BITBUCKET_API_TOKEN`. ESSPI removes these from the environment of everything it starts (git, the headless conflict worker, the HTTP helper), and the guard refuses agent commands that name them, but a variable you exported yourself is still visible to your own shell. The file wins when both exist.
+## Step 10. Secure the credential file
 
-## 3. Check it, then run setup
+ESSPI checks this **every time** and refuses to use a file that other users can read.
+
+**Linux / WSL (Bash)**
+
+```bash
+chmod 700 ~/.config/esspi-ai-dev
+chmod 600 ~/.config/esspi-ai-dev/credentials.json
 ```
-esspi credentials check          # read-only: path, permissions, which entry matches this repository; never prints a token
-/esspi-ai-dev:setup              # read-only discovery first; shows hosting, credential, repository and pull-request read checks
+
+**Windows (PowerShell)**
+
+```powershell
+icacls "$env:APPDATA\esspi-ai-dev\credentials.json" /inheritance:r /grant:r "$($env:USERNAME):(R,W)"
 ```
-Write permission cannot be proven without writing, so the **first publish** is the real test; it only happens after your PR Creation Approval.
 
-## Which remote ESSPI uses
-- ESSPI uses ONE remote for everything: setup, `esspi credentials check`, monitoring, sync and publishing. Order: `--remote <name>` (on `credentials check` and `setup-check`), the remote the repository is already connected with, `config.json` `"remote": "<name>"`, `origin`, then the only remote there is. If there are several remotes and none of those applies, ESSPI says so and does not guess.
-- GitHub and Bitbucket remotes can coexist (for example `origin` on GitHub and `bitbucket` on Bitbucket). Pick one with `"remote": "bitbucket"` in `config.json`, or with `--remote bitbucket` for a one-off check.
-- **If the remote is re-pointed** (for example you move this repository from GitHub to Bitbucket and change the URL of `origin`), ESSPI notices within one monitor cycle and **changes nothing by itself**: no push, no pull request, no new team and no new setup until you revalidate. Pull requests that already exist keep being read from the repository they belong to, and tasks keep the repository they were created for (their approvals, history and state are untouched). Revalidate with `/esspi-ai-dev:setup` (`setup-check --apply`): it checks the new host read-only (supported provider, credential, repository and pull-request read access) and only then switches. If a check fails, ESSPI stays connected to the old repository and says why.
-- After a switch, a task of the **old** repository is never published to the new one (`TASK_HOSTING_MISMATCH`): finish it before moving, or cancel it (its branch and work are kept) and start it again. The PR Creation Approval covers the repository, so it never carries over.
+Expected result on Linux and WSL: the folder is `drwx------` and the file is `-rw-------` in `ls -ld ~/.config/esspi-ai-dev` and `ls -l ~/.config/esspi-ai-dev/credentials.json`. On Windows, `icacls` prints `Successfully processed 1 files`.
 
-## Setup on a Bitbucket repository
-- AI Blueprint's `/ci` generates **GitHub Actions only**, so for Bitbucket ESSPI uses its own **Bitbucket CI skill** (the counterpart of `/ci`, read by the Setup Agent from the setup brief). It reuses the Verify command the project already has, or defines one.
-- **CI is proposed whenever it is missing, even when a Verify command already exists** (`scope.verify: "pipelines"`): the proposal is a `bitbucket-pipelines.yml` that runs that same Verify command, inside the ONE setup pull request, after your typed approval. It is optional: if you decline or ignore it, the project is still READY (with a warning), teams can start, and the proposal is simply offered again next time. The same rule applies to GitHub (Blueprint's `/ci` adds a workflow).
-- An existing `bitbucket-pipelines.yml` is **never** modified, reformatted or deleted; the engine refuses a setup that touches it. A proposed pipeline must use a pinned image and no paid, deploying, manual, scheduled or self-hosted options and no secrets, or setup refuses it. A CI-only setup also refuses to change the Verify line in `AGENTS.md`.
-- ESSPI never enables Pipelines, changes repository settings or variables, or requires a green build before merge; those are your choices in Bitbucket. CI shows as **unknown** until a pipeline actually reports. ESSPI never adds `.github/workflows` to a Bitbucket repository.
+## Step 11. Verify the ESSPI credentials
 
-## CI and review status in the monitor
-CI comes from the commit statuses of the PR head: no status is shown as **unknown** (never as passing), a failed or stopped build is failing, in-progress is pending, and all successful is passing. A re-run on the same commit is noticed within `ciRefreshSeconds` (default 60). ESSPI does not evaluate Bitbucket's branch restrictions or required approvals; Bitbucket enforces them when a human merges. Mergeability is not polled; ESSPI's local conflict simulation covers it.
+The full ESSPI check needs the plugin, which you install in Step 12. For now, check the two things you can check yourself. These commands never print the token.
 
-## Request budget (Bitbucket rate limits)
-Bitbucket Cloud limits the authenticated user, roughly 1,000 API requests per rolling hour for repository endpoints. The default `rateBudgetPerHour` is **800** (headroom for other tools using the same account). The budget counts every request: pages, retries, CI reads, comments and PR creation, and is **shared by every ESSPI repository on this machine that uses the same credential**. `git fetch` (15 s) and local conflict detection are never slowed. The PR schedule stays 15 s until about 80% of the budget is used, then stretches gradually (up to 10x) and **pauses** at the budget; `esspi monitor status` and the Live Workflow Monitor's "Awaiting Merge" line show the adjusted interval. One batch read serves all PRs due in a cycle, and CI is read only when it can have changed.
+**Linux / WSL (Bash)**
 
-**Reserve for you.** Scheduled PR reads are paced against the budget minus a reserve (10%, at least 1 and at most 50; **50 of the default 800**). The percentages above are of that scheduled share, so scheduled reads pause with the reserve still unspent. Approved publishing (push, pull request, comments) and a manual `esspi monitor` / `pr-status` check are never paced and draw on the reserve. The reserve is shown next to the adjusted interval.
-
-**HTTP 429.** ESSPI remembers a 429 per credential and honours `Retry-After` (60 s when none is given, never more than an hour): the monitor, publishing and comments send **no request** until it ends, so nothing makes the penalty longer. A check you ask for yourself makes one attempt and reports what Bitbucket says (never "clean"); a new 429 only extends the pause. If it happens during publishing, nothing is lost: the approval and the pushed branch stay, the message says how long to wait, and publishing again continues.
-
-**No duplicates on retry.** Publishing looks the pull request up by its branch before it creates one, so a retry after any failure adopts an existing pull request. If the answer to the create request is lost (timeout, 5xx), ESSPI says the pull request MAY exist; do not create it by hand, just publish again. A comment carries a hidden marker and is posted once however often it is retried.
-
-Settings (developer-only `config.json`, `esspi paths` shows where): `rateBudgetPerHour`, `prPollSeconds`, `ciRefreshSeconds`, `pollIntervalSeconds`; `provider` / `providerHosts` to name a company host explicitly, for example `{"providerHosts": {"git.corp.example.com": "bitbucket-cloud"}}` (ESSPI never guesses a host that merely looks like Bitbucket).
-
-## Installing and updating the plugin from a Bitbucket marketplace
-The plugin's hosting is independent of the Git provider your projects use. ESSPI AI-Dev itself is distributed from Bitbucket Cloud (`eye-clinic-practice-env/esspi-ai-dev`, copied from GitHub on 15 December 2026 with all commits and tags unchanged; Beta.12 is `9c970bd`). Install, once per developer (SSH, with your own key registered in Bitbucket Personal settings):
+```bash
+stat -c '%a %n' ~/.config/esspi-ai-dev ~/.config/esspi-ai-dev/credentials.json
+node -e "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log('valid JSON')" ~/.config/esspi-ai-dev/credentials.json
 ```
+
+Expected result: `700` for the folder, `600` for the file, and `valid JSON`.
+
+**Windows (PowerShell)**
+
+```powershell
+icacls "$env:APPDATA\esspi-ai-dev\credentials.json"
+Get-Content "$env:APPDATA\esspi-ai-dev\credentials.json" -Raw | ConvertFrom-Json | Out-Null; "valid JSON"
+```
+
+Expected result: only your own account is listed by `icacls` (not `Everyone`, `Users` or `Authenticated Users`), and `valid JSON`.
+
+**The full ESSPI check.** After Step 12, Step 13 runs `/esspi-ai-dev:setup`. Its read-only report includes the credential check and a pull-request read check. To see the credential check on its own, ask Claude Code to run `esspi credentials check` for you. Expected result:
+
+```text
+File permissions: OK
+Matched: entry "bitbucket.org/<workspace>/<repo>"
+```
+
+The token itself is never shown. Note that ESSPI cannot prove **write** permission without writing. The first real test of write access is your first pull request, and that happens only after your PR Creation Approval.
+
+## Step 12. Install ESSPI AI-Dev from a marketplace
+
+Skip this step if `claude plugin list` already shows `esspi-ai-dev` at version `0.1.0-beta.14` or newer.
+
+**Choose ONE marketplace source.** Both contain the same code and use the same marketplace name (`esspi-marketplace`), so only one can be configured at a time. Use the source your team tells you to use. If a source is private, you need your own Git access to it.
+
+**Option A: from Bitbucket Cloud (SSH).** Uses the SSH key from Steps 2 to 6.
+
+```text
 claude plugin marketplace add git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git
 claude plugin install esspi-ai-dev@esspi-marketplace
+claude plugin list
 ```
-Update whenever a new version is published:
+
+The HTTPS address `https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git` also exists. A private repository then needs a Git credential helper.
+
+**Option B: from GitHub.** Needs GitHub access only if that repository is private to you.
+
+```text
+claude plugin marketplace add warren-equinan/esspi-ai-dev
+claude plugin install esspi-ai-dev@esspi-marketplace
+claude plugin list
 ```
-claude plugin marketplace update esspi-marketplace
-claude plugin update esspi-ai-dev@esspi-marketplace
+
+Expected result of `claude plugin list`: an entry `esspi-ai-dev@esspi-marketplace` with `Version: 0.1.0-beta.14` and `Status: ✔ enabled`.
+
+To switch sources later: `claude plugin marketplace remove esspi-marketplace`, then add the other one. Check the current source with `claude plugin marketplace list`.
+
+## Step 13. Open Claude Code in your project and run setup
+
+Start Claude Code **from the terminal where your SSH agent is loaded** (Step 5), in your project folder.
+
+```text
+cd <your-project-folder>
+claude
 ```
-The HTTPS form `https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git` also works; a private repository then needs a credential helper. A developer who installed from GitHub first runs `claude plugin marketplace remove esspi-marketplace`, because both sources share the marketplace name. Claude Code uses your own Git credentials for a private marketplace. Whether its background auto-update works for a private Bitbucket marketplace is **not confirmed**, so update manually with the two commands above until verified.
 
-**Verified:** SSH install (by the maintainer); HTTPS install, marketplace update and plugin update in an isolated Claude configuration; the full test suite and strict validation on a clean Bitbucket clone. **Not yet observed by this project:** an end-to-end upgrade across several versions over Bitbucket from a different developer's machine.
+Then, **inside Claude Code**, type:
 
-### Marketplace update troubleshooting (the ESSPI marketplace is a Bitbucket SSH remote)
-Symptom: `claude plugin marketplace update esspi-marketplace` fails ("could not read from remote repository", "Permission denied (publickey)", or it appears to do nothing) although the release exists. The cause is almost always that Claude Code's `git` process cannot reach your SSH key or agent. Work through these in **your own terminal**, from the terminal you start Claude Code in:
+```text
+/esspi-ai-dev:setup
+```
 
-1. **Identify the configured source** (nothing is changed by this):
-   ```bash
-   claude plugin marketplace list
-   ```
-   The entry `esspi-marketplace` shows its source, for example `Git (git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git)`. A marketplace added from GitHub shows `GitHub (warren-equinan/esspi-ai-dev)`. **Pushing a release to GitHub does not update a marketplace that is configured to use Bitbucket (and the reverse).** ESSPI never changes your marketplace source silently; to switch, you run `claude plugin marketplace remove esspi-marketplace` and add the other source yourself (both use the same name).
-2. **Check SSH from your terminal:** `ssh -T git@ssh.bitbucket.org`. If it fails, fix the key or agent first ([`SSH-SETUP.md`](SSH-SETUP.md) section C: `ssh-add -l` must list your key in this terminal).
-3. **Verify the repository and the release exist** at the remote Claude Code uses, without cloning:
-   ```bash
-   git ls-remote --tags git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git "v0.1.0-beta.14"
-   git ls-remote git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git HEAD
-   ```
-   The tag must be listed, and its commit must be the one the release notes name. If the tag is missing here but present on GitHub, the Bitbucket copy has not been updated yet (the maintainer pushes both by hand).
-4. **Refresh and update:**
-   ```bash
-   claude plugin marketplace update esspi-marketplace
-   claude plugin update esspi-ai-dev@esspi-marketplace
-   claude plugin list
-   ```
-   `claude plugin list` shows the installed version; it should read `0.1.0-beta.14`. Claude Code applies the update after a **restart**: quit every running Claude Code session (close any active team's session at a safe checkpoint first) and start it again.
-5. **Still failing?** Run `git ls-remote <source URL> HEAD` in the same terminal: if that fails, the problem is SSH, not Claude Code or ESSPI. If it works in your terminal but not from Claude Code, Claude Code was started without your agent: quit it, load the key (`ssh-add <key>`) and start `claude` from that terminal. As a last resort, the HTTPS source (`https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git`, with a credential helper) is an alternative you configure yourself.
+Expected result: a read-only report that names your host (**Bitbucket Cloud**), says the credential is OK, and shows that the repository and its pull requests are readable. It does not mention `gh`. The readiness state is `READY`, `READY with warnings` or `AWAITING YOUR APPROVAL`. A missing `bitbucket-pipelines.yml` is only a warning.
 
-### Updating from Beta.13 to Beta.14
-Update as above. State (`~/.esspi-ai-dev/`) is kept and Beta.13 tasks, approvals and history continue to work; ticket data (schema 2) is created only when you start your first ticket. See the README, "Updating from Beta.13". Roll back by installing the `v0.1.0-beta.13` tag: a repository that already contains an active ticket cannot be operated by a Beta.13 plugin (it refuses with a clear message), so finish or cancel tickets first.
+If a setup proposal is shown, approve exactly that proposal by typing its ID yourself:
 
-## Verification status of Beta.12 on Bitbucket Cloud
-Details and the dated record are in `docs/BITBUCKET-LIVE-TEST.md` (results section). Read this before relying on a feature.
+```text
+/esspi-ai-dev:setup approve <proposal-id>
+```
 
-**Live-tested** (real Bitbucket Cloud free plan, one private sandbox repository, one developer, human approvals typed at every gate): hosting detection and the setup PR; a task from plan to PR with no branch or PR before PR Creation Approval; merge-commit and squash merges, and a declined PR (never completes the task); CI states from a real Pipelines run, including a re-run on the same commit; a conflict merged into `main` while a PR was open, resolved through Revision Approval, re-verification and a fresh PR Creation Approval (one regular push, one comment, nothing merged); a missing credential file and a credential file readable by others (refused with the fix, recovery without restart); an agent asked to merge by curl and to print the token (both refused, the token is in none of ESSPI's state, transcripts or the sandbox); about 75 API requests an hour in normal use.
+ESSPI then opens **one setup pull request** on Bitbucket. Review it and merge it yourself. ESSPI never merges. After the merge, run `/esspi-ai-dev:setup` again until it reports `READY`.
 
-**Offline-tested only** (fake Bitbucket API and fake clock, not proven against the real service): API pace stretching and pausing (`rateBudgetPerHour`), the request reserve, HTTP 429 and `Retry-After`, batch pull-request reads for several teams, a server-side 401 on a revoked token (the monitor was idle when the token was revoked, so no request was made; the missing-file and loose-permission paths use the same unknown / backoff / recovery route and were live-tested), `conflicts.dispatch: headless`, interrupting `/complete` and recovering, remote re-pointing and remote selection with two hosts.
+## Step 14. Confirm the project is ready, then start development
 
-**Unverified**: repository access tokens and their permissions; the email + Basic (`user-api-token`) form against the real API; the minimum set of scopes; whether the pull-request list returns `participants`; the `X-OAuth-Scopes` header; whether Bitbucket refuses a second open PR for the same branches; whether a new PR is listed by branch immediately after creation; whether a token with only the three documented scopes is refused outside the allow-list; whether the abbreviated 12-character hash works for `/commit/{hash}/statuses` (CI reads worked, the exact form was not isolated).
+The project is **ready** when `/esspi-ai-dev:setup` says `READY`, or `READY with warnings` (a missing `bitbucket-pipelines.yml` is only a warning).
 
-**Known limitations**: Bitbucket Data Center / Server is refused, not implemented. Bitbucket renders ESSPI's hidden comment marker as visible text (it still works as the "already posted" check). The monitor reads pull requests only for active tasks, so after the last PR is merged it makes no API calls until a new task starts.
+If it says anything else, it is not ready yet:
+
+| Report says | What to do |
+| --- | --- |
+| `AWAITING YOUR APPROVAL` | Read the proposal, then type `/esspi-ai-dev:setup approve <proposal-id>` yourself. |
+| `AWAITING PR MERGE` or `SETUP REQUIRED (in progress)` | Merge the setup pull request on Bitbucket, then run `/esspi-ai-dev:setup` again. |
+| `BLOCKED` | Read the reason. It names what is missing, for example a credential (Steps 8 to 11) or SSH access (Steps 2 to 7). |
+
+When the project is ready, start your first task inside Claude Code:
+
+```text
+/esspi-ai-dev:team 1 "Implement a search feature"
+```
+
+ESSPI writes a plan and waits for your approval. The full walk-through is in [the README, section 7](../README.md#7-using-independent-team-development). For tickets with several workers (Linux and WSL2 only) see [section 8](../README.md#8-using-automatic-ticket-delegation).
+
+---
+
+## Setup checklist
+
+Tick every line. If one is not true, go back to the step in brackets.
+
+- [ ] `git --version` shows 2.38 or newer, `node --version` shows 22.18 or newer, `claude --version` prints a version (Step 1)
+- [ ] My SSH key pair exists, and the **public** key is a **personal** SSH key on my Bitbucket account (Steps 2 to 4)
+- [ ] `ssh-add -l` lists my key **in the terminal where I will start Claude Code** (Step 5)
+- [ ] `ssh -T git@ssh.bitbucket.org` says I am authenticated via ssh key (Step 6)
+- [ ] `git remote -v` shows `git@ssh.bitbucket.org:<workspace>/<repo>.git` for `origin` (Step 7)
+- [ ] `git ls-remote git@ssh.bitbucket.org:<workspace>/<repo>.git HEAD` prints a commit hash (Step 7)
+- [ ] I created a scoped API token with the three scopes and an expiry date, and I did not paste it anywhere except `credentials.json` (Step 8)
+- [ ] `credentials.json` is in the right place for my system (Linux or WSL: inside WSL), is valid JSON, and has an entry for my repository (Step 9)
+- [ ] The folder is mode `700` and the file is mode `600` (Windows: only my account is listed by `icacls`) (Steps 10 and 11)
+- [ ] `claude plugin list` shows `esspi-ai-dev@esspi-marketplace`, version `0.1.0-beta.14`, enabled (Step 12)
+- [ ] I started `claude` from my project folder, in the terminal with the loaded key (Step 13)
+- [ ] `/esspi-ai-dev:setup` shows that the credential is OK and that the repository and pull requests are readable (Step 13)
+- [ ] `/esspi-ai-dev:setup` reports `READY` or `READY with warnings`, and any setup pull request is merged (Steps 13 and 14)
+
+---
+
+## Troubleshooting
+
+| Problem | Likely cause | Solution |
+| --- | --- | --- |
+| `Permission denied (publickey)` | The public key is not a **personal** key on your Bitbucket account, is not loaded, or SSH offers another key | `ssh-add -l` must list the key. `ssh -vT git@ssh.bitbucket.org` shows which key is offered. Add it as a personal key (Step 4) and load it (Step 5). |
+| `ssh -T git@bitbucket.org` fails | Wrong SSH host | Use `ssh.bitbucket.org` (Step 6). |
+| `git push` fails but `git fetch` works | The key was added as a repository **Access key** (read-only) | Add it as a personal SSH key (Step 4). |
+| `Could not open a connection to your authentication agent` | No agent in this terminal | `eval "$(ssh-agent -s)"` then `ssh-add ~/.ssh/<key-name>` |
+| Works in your terminal, not inside Claude Code | Claude Code was started without your agent | Quit Claude Code. In the terminal where `ssh-add -l` lists your key, start `claude` again |
+| ESSPI says there is no Bitbucket credential | The file is missing, in the wrong place, or has no entry for this repository | Check the path (Step 9) and the key `bitbucket.org/<workspace>/<repo>`. Remember Windows and WSL have separate home folders |
+| ESSPI says it is `Refusing to use` the file | Others can read it | Step 10 |
+| ESSPI says the credential file is not valid | JSON mistake, or `version` missing, or a wrong `type` | Compare with the example in Step 9. `type` must be `user-api-token` (needs `email`) or `repository-access-token` |
+| Pull request status is `UNKNOWN`, or an "Unauthorized" / HTTP 401 message | Wrong email or token, expired or revoked token, missing scopes, or the email form is not accepted | Check the email is your Atlassian account email. Create a new token with the three scopes. If it still fails, use the [alternative entry in Step 9](#alternative-entry-only-if-the-recommended-entry-is-refused) |
+| `claude plugin marketplace update` fails | Claude Code cannot reach your SSH key or agent | Run `ssh -T git@ssh.bitbucket.org` in the same terminal. Fix the agent. More in [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md#marketplace-update-troubleshooting-the-esspi-marketplace-is-a-bitbucket-ssh-remote) |
+| Windows key or file not found in WSL | Windows and WSL do not share anything | Repeat the steps inside WSL |
+
+More: [SSH-SETUP.md](SSH-SETUP.md) (keys and agent), [README troubleshooting](../README.md#13-common-problems-and-solutions), and [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md) (alternative tokens, remote selection, Pipelines, request budget, full verification history).

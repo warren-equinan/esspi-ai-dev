@@ -1,4 +1,97 @@
-# ESSPI AI-Dev: architecture (as built; original text 0.1.0-beta.8, later sections per release; Beta.14 section at the end)
+# ESSPI AI-Dev: architecture
+
+> Technical reference for people who maintain or audit ESSPI. You do **not** need it to install or use ESSPI: start with the [README](../README.md).
+
+## Part 1. Overview: components, diagrams and design
+
+### How it works: AI where reasoning helps, deterministic code everywhere else
+
+ESSPI is a hybrid:
+
+- **AI agents** (Claude Code sub-agents) do the reasoning: analysing a requirement or ticket, technical planning, implementation and verification.
+- **Deterministic TypeScript** (the *Main Coordinator*, the `esspi` command and Claude Code hooks, with zero runtime dependencies) does everything that must be predictable: workflow state, authorization and approvals, scheduling and dependencies, the mailbox between workers, monitoring, Git and the hosting provider's API. These operations make **no model calls**.
+
+**Beta.14 extends Beta.13; it does not replace it.** Everything from Beta.13 (independent parallel teams, completion precheck and repair, dependency preparation, Live Monitor, GitHub and Bitbucket support) works exactly as before and needs none of the new parts. Collaborative tickets are an additional mode that you opt into per ticket with `/esspi-ai-dev:ticket`.
+
+> **Developer preview, not live-validated.** Beta.14 passed 892 of 892 offline and simulated tests (real engine and real Git with fake Claude sessions and fake providers), a strict plugin validation and TypeScript type checking, and its mechanisms were proven in earlier live feasibility experiments. **Production live validation of Automatic Ticket Delegation was intentionally deferred to manual developer testing** and has not been done by the maintainers: no complete collaborative ticket has been run with a live model. Use a disposable project first and follow [`BETA14-MANUAL-TESTING.md`](BETA14-MANUAL-TESTING.md). **Automatic Ticket Delegation supports Linux and WSL2 only**; independent-team mode is unchanged. See the [security model](SECURITY-MODEL.md).
+
+### Components
+
+| Component | Kind | Responsibility |
+| --- | --- | --- |
+| **Main Coordinator** | Deterministic TypeScript (`esspi` CLI + hooks) | Workflow state and schema migration, approvals and authorization, guardrails, delegation authority, dependency scheduling, worker scope enforcement, session management and launching, ticket mailbox and wake-up, parent-branch integration, monitoring, Git, previews, PRs, reports and metrics |
+| **Team Orchestrator** | AI (the Claude session of each team; the `team` skill) | Runs one team's workflow and calls the agents below. In ticket mode the same orchestrator, running as the **ticket lead** `T<n>` (the `ticket` skill), analyses the ticket and proposes the split; a worker session follows the `ticket-worker` procedure. It is not a new agent |
+| **Setup Agent** | AI | Discover the repository, stack and Blueprint readiness; propose and apply approved setup changes |
+| **Code Scout** (optional) | AI | Read-only exploration of existing code, patterns, reuse and conflicts |
+| **Planning Agent** | AI | Refine requirements, design the solution, write the specification and plan (for a ticket: the plan and the proposed split) |
+| **Development Agent** | AI | Implement the approved plan test-first; apply authorized revisions |
+| **Verification Agent** | AI | Independently test and review; never fixes code |
+| **Advanced Review Agent** (optional) | AI | Deeper review when risk justifies it |
+| **AI Blueprint** | External | Specification, build plan and the `/complete` lifecycle that ESSPI drives and validates; ESSPI never edits Blueprint's own files |
+| **VS Code companion extension** (optional) | JavaScript, one file | Opens the interactive terminals of a ticket's workers and restarts the ticket lead on your command. It decides nothing |
+| **Hosting providers** | Adapters | GitHub (through `gh`) and Bitbucket Cloud (REST API, your API token) |
+
+```mermaid
+flowchart TB
+    Dev([Developer]) -->|typed approvals, commands| CC[Claude Code sessions]
+    CC -->|hooks and esspi CLI| MC
+    subgraph MC [Main Coordinator: deterministic TypeScript, no model calls]
+      ST[State and schema migration]
+      AP[Approvals and authorization]
+      GD[Guardrails and caller authentication]
+      DL[Delegation authority and scope enforcement]
+      SC[Dependency scheduling and integration]
+      MB[Ticket mailbox and wake-up]
+      LM[Live Monitor, reports, metrics]
+      GP[Git, previews, PR monitoring]
+    end
+    CC --> TO[Team Orchestrator, or ticket lead T-n]
+    TO --> AG[Setup, Code Scout, Planning, Development, Verification, Advanced Review agents]
+    AG --> BP[AI Blueprint]
+    MC --> GH[(GitHub or Bitbucket Cloud)]
+    MC -.->|launch requests| EXT[VS Code extension, optional]
+    EXT -->|opens terminals| CC
+```
+
+**Two ways to work, in the same repository, at the same time.**
+
+- *Independent teams* (`/esspi-ai-dev:team N "task"`): you assign each task to a numbered team. Each team has its own branch, worktree, specification, approvals, Blueprint `/complete` and **its own PR**.
+- *Collaborative tickets* (`/esspi-ai-dev:ticket <file>`): one ticket becomes one parent (ticket) branch, one plan approval and one PR. When the work really splits, **workers** (ordinary numbered teams) develop and verify slices on their own worker branches and worktrees; the engine integrates them fast-forward-only into the ticket branch, the lead verifies the whole, and the **lead alone** runs Blueprint's `/complete` once and publishes one PR. A worker's `esspi ticket handoff` is an internal engine operation, **not** Blueprint's `/complete`, and workers never create pull requests.
+
+```mermaid
+flowchart TD
+    T[Ticket file] --> L[Ticket lead T-n: analysis by the Team Orchestrator]
+    L --> D{Split worth it?}
+    D -->|no: one worker| ONE[Ordinary single-team workflow, one plan, one PR]
+    D -->|yes| P[Plan + proposed delegation.json]
+    P --> V[Engine validates the proposal: ownership, dependencies, limits]
+    V --> A{ONE human plan approval, typed by you}
+    A -->|approved| ACT[esspi ticket activate: free team slots, worktrees, engine-signed delegations]
+    ACT --> W1[Worker team 2: own branch and worktree]
+    ACT --> W2[Worker team 3: own branch and worktree]
+    W1 -->|develop, verify, handoff| IN
+    W2 -->|develop, verify, handoff| IN
+    W1 <-->|ticket mailbox| W2
+    IN[Parent-branch integration: fast-forward only, in plan order] --> IV[Integrated verification and preview]
+    IV --> R{PR Creation Approval, typed by you}
+    R --> C[Blueprint /complete, once, by the lead]
+    C --> PR[One PR for the ticket; a human merges]
+```
+
+**Other parts of the design, in one place.**
+
+- **State management and schema migration.** State lives outside the repository in `~/.esspi-ai-dev/<repoId>/` (or `$ESSPI_STATE_HOME`). The Beta.13 state format stays unchanged until you start your first ticket; that moves the repository to schema 2 (ticket data), checked so that a session running an older plugin refuses to operate instead of corrupting it. Existing tasks, approvals and history are kept.
+- **Delegation authority.** A worker acts only under a `Delegation` that the engine **signs** from the plan you approved. It names the worker's owned paths, read-only paths and dependencies. It is **not** a human approval and can never stand in for one.
+- **Worker scope enforcement.** Guardrails refuse edits outside a worker's owned paths, the lead's editing of a worker's area while that worker runs, and git operations that would publish or rewrite refs. Integration re-checks scope from Git itself.
+- **Session management.** The engine knows which Claude sessions exist (a registry with process identity), prevents duplicate sessions for one worker, resumes a worker or the lead in place, and identifies a calling session at the engine boundary for sensitive operations.
+- **Human approval gates.** Plan Approval, Revision Approval, PR Creation Approval and the merge are yours. In Beta.14 the approvals hook records a decision only when it can show the message was typed in a real interactive Claude Code session (see the [security model](SECURITY-MODEL.md)).
+
+
+---
+
+## Part 2. Detailed architecture (as built)
+
+### ESSPI AI-Dev: architecture (as built; original text 0.1.0-beta.8, later sections per release; Beta.14 section at the end)
 
 ## Ownership
 - **Main Coordinator** = the `esspi` CLI (`engine/*.ts`) + hooks. Deterministic TypeScript, **no model calls**. One logical authority

@@ -12,7 +12,7 @@ claude plugin marketplace update esspi-marketplace
 claude plugin update esspi-ai-dev@esspi-marketplace
 claude plugin list                                      # must show esspi-ai-dev 0.1.0-beta.14
 ```
-Quit every running Claude Code session and start a new one (the update applies after a restart). Fresh install and troubleshooting: README "Installation", [`BITBUCKET-SETUP.md`](BITBUCKET-SETUP.md), [`GITHUB-SETUP.md`](GITHUB-SETUP.md).
+Quit every running Claude Code session and start a new one (the update applies after a restart). Fresh install and troubleshooting: the README ([section 5](../README.md#5-installing-esspi-ai-dev) and [section 12](../README.md#12-updating-esspi-ai-dev)), [`BITBUCKET-SETUP.md`](BITBUCKET-SETUP.md), [`GITHUB-SETUP.md`](GITHUB-SETUP.md).
 
 **VS Code companion extension** (needed only for automatic terminal launching; VS Code on Windows must use **Remote-WSL**, with the extension installed *in WSL*):
 ```bash
@@ -65,7 +65,7 @@ Pick tickets of the right size: a clearly two-slice ticket for the collaborative
 1. Start an independent team: `/esspi-ai-dev:team 1 "Fix the header"` (occupies slot 1).
 2. In another terminal start `/esspi-ai-dev:ticket ABC-101.md --max-teams 2`. The lead is `T1` (a separate identity from team 1) and its workers are allocated to the **free** numbered slots (2 and 3), never to team 1's.
 3. Expect: `/esspi-ai-dev:coordinator all status` shows team 1, lead T1 and workers team2, team3; team 1 finishes with its own `/complete` and PR while the ticket produces its own; neither affects the other's worktrees, branches or approvals. If fewer free slots exist than the split needs, `esspi ticket activate` refuses with `NO_FREE_SLOTS` and changes nothing.
-4. Optional: set `"maxActiveTeams": 3` in the developer-only `config.json` (see README "Configuration") to cap the teams working at once across independent and ticket work.
+4. Optional: set `"maxActiveTeams": 3` in the developer-only `config.json` (see [ADVANCED-CONFIGURATION.md](ADVANCED-CONFIGURATION.md)) to cap the teams working at once across independent and ticket work.
 
 ## 5. Mailbox, wake-up and messaging restrictions
 | Test | Do | Expected |
@@ -84,4 +84,4 @@ Pick tickets of the right size: a clearly two-slice ticket for the collaborative
 - **State folder problems:** `esspi doctor team2` and `esspi recover team2 --dry-run` (a worker is an ordinary numbered team to these commands).
 
 ## 7. What to report
-For each failure: the command or step, the exact message, `esspi ticket status T1`, `esspi mail status`, and the relevant lines of the Live Monitor. Do not paste tokens, passwords or private keys. Known limitations are in the README ("Beta.14 limitations") and the CHANGELOG.
+For each failure: the command or step, the exact message, `esspi ticket status T1`, `esspi mail status`, and the relevant lines of the Live Monitor. Do not paste tokens, passwords or private keys. Known limitations are in the [SECURITY-MODEL.md](SECURITY-MODEL.md) and the README ([section 14](../README.md#14-platform-compatibility-and-known-limitations)) and the CHANGELOG.
