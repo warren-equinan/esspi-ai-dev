@@ -5,6 +5,7 @@
 // It makes no model calls, creates/removes no worktrees, changes no branches, and never opens, reloads or
 // replaces a VS Code window unless you run `workspace open`. A multi-root workspace is not a security
 // boundary: the guard hook denies cross-team and original-checkout writes no matter what VS Code shows.
+import { isLeadId } from "./identity.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { copyFileSync } from "node:fs";
@@ -67,10 +68,12 @@ export interface Desired { entries: Entry[]; overflow: string[]; rejected: strin
 export function labelFor(task: Task): string {
   const t = task.title.replace(/^(develop|build|create|implement|add|fix|make)\s+(the\s+|a\s+|an\s+)?/i, "").trim() || task.title;
   const cap = t.charAt(0).toUpperCase() + t.slice(1);
-  return `Team ${task.team} — ${cap.length > 28 ? cap.slice(0, 27) + "…" : cap}`;
+  return `${isLeadId(task.team) ? "Ticket" : "Team"} ${task.team} — ${cap.length > 28 ? cap.slice(0, 27) + "…" : cap}`;
 }
 
-const byTeam = (a: Task, b: Task): number => Number(a.team) - Number(b.team) || a.createdAt.localeCompare(b.createdAt);
+/** Ticket leads first (T1, T2...), then development teams by number. Number("T1") is NaN, which would make every comparison false and the order arbitrary. */
+const teamOrder = (t: Task): number => (isLeadId(t.team) ? Number(t.team.slice(1)) - 1_000_000 : Number(t.team));
+const byTeam = (a: Task, b: Task): number => teamOrder(a) - teamOrder(b) || a.createdAt.localeCompare(b.createdAt);
 
 export function computeDesired(store: Store, meta: WsMeta): Desired {
   const cfg = store.config().workspaceManager;

@@ -5,12 +5,15 @@
 // `git commit -m "document git push"`. It is still a guardrail, NOT a security boundary: a script file, or an interpreter that assembles its
 // command at runtime, is invisible to command-text analysis. Real isolation needs OS-level confinement (see docs/SECURITY-REVIEW.md) and, for
 // publishing, GitHub's own protections. Nothing here should be described as complete isolation.
-import { existsSync } from "node:fs";
+import { isChild } from "./role.ts";
+import { isTranscriptFile, isTranscriptTree } from "./provenance.ts";
+import { existsSync, lstatSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { refusal } from "./guardmsg.ts";
 import { isInside, realish } from "./paths.ts";
 import type { RepoCtx } from "./paths.ts";
-import { credentialPaths, expandHome, globRoot, searchReaches, userClaudeSettings } from "./protect.ts";
+import { classifyRef, isLeadId, teamRefProblem } from "./identity.ts";
+import { credentialPaths, expandHome, globRoot, isStatePath, searchReaches, stateNamePattern, stateRootTargets, userClaudeSettings } from "./protect.ts";
 import type { State, Task } from "./types.ts";
 import { isTerminal } from "./workflow.ts";
 
@@ -63,17 +66,23 @@ export function parseShell(cmd: string, depth = 0): Seg[] {
 }
 
 // ---------------------------------------------------------------- tables -------------------------------------------------------------
-const GIT_GLOBAL_WITH_ARG = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"]);
-function gitSub(args: string[]): { sub: string; rest: string[] } | null {
+const GIT_GLOBAL_WITH_ARG = new Set(["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--attr-source"]);
+/** git config keys that can make git (or ESSPI's own git calls) run a program, redirect where it goes, or define a command: refused as `-c key=value` and as `git config key value`. */
+const DANGEROUS_GIT_KEY = /^(alias\.|core\.(hooksPath|sshCommand|editor|pager|fsmonitor|askPass|gitProxy|worktree|attributesFile|alternateRefsCommand)$|credential|url\.|include|remote\.|diff\.external$|diff\.[^.]+\.(command|textconv)$|gpg\.|filter\.|pager\.|sequence\.editor$|merge\.[^.]+\.(driver|name)$|protocol\.|http\.(proxy|sslCAInfo|extraHeader|cookieFile)$|uploadpack\.|receive\.|safe\.directory$)/i;
+function gitSub(args: string[]): { sub: string; rest: string[]; cfg: string[] } | null {
+  const cfg: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
+    if (a === "-c" || a === "--config-env") { const kv = args[i + 1] ?? ""; cfg.push(kv.split("=")[0]!); i++; continue; }
+    if (a.startsWith("--config-env=")) { cfg.push(a.slice(13).split("=")[0]!); continue; }
     if (GIT_GLOBAL_WITH_ARG.has(a)) { i++; continue; }
     if (a.startsWith("-")) continue;
-    return { sub: a, rest: args.slice(i + 1) };
+    return { sub: a, rest: args.slice(i + 1), cfg };
   }
   return null;
 }
 const nonFlags = (a: string[]): string[] => a.filter((x) => !x.startsWith("-"));
+const isSymlink = (p: string): boolean => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };
 
 const GH_WRITE: Record<string, string[] | "*"> = {
   pr: ["create", "merge", "edit", "close", "reopen", "ready", "review", "comment", "checkout", "lock", "unlock", "update-branch"],
@@ -84,6 +93,7 @@ const GH_WRITE: Record<string, string[] | "*"> = {
   repo: ["create", "delete", "edit", "rename", "archive", "unarchive", "fork", "sync", "deploy-key"], auth: ["login", "logout", "refresh", "token", "setup-git", "switch"],
 };
 const DYN_VERBS = new Set(["push", "merge", "send-pack", "receive-pack", "http-push", "publish"]);
+const ESSPI_DYN_VERBS = new Set(["ticket", "integrate", "handoff", "launch-spec", "launch-report", "lead-launch", "sync-child", "verify-record", "complete-begin", "complete-record", "advance", "cancel", "stop", "resume", "approve", "activate"]);
 
 const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = {
   "verify-record": { roles: ["verification", "advanced-review"], why: "Verification results must come from the independent Verification Agent." },
@@ -116,7 +126,7 @@ const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = 
   credentials: { roles: [null], why: "Credential checks are run by the developer's orchestrator session, never by sub-agents." },
 };
 /** Verbs that act on ONE team's task: a task-bound session may only target its own team. */
-const TEAM_BOUND = new Set(["plan-submit", "verify-record", "revisions-submit", "report-prepare", "complete-begin", "complete-precheck", "complete-repair", "deps-check", "deps-prepare", "complete-status", "complete-record", "complete-fail", "advance", "publish", "conflict-propose", "sync-complete", "request-changes", "stop", "resume", "cancel"]);
+export const TEAM_BOUND = new Set(["plan-submit", "verify-record", "revisions-submit", "report-prepare", "complete-begin", "complete-precheck", "complete-repair", "deps-check", "deps-prepare", "complete-status", "complete-record", "complete-fail", "advance", "publish", "conflict-propose", "sync-complete", "request-changes", "stop", "resume", "cancel"]);
 
 /** Environment variables an agent must not set: they redirect ESSPI's state, git's repository/index/config, or credential lookup. */
 const PROTECTED_ENV = /^(ESSPI_[A-Z_]+|HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|PATH|GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_OBJECT_DIRECTORY|GIT_CONFIG[A-Z_]*|GIT_SSH(_COMMAND)?|GH_CONFIG_DIR|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|NODE_OPTIONS|BASH_ENV|ENV)$/;
@@ -157,14 +167,14 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
   const bound = c.session;
   const own = (p: string): boolean => Boolean(bound && isInside(p, bound.worktree));
   const protectedTargets = (): string[] => {
-    const t = [c.ctx.stateDir, ...credentialPaths(c.extraProtected), join(c.ctx.commonDir, "hooks"), join(c.ctx.commonDir, "config")];
+    const t = [c.ctx.stateDir, ...stateRootTargets(c.ctx), ...credentialPaths(c.extraProtected), join(c.ctx.commonDir, "hooks"), join(c.ctx.commonDir, "config"), ...(bound ? [join(c.ctx.commonDir, "refs"), join(c.ctx.commonDir, "packed-refs")] : [])];
     if (bound) t.push(...userClaudeSettings());                                          // a team session never edits the developer's own Claude Code settings
     if (bound) for (const x of Object.values(c.state.tasks)) { if (x.id !== bound.id && !isTerminal(x.state)) t.push(x.worktree, x.runDir); }
     return t.map((x) => realish(x));
   };
   const targets = protectedTargets();
   const shown = (w: string): string => w.replace(/\/\/[^/@\s]+@/g, "//").replace(/(token|secret|password|key)=\S+/gi, "$1=…").slice(0, 60);   // the offending word, shortened and without anything credential-like
-  const label = (t: string): string => (t === realish(c.ctx.stateDir) || t.startsWith(realish(c.ctx.stateDir)) ? "ESSPI's private state" : credentialPaths(c.extraProtected).map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "a credential store or ESSPI's monitor configuration" : userClaudeSettings().map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "the developer's Claude Code settings" : t.endsWith("hooks") || t.endsWith("config") ? "the repository's git hooks/config" : "another team's files");
+  const label = (t: string): string => (isStatePath(t, c.ctx) ? "ESSPI's private state" : credentialPaths(c.extraProtected).map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "a credential store or ESSPI's monitor configuration" : userClaudeSettings().map((x) => realish(x)).some((x) => isInside(t, x) || t === x) ? "the developer's Claude Code settings" : t.endsWith("hooks") || t.endsWith("config") ? "the repository's git hooks/config" : t.endsWith("refs") || t.endsWith("packed-refs") ? "the repository's branch and tag references" : "another team's files");
 
   // esspi paths must stand alone: its output names the private state folder.
   const esspiPaths = segs.some((s) => s.words.some((w, i) => basename(w) === "esspi" && s.words[i + 1] === "paths"));
@@ -180,11 +190,23 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
     const first = words.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) && !["export", "env", "command", "sudo", "time", "nohup", "exec", "xargs", "nice", "setsid", "stdbuf", "timeout", "doas"].includes(w));
     // a command name built from a variable, followed by a publishing verb, e.g.  g=git; $g push
     if (first >= 0 && /^[$`]/.test(words[first]!) && words.slice(first + 1).some((w) => DYN_VERBS.has(w))) return "A command name assembled from a variable followed by a publishing verb is not allowed. Publishing is done only by 'esspi publish'.";
-    if (words.includes("eval") && words.some((w) => /\b(git|gh)\b/.test(w))) return "eval of git/gh commands is not allowed.";
+    if (bound && first >= 0 && /^[$`]/.test(words[first]!) && !/^\$\{?SHELL\}?$/.test(words[first]!) && words.slice(first + 1).some((w) => ESSPI_DYN_VERBS.has(w))) return "A command name assembled from a variable followed by an ESSPI ticket or lifecycle verb is not allowed: run 'esspi ...' by its name.";
+    if (words.includes("eval") && words.some((w) => /\b(git|gh|esspi)\b/.test(w))) return "eval of git/gh/esspi commands is not allowed.";
+    if (bound) {
+      const base = words.map((w) => basename(w));
+      const shI = base.findIndex((w, i) => (SHELLS.has(w) || /^\$\{?SHELL\}?$/.test(words[i]!)) && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!));
+      if (shI >= 0) {
+        const after = words.slice(shI + 1); const hasC = after.some((w) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w));
+        const operand = after.some((w, k) => !w.startsWith("-") && w !== "<" && w !== ">" && after[k - 1] !== "<" && after[k - 1] !== ">");   // a word that only follows a redirect is the redirect's target, not a script to run
+        if (!hasC && (!operand || after.includes("-s"))) return "A shell that reads its commands from a pipe, a here-document or a here-string is not allowed in a task session: its commands cannot be checked. Run the commands directly.";
+      }
+      if (base.includes("env") && words.some((w) => w === "-S" || w === "--split-string" || /^-S./.test(w))) return "env -S (a command line split at run time) is not allowed in a task session.";
+      if (base.includes("xargs") && base.some((w) => ["git", "gh", "esspi", "sh", "bash", "zsh", "dash", "ksh"].includes(w) || w.startsWith("git-"))) return "xargs with git, gh, esspi or a shell is not allowed in a task session: its arguments cannot be checked.";
+    }
     { const r = credentialEnvVerdict(words, seg.dynamic); if (r) return r; }
 
     // wrapped shells: analyse the payload as its own command line
-    const shIdx = words.findIndex((w) => SHELLS.has(basename(w)));
+    const shIdx = words.findIndex((w) => SHELLS.has(basename(w)) || /^\$\{?SHELL\}?$/.test(w));
     if (shIdx >= 0 && depth < 4) {
       const ci = words.findIndex((w, i) => i > shIdx && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w));
       if (ci >= 0 && words[ci + 1] !== undefined) { const inner = analyzeShell(words[ci + 1]!, { ...c, cwd: sim }, depth + 1); if (inner) return inner; }
@@ -197,6 +219,8 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
         const code = words[ci + 1]!; const squash = code.toLowerCase().replace(/[^a-z0-9]/g, "");
         const bad = SQUASH_DENY.find((p) => squash.includes(p));
         if (bad) return "Inline code that reaches for publishing, credentials or ESSPI's private state is not allowed.";
+        // the state root's own path (it differs when ESSPI_STATE_HOME is set) written out in the code, in any spelling that survives the same squashing
+        if (stateRootTargets(c.ctx).some((r) => squash.includes(r.toLowerCase().replace(/[^a-z0-9]/g, "")))) return "Inline code that reaches for publishing, credentials or ESSPI's private state is not allowed.";
         if (bound && !c.writable && !c.planning && INLINE_WRITE.some((r) => r.test(code))) return refusal({ blocked: "inline code that writes files", rule: "files are written only in DEVELOPING and REVISING (and in your run folder)", state: bound.state, team: bound.team });
       }
     }
@@ -205,10 +229,13 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
       const tool = basename(words[i]!).replace(/\.exe$/, "");
       const args = words.slice(i + 1);
       if (tool === "git") { const r = gitVerdict(args, c, bound, own, sim); if (r) return r; }
+      else if (/^git-[a-z][a-z-]*$/.test(tool)) { const r = gitVerdict([tool.slice(4), ...args], c, bound, own, sim); if (r) return r; }       // /usr/lib/git-core/git-push and friends
+      else if (bound && tool === "claude" && args.some((a) => /^(-p|--print)$/.test(a))) return "Starting a nested Claude Code session in print mode is not allowed in a task session.";
       else if (tool === "gh") { const r = ghVerdict(args); if (r) return r; }
       else if (HTTP_CLIENTS.has(tool)) { const r = netVerdict(tool, args, words); if (r) return r; }
       else if (BB_CLI_TOOLS.has(tool)) { const r = bbCliVerdict(tool, args); if (r) return r; }
       else if (tool === "esspi") { const r = esspiVerdict(args, c, bound); if (r) return r; }
+      if (/(?:^|\/)hooks\/(?:approvals|guard|monitor|session-start|ticket-mail|ticket-wake)\.mjs$/.test(words[i]!)) return refusal({ blocked: "a command that runs one of ESSPI's hook scripts", rule: "hooks are run by Claude Code, never by an agent", why: "a hook script run by hand would take whatever the shell feeds it as if the developer or Claude Code had sent it (an approval, a session start)", instead: "operate ESSPI through the 'esspi' command", noApprovalCommand: true });
       if (/(?:^|\/)engine\/(?:cli|coordinator|approval|state|workflow|guard|hooks|httpworker|httpsync|httpallow|credentials|ratebudget|bitbucket|provider|hosting)\.ts$|esspi-ai-dev\/engine\b/.test(words[i]!) || /CLAUDE_PLUGIN_ROOT/.test(words[i]!)) return refusal({ blocked: "a command that names one of ESSPI's engine files (running, importing or reading it in the shell)", rule: "ESSPI is operated only through the 'esspi' command", why: "running or importing an engine file would skip the checks that command makes, and the shell cannot tell a read from a run", instead: "use the Read tool to read a file, or the 'esspi' command to operate ESSPI", noApprovalCommand: true });
     }
 
@@ -221,9 +248,12 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
     for (let k = 0; k < words.length; k++) {
       let w = words[k]!;
       if (expression.has(k)) continue;                                                         // a sed/awk script or grep pattern, not a path
-      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || w.startsWith("-") && !w.includes("=")) continue;
+      // (An assignment's VALUE is judged as a path like any other word: `D=<state root>; cat $D/x` would otherwise hide the path in a variable that a later segment expands.)
+      if (w.startsWith("-") && !w.includes("=")) continue;
       const eq = w.indexOf("="); if (w.startsWith("-") && eq > 0) w = w.slice(eq + 1); else if (eq > 0 && !w.startsWith("/")) w = w.slice(eq + 1);
-      if (!w || w.includes("://") || (!/[\/~.]/.test(w) && !w.startsWith("$"))) continue;
+      // A bare word (no slash, tilde or dot) is normally not a path. It is one when it names a SYMLINK in the working directory: `cat link` would otherwise read whatever the link points at.
+      const bareLink = Boolean(w) && !/[\/~.$]/.test(w) && !w.includes("://") && isSymlink(resolve(sim, w));
+      if (!w || w.includes("://") || (!/[\/~.]/.test(w) && !w.startsWith("$") && !bareLink)) continue;
       const exp = expandHome(w.replace(/\$\{?ESSPI_STATE_HOME\}?/g, process.env.ESSPI_STATE_HOME ?? "\0").replace(/\$\{?PWD\}?/g, sim));
       if (exp.includes("$") || exp.includes("`")) continue;                                    // unresolvable: handled by the dynamic-path rule below
       const isGlob = /[*?[\]{}]/.test(exp);
@@ -231,6 +261,8 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
       if (isGlob) { const g = globRoot(exp, sim); root = realish(g.root); rec = g.recursive || recursive; depthN = g.depth; }
       else root = realish(isAbsolute(exp) ? exp : resolve(sim, exp));
       if (own(root)) continue;
+      // Claude Code's session transcripts are what a developer's typed decision is checked against (provenance.ts): not written by anything a task runs, and not read through the shell.
+      if (isTranscriptFile(root) || (/\.jsonl\b/.test(w) && isTranscriptTree(root)) || ((WRITE_COMMANDS.has(cmdName) || words.some((x) => /^>>?$/.test(x))) && isTranscriptTree(root))) return refusal({ blocked: `this command (the word "${shown(words[k]!)}" points into Claude Code's session transcripts)`, rule: "transcripts are Claude Code's own record and the proof of what the developer typed", state: bound?.state, team: bound?.team, why: "a changed transcript could make a message the developer never typed look typed by them", instead: "use the Read tool for a diagnostic read; never write a transcript", noApprovalCommand: true });
       for (const t of targets) {
         if (isInside(root, t)) return refusal({ blocked: `this command (the word "${shown(words[k]!)}" points into ${label(t)})`, rule: "a session may use only its own worktree and run folder", state: bound?.state, team: bound?.team, why: `${label(t)} belongs to ESSPI, to another team or to the developer`, instead: "work with paths inside your own worktree", noApprovalCommand: true });
         // the path is a folder ABOVE a protected one: harmless for cd/ls/pwd, but not for anything that walks or copies it
@@ -238,7 +270,7 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
       }
     }
     // a path assembled at runtime that names a protected store
-    if (seg.dynamic && /(\.esspi-ai-dev|approval\.key|state\.json|\/keys\/|hosts\.yml|\.git-credentials|\.ssh\b|\.aws\b|\.config\/gh)/.test(words.join(" "))) return "A command that builds a path to ESSPI's state or a credential store is not allowed.";
+    if (seg.dynamic && (stateNamePattern().test(words.join(" ")) || /(approval\.key|state\.json|\/keys\/|hosts\.yml|\.git-credentials|\.ssh\b|\.aws\b|\.config\/gh)/.test(words.join(" ")))) return "A command that builds a path to ESSPI's state or a credential store is not allowed.";
 
     // pre-approval writes (task-bound sessions only)
     if (bound && !c.writable) {
@@ -264,8 +296,14 @@ function gitVerdict(args: string[], c: ShellCtx, bound: Task | null, own: (p: st
   void own; void sim;
   const g = gitSub(args);
   if (!g) return null;
-  const { sub, rest } = g;
+  const { sub, rest, cfg } = g;
   const all = args;
+  const badKey = cfg.find((k) => DANGEROUS_GIT_KEY.test(k));
+  if (badKey) return `git -c ${badKey}=... is not allowed: it could define a command or redirect git (aliases, hooks, helpers, remotes and credentials are the developer's own).`;
+  if (bound && ["update-ref", "symbolic-ref", "commit-tree", "pack-refs", "reflog", "gc", "prune", "fsck", "notes"].includes(sub) && !(sub === "reflog" && ["show", "exists"].includes(nonFlags(rest)[0] ?? "show"))) return refusal({ blocked: `git ${sub}`, rule: "branches and refs move only through ESSPI's own steps", state: bound.state, team: bound.team, why: "writing a ref directly would put commits where the engine's scope and lock checks never see them", instead: "commit in your own worktree; the lead integrates with 'esspi ticket integrate'", noApprovalCommand: true });
+  if (bound && sub === "tag" && nonFlags(rest).length > 0 && !rest.some((a) => /^(-l|--list|--contains|--points-at|--merged|--no-merged)$/.test(a))) return "Creating or deleting tags is not allowed in a task session (a tag named like the target branch could shadow it).";
+  if (bound && sub === "fetch" && nonFlags(rest).slice(1).some((a) => a.includes(":"))) return "git fetch into a local ref is not allowed in a task session (it could move a branch the engine judges).";
+  if (bound && sub === "branch" && rest.some((a) => /^-[a-zA-Z]*[fFu]|^--(force|set-upstream-to)(=|$)/.test(a))) return "Moving or re-pointing a branch is not allowed in a task session.";
   if (/[$`]/.test(sub)) return "A git subcommand assembled from a variable or substitution is not allowed (it could be a push or other forbidden operation).";
   if (["push", "send-pack", "receive-pack", "http-push"].includes(sub)) return "Pushing is done only by 'esspi publish', after PR Creation Approval.";
   if (sub === "remote" && ["add", "set-url", "remove", "rm", "rename", "set-head", "set-branches"].includes(nonFlags(rest)[0] ?? "")) return refusal({ blocked: "changing a Git remote", rule: "remotes are the developer's own configuration", state: bound?.state, team: bound?.team, why: "ESSPI pins the repository identity of every task, and a changed remote would silently change where work is published", instead: "leave remotes as they are; repository changes go through 'esspi setup-check' by the developer", noApprovalCommand: true });
@@ -283,7 +321,7 @@ function gitVerdict(args: string[], c: ShellCtx, bound: Task | null, own: (p: st
   if (sub === "update-index" && rest.some((a) => /--add|--cacheinfo|--force-remove|--assume-unchanged|--skip-worktree/.test(a))) return "Editing the git index directly is not allowed.";
   if (sub === "config") {
     const key = nonFlags(rest)[0] ?? "";
-    if (/alias\./i.test(key) || rest.includes("--global") || rest.includes("--system") || /^(core\.(hooksPath|sshCommand|editor|pager)|credential\.|url\.|include|remote\.)/i.test(key)) {
+    if (/alias\./i.test(key) || rest.includes("--global") || rest.includes("--system") || DANGEROUS_GIT_KEY.test(key)) {
       if (nonFlags(rest).length >= 2 || rest.includes("--unset") || rest.includes("--add") || rest.includes("--replace-all")) return refusal({ blocked: "changing git configuration", rule: "aliases, hooks, credentials, remotes and global settings are the developer's own", state: bound?.state, team: bound?.team, why: "a changed git configuration could redirect or bypass ESSPI's checks", instead: "reading the configuration is fine", noApprovalCommand: true });
     }
   }
@@ -304,6 +342,7 @@ function ghVerdict(args: string[]): string | null {
     const method = /(?:-X|--method)[ =]*([A-Za-z]+)/i.exec(flags)?.[1]?.toUpperCase();
     const fields = args.some((a) => /^(-f|-F|--field|--raw-field|--input)(=|$)/.test(a) || /^-[fF]/.test(a));
     if (gql && /mutation/i.test(flags)) return "GitHub GraphQL mutations are not allowed from agents.";
+    if (gql && args.some((a) => /^--input(=|$)/.test(a) || /=@/.test(a) || /^@/.test(a))) return "gh api graphql with a query read from a file or stdin is not allowed from agents (its text cannot be checked for a mutation).";
     if (method && method !== "GET" && method !== "HEAD") return "Mutating GitHub API calls are not allowed from agents.";
     if (fields && !gql && method !== "GET") return "gh api with request fields sends a POST; mutating GitHub API calls are not allowed from agents.";
     return null;
@@ -366,22 +405,84 @@ function credentialEnvVerdict(words: string[], dynamic: boolean): string | null 
   return null;
 }
 
+/**
+ * `esspi ticket ...`. Only the orchestrator session runs them (never a sub-agent), and each acts only for the identity it runs as: a worker hands off and syncs ITSELF, a lead
+ * activates and integrates ITS OWN ticket, an independent team does neither. (The engine re-checks parentage from state; this is the guardrail in front of it.)
+ */
+function ticketVerdict(words: string[], c: ShellCtx, bound: Task | null): string | null {
+  const sub = words[0] ?? "";
+  if (sub === "status") return null;
+  // The launcher's two fixed commands are run by the VS Code extension (a program, not a Claude session). No session, bound or not, has a reason to run them, and a forged request must
+  // never be completed from inside one.
+  if (sub === "launch-spec" || sub === "launch-report") return `'esspi ticket ${sub}' is run only by ESSPI's VS Code launcher, never from a Claude Code session.`;
+  // The lead's own restart is the DEVELOPER's decision (it ends nothing, but it opens a session in their name): run in a terminal of their own or by the VS Code command, never by a Claude session.
+  if (sub === "lead-launch") return `'esspi ticket lead-launch' is run by the developer in a terminal of their own (or by the VS Code command 'ESSPI: Restart ticket lead'), never from a Claude Code session. Tell the developer to close this session (/exit) and run it.`;
+  if (sub === "launch" || sub === "resume") {
+    if (c.role !== null) return `'esspi ticket ${sub}' is not available to ${c.role}.`;
+    if (bound && !isLeadId(bound.team)) return `'esspi ticket ${sub}' belongs to the ticket lead or to the developer; this session is ${isChild(bound) ? "a ticket worker" : `team ${bound.team}`}. A worker never starts sessions.`;
+    return bound ? teamRefProblem(`ticket ${sub}`, words.slice(1, 2), { team: bound.team, id: bound.id }) : null;
+  }
+  if (sub === "lead-command") {                                                                                    // prints the command that restarts the LEAD's conversation with the messaging policy
+    if (c.role !== null) return `'esspi ticket ${sub}' is not available to ${c.role}.`;
+    if (bound && !isLeadId(bound.team)) return `'esspi ticket ${sub}' belongs to the ticket lead or to the developer; this session is ${isChild(bound) ? "a ticket worker" : `team ${bound.team}`}.`;
+    return bound ? teamRefProblem(`ticket ${sub}`, words.slice(1, 2), { team: bound.team, id: bound.id }) : null;
+  }
+  if (!["start", "activate", "handoff", "integrate", "sync-child"].includes(sub)) return `'esspi ticket ${sub}' is not a ticket command (start, activate, handoff, integrate, sync-child, lead-command, lead-launch, launch, resume, status).`;
+  if (c.role !== null) return `'esspi ticket ${sub}' is not available to ${c.role}. Ticket operations are run by the orchestrator session only.`;
+  const lead = bound !== null && isLeadId(bound.team), worker = bound !== null && isChild(bound);
+  if (sub === "start") return bound ? "A ticket is started from the developer's main checkout, not from inside a team's or a ticket's worktree." : null;
+  if (sub === "activate" || sub === "integrate") {
+    if (bound && !lead) return `'esspi ticket ${sub}' belongs to the ticket lead (T<number>); this session is ${worker ? "a ticket worker" : `team ${bound.team}`}.`;
+    return bound ? teamRefProblem(`ticket ${sub}`, words.slice(1, 2), { team: bound.team, id: bound.id }) : null;     // integrate's second word names one of the lead's own workers; the engine verifies parentage
+  }
+  if (!worker) return `'esspi ticket ${sub}' is run by a ticket worker from its own worktree${bound ? `; this session is team ${bound.team}${lead ? " (the ticket lead)" : ", an independent team"}` : ""}.`;
+  return teamRefProblem(`ticket ${sub}`, words.slice(1), { team: bound!.team, id: bound!.id });
+}
+
+/**
+ * `esspi mail`: only a ticket member, from its own worktree, and only to a team reference (the engine checks the recipient is in the SAME ticket). There is no way to name the sender:
+ * it is whoever's worktree the command runs in, so flags that look like one are refused rather than ignored.
+ */
+function mailVerdict(words: string[], raw: string[], c: ShellCtx, bound: Task | null): string | null {
+  const sub = words[0] ?? "status";
+  if (!["send", "inbox", "ack", "status"].includes(sub)) return `'esspi mail ${sub}' is not a mailbox command (send, inbox, ack, status).`;
+  if (sub === "status") return null;
+  if (c.role !== null) return `'esspi mail ${sub}' is not available to ${c.role}. The team's own session sends and reads its mail.`;
+  if (!bound || !(isChild(bound) || isLeadId(bound.team))) return bound ? `Team ${bound.team} is an independent team: it has no ticket mailbox.` : `'esspi mail ${sub}' is run by a ticket member from inside its own worktree.`;
+  if (raw.some((a) => /^--(from|sender|as|team|ticket|to)(=|$)/i.test(a))) return "A message's sender is the member whose worktree runs the command; it cannot be named. Give the recipient as the first word after 'send'.";
+  if (sub === "send") {
+    const r = classifyRef(words[1] ?? "");
+    if (r.kind !== "dev" && r.kind !== "lead" && r.kind !== "task") return "Name the recipient as team<N>, T<n> (the ticket lead) or a task id.";
+  }
+  return null;
+}
+
 function esspiVerdict(args: string[], c: ShellCtx, bound: Task | null): string | null {
   const verb = nonFlags(args)[0];
   if (!verb) return null;
   if (/[$`]/.test(verb)) return "An esspi verb assembled from a variable or substitution is not allowed.";
+  if (verb === "ticket") return ticketVerdict(nonFlags(args).slice(1), c, bound);
+  if (verb === "mail") return mailVerdict(nonFlags(args).slice(1), args, c, bound);
   const rule = CLI_RULES[verb];
   if (rule && !rule.roles.includes(c.role)) return `'esspi ${verb}' is not available to ${c.role ?? "this session"}. ${rule.why}`;
+  if ((verb === "report" || verb === "metrics") && bound) {
+    // A ticket's report and metrics (plans, every worker's scope findings, mail counts) belong to its lead and to the developer; a worker or an independent team reads neither.
+    const r = classifyRef(nonFlags(args)[1] ?? "");
+    if (r.kind === "lead" && !(isLeadId(bound.team) && r.id === bound.team)) return refusal({ blocked: `the ${verb} of ticket lead ${r.id}`, rule: "a ticket's report and metrics are read by its own lead and by the developer", state: bound.state, team: bound.team, why: `this session is ${isChild(bound) ? "a ticket worker" : `team ${bound.team}`}`, instead: isChild(bound) ? `use 'esspi report team${bound.team}' for your own task, and 'esspi ticket status' for the ticket` : `run 'esspi ${verb} team${bound.team}'`, noApprovalCommand: true });
+  }
   if (verb === "report" && args.includes("--final") && bound) {
     // The final report's CONTENT (evidence, findings, what the approval does) is the task's own: a team session may read only its own, by team number or by its own task id.
     const ref = nonFlags(args)[1] ?? "";
-    const m = /^(?:team)?(\d+)$/i.exec(ref);
-    if (m ? m[1] !== bound.team : ref !== bound.id) return refusal({ blocked: `reading ${ref ? `'${ref}'` : "a final report"}`, rule: "a team may read only its own final report", state: bound.state, team: bound.team, why: `this session belongs to team ${bound.team}`, instead: `run 'esspi report team${bound.team} --final'`, noApprovalCommand: true });
+    const r = classifyRef(ref);
+    const mine = r.kind === "dev" ? r.team === bound.team : r.kind === "lead" ? r.id === bound.team : r.kind === "task" ? r.id === bound.id : false;
+    if (!mine) return refusal({ blocked: `reading ${ref ? `'${ref}'` : "a final report"}`, rule: "a team may read only its own final report", state: bound.state, team: bound.team, why: `this session belongs to team ${bound.team}`, instead: `run 'esspi report team${bound.team} --final'`, noApprovalCommand: true });
   }
   if (TEAM_BOUND.has(verb)) {
-    const m = /^(?:team)?(\d+)$/.exec(nonFlags(args)[1] ?? "");
     if (!bound) return `'esspi ${verb}' must run from inside the task worktree of the team it acts on.`;
-    if (m && m[1] !== bound.team) return `This session belongs to team ${bound.team}; it may not act on team ${m[1]}.`;
+    // Every identity-like word is judged (see identity.ts): another team's number or task id, "Team2", a ticket-lead id and a word that merely looks like an identity are all refused,
+    // where the guard used to look at the first word only and let anything it did not recognise through.
+    const why = teamRefProblem(verb, nonFlags(args).slice(1), { team: bound.team, id: bound.id });
+    if (why) return why;
   }
   return null;
 }

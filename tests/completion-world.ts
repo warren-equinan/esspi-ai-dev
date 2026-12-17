@@ -166,6 +166,12 @@ export const esspiCli = (cwd: string, args: string[]): Promise<{ code: number | 
   let out = "", err = ""; p.stdout.on("data", (d) => (out += d)); p.stderr.on("data", (d) => (err += d));
   p.on("close", (code) => res({ code, out, err }));
 });
+/** The same real command, run as the Claude Code session of the ticket member whose worktree is `sessionCwd` ("-": no session). See cli-as.mjs. */
+export const esspiCliAs = (sessionCwd: string, cwd: string, args: string[]): Promise<{ code: number | null; out: string; err: string }> => new Promise((res) => {
+  const p = spawn(process.execPath, [join(import.meta.dirname, "cli-as.mjs"), sessionCwd, ...args], { cwd, env: { ...process.env } });
+  let out = "", err = ""; p.stdout.on("data", (d) => (out += d)); p.stderr.on("data", (d) => (err += d));
+  p.on("close", (code) => res({ code, out, err }));
+});
 /** A real Blueprint project always has its generated current-feature.md stub on the default branch; every team's spec edits THAT file and /complete resets it. */
 export function withStub(h: H): H { mkdirSync(join(h.f.work, "blueprint", "context"), { recursive: true }); writeFileSync(specFile(h.f.work), STUB); sh(h.f.work, "add", "-A"); sh(h.f.work, "commit", "-q", "-m", "blueprint stub"); sh(h.f.work, "push", "-q", "origin", "main"); return h; }
 export function worldOf(kind: "github" | "bitbucket"): H {

@@ -1,4 +1,6 @@
-# Using ESSPI AI-Dev with Bitbucket Cloud (Beta.12)
+# Using ESSPI AI-Dev with Bitbucket Cloud (supported since Beta.12; current in Beta.14)
+
+Companion guides: [`GITHUB-SETUP.md`](GITHUB-SETUP.md) (GitHub) and [`SSH-SETUP.md`](SSH-SETUP.md) (SSH keys and the agent, Linux, WSL, macOS and Windows). Run every command yourself, in your own terminal; ESSPI's AI sessions never handle your keys or tokens.
 
 ESSPI supports **GitHub** and **Bitbucket Cloud**. It is the same plugin, the same `/esspi-ai-dev:setup` command and the same workflow, approval gates, monitoring, task history and automatic conflict resolution. The provider is detected from the repository's **selected remote** (see "Which remote ESSPI uses" below; `origin` unless you choose another). **Bitbucket Data Center / Server is recognised and refused with a clear message** (its API is different and was not verified); it is not implemented.
 
@@ -19,6 +21,40 @@ The two are independent: SSH is only for `git fetch` and `git push`; every pull 
 - Bitbucket Cloud's SSH host is `ssh.bitbucket.org` (the older `bitbucket.org` SSH host no longer accepts connections). Use `git@ssh.bitbucket.org:<workspace>/<repo>.git`; ESSPI treats it as `bitbucket.org`.
 - A repository **Access key** is read-only. To push, add the key as a **personal SSH key** (Personal settings, SSH keys) or use HTTPS with a credential helper. Remove a key you created only for testing, and only if no other repository uses it.
 - ESSPI fetches every 15 seconds, so a passphrase-protected key needs a running `ssh-agent` in the terminal you start Claude Code from (`eval "$(ssh-agent -s)"; ssh-add <key>`). The agent is not inherited by other terminals.
+
+## 0. Fresh Git (SSH) setup for Bitbucket Cloud
+
+Run these in **your own terminal** (Linux and WSL: Bash; native Windows: PowerShell, which ESSPI does not validate as a platform). The shared SSH details (keys, agent, several keys, troubleshooting, Windows) are in [`SSH-SETUP.md`](SSH-SETUP.md); this section is the Bitbucket-specific path.
+
+1. **Reuse or create a key** ([`SSH-SETUP.md`](SSH-SETUP.md) A1 and A2). Your key belongs to your Bitbucket **account**; which repositories you can reach is decided by your workspace and repository permissions.
+2. **Load it into an agent** and start Claude Code from that same terminal (A3).
+3. **Add the public key to your account**: Bitbucket, *Personal settings*, *SSH keys*, *Add key*; paste the single `.pub` line (copy it as in A4). Use a **personal** SSH key, not a repository *Access key*: an access key is read-only, so pushes would fail. Never share the private key.
+4. **Test:**
+   ```bash
+   ssh -T git@ssh.bitbucket.org
+   ```
+   Atlassian's documentation says the answer looks like `authenticated via ssh key. You can use git to connect to Bitbucket. Shell access is disabled`. Atlassian's current instructions and this project's live test both use the host **`ssh.bitbucket.org`**, with the remote form `git@ssh.bitbucket.org:<workspace>/<repo>.git`. ESSPI also recognises the older `git@bitbucket.org:...` form and treats both as `bitbucket.org`. To see which key is offered: `ssh -vT git@ssh.bitbucket.org`.
+5. **Check repository access** and point the remote at SSH (ESSPI never edits remotes; you do):
+   ```bash
+   git ls-remote git@ssh.bitbucket.org:<workspace>/<repo>.git HEAD
+   git remote -v
+   git remote set-url origin git@ssh.bitbucket.org:<workspace>/<repo>.git
+   git fetch origin
+   ```
+6. **Clone with SSH** (a new copy): `git clone git@ssh.bitbucket.org:<workspace>/<repo>.git`.
+7. **Pin the key to Bitbucket** when you have several keys (`~/.ssh/config`, [`SSH-SETUP.md`](SSH-SETUP.md) A5):
+   ```text
+   Host ssh.bitbucket.org bitbucket.org
+     User git
+     IdentityFile ~/.ssh/<key-name>
+     IdentitiesOnly yes
+     AddKeysToAgent yes
+   ```
+8. **Safe write test** (only in a throwaway or test repository): push a new scratch branch and delete it again. Never test on a protected branch.
+
+**Existing credentials.** If `ssh -T git@ssh.bitbucket.org` already authenticates and `git ls-remote` lists the repository, SSH is done; do not create another key.
+
+**SSH and the API token are separate.** An SSH key lets `git` fetch and push; it does **not** authenticate ESSPI's pull-request, CI-status and comment requests. Those use the Bitbucket API token of the next section. An API token does not give Git access either. ESSPI needs both.
 
 ## 1. Create a token (least privilege)
 Bitbucket's *pull request write* permission can also merge at the API level, so give ESSPI a token that is limited to **one repository** wherever you can.
@@ -111,7 +147,34 @@ claude plugin update esspi-ai-dev@esspi-marketplace
 ```
 The HTTPS form `https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git` also works; a private repository then needs a credential helper. A developer who installed from GitHub first runs `claude plugin marketplace remove esspi-marketplace`, because both sources share the marketplace name. Claude Code uses your own Git credentials for a private marketplace. Whether its background auto-update works for a private Bitbucket marketplace is **not confirmed**, so update manually with the two commands above until verified.
 
-**Verified:** SSH install (by the maintainer); HTTPS install, marketplace update and plugin update in an isolated Claude configuration; the full test suite and strict validation on a clean Bitbucket clone. **Not yet observed:** an actual upgrade to a newer version over Bitbucket (the first one will be after Beta.12).
+**Verified:** SSH install (by the maintainer); HTTPS install, marketplace update and plugin update in an isolated Claude configuration; the full test suite and strict validation on a clean Bitbucket clone. **Not yet observed by this project:** an end-to-end upgrade across several versions over Bitbucket from a different developer's machine.
+
+### Marketplace update troubleshooting (the ESSPI marketplace is a Bitbucket SSH remote)
+Symptom: `claude plugin marketplace update esspi-marketplace` fails ("could not read from remote repository", "Permission denied (publickey)", or it appears to do nothing) although the release exists. The cause is almost always that Claude Code's `git` process cannot reach your SSH key or agent. Work through these in **your own terminal**, from the terminal you start Claude Code in:
+
+1. **Identify the configured source** (nothing is changed by this):
+   ```bash
+   claude plugin marketplace list
+   ```
+   The entry `esspi-marketplace` shows its source, for example `Git (git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git)`. A marketplace added from GitHub shows `GitHub (warren-equinan/esspi-ai-dev)`. **Pushing a release to GitHub does not update a marketplace that is configured to use Bitbucket (and the reverse).** ESSPI never changes your marketplace source silently; to switch, you run `claude plugin marketplace remove esspi-marketplace` and add the other source yourself (both use the same name).
+2. **Check SSH from your terminal:** `ssh -T git@ssh.bitbucket.org`. If it fails, fix the key or agent first ([`SSH-SETUP.md`](SSH-SETUP.md) section C: `ssh-add -l` must list your key in this terminal).
+3. **Verify the repository and the release exist** at the remote Claude Code uses, without cloning:
+   ```bash
+   git ls-remote --tags git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git "v0.1.0-beta.14"
+   git ls-remote git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git HEAD
+   ```
+   The tag must be listed, and its commit must be the one the release notes name. If the tag is missing here but present on GitHub, the Bitbucket copy has not been updated yet (the maintainer pushes both by hand).
+4. **Refresh and update:**
+   ```bash
+   claude plugin marketplace update esspi-marketplace
+   claude plugin update esspi-ai-dev@esspi-marketplace
+   claude plugin list
+   ```
+   `claude plugin list` shows the installed version; it should read `0.1.0-beta.14`. Claude Code applies the update after a **restart**: quit every running Claude Code session (close any active team's session at a safe checkpoint first) and start it again.
+5. **Still failing?** Run `git ls-remote <source URL> HEAD` in the same terminal: if that fails, the problem is SSH, not Claude Code or ESSPI. If it works in your terminal but not from Claude Code, Claude Code was started without your agent: quit it, load the key (`ssh-add <key>`) and start `claude` from that terminal. As a last resort, the HTTPS source (`https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git`, with a credential helper) is an alternative you configure yourself.
+
+### Updating from Beta.13 to Beta.14
+Update as above. State (`~/.esspi-ai-dev/`) is kept and Beta.13 tasks, approvals and history continue to work; ticket data (schema 2) is created only when you start your first ticket. See the README, "Updating from Beta.13". Roll back by installing the `v0.1.0-beta.13` tag: a repository that already contains an active ticket cannot be operated by a Beta.13 plugin (it refuses with a clear message), so finish or cancel tickets first.
 
 ## Verification status of Beta.12 on Bitbucket Cloud
 Details and the dated record are in `docs/BITBUCKET-LIVE-TEST.md` (results section). Read this before relying on a feature.

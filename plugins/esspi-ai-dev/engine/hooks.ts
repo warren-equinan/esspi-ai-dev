@@ -7,34 +7,64 @@ import { recordAuthorization, recordTaskPreviewAuth, ttlMinutes } from "./author
 import { describePending } from "./coordinator.ts";
 import { resolveRepo } from "./paths.ts";
 import { markHook } from "./conflictlease.ts";
+import { registerSession } from "./sessions.ts";
 import { Store } from "./state.ts";
 import { tick } from "./monitor.ts";
 import { ensureWatcher } from "./watcher.ts";
 import { formatNotes, markDelivered, notify, unseenFor } from "./notify.ts";
 import { isInside } from "./paths.ts";
 import { isTerminal } from "./workflow.ts";
+import { consumePrompt, verifyPrompt, type Evidence, type PromptInput } from "./provenance.ts";
+import type { Platform } from "./platform.ts";
 import { jobLine } from "./conflictjob.ts";
 import type { ApprovalType, Decision } from "./types.ts";
 import { existsSync } from "node:fs";
 
-const RE = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(\d+)\s+(approve|revise|reject)\s+(plan|revisions|pr|conflicts)\b(.*)$/i;
+const RE = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(T\d+|\d+)\s+(approve|revise|reject)\s+(plan|revisions|pr|conflicts)\b(.*)$/i;
 
 export interface PromptHookResult { additionalContext?: string }
 
-const AUTH_PREVIEW = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(\d+)\s+preview(?!\s+(?:status|stop|logs)\b)\b(.*)$/i;
-const AUTH_REPAIR = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(\d+)\s+repair\s+completion\b/i;
+const AUTH_PREVIEW = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(T\d+|\d+)\s+preview(?!\s+(?:status|stop|logs)\b)\b(.*)$/i;
+const AUTH_REPAIR = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+(?:team\s*)?(T\d+|\d+)\s+repair\s+completion\b/i;
 const AUTH_WORKSPACE = /^\s*\/?(?:esspi-ai-dev:)?coordinator\s+workspace\s+(open|enable|disable)\b(.*)$/i;
 const AUTH_MONITOR = /^\s*\/esspi-ai-dev:monitor\s+(enable|disable)\b/i;          // the slash command only: ordinary text such as "monitor disable logging" must never record a request
 const AUTH_SETUP = /^\s*\/?(?:esspi-ai-dev:)?setup\b(.*)$/i;
 const flagsOf = (rest: string): string[] => [...new Set((rest.match(/--[a-z-]+/gi) ?? []).map((f) => f.toLowerCase()))];
 
-export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: string; agent_type?: string }): PromptHookResult {
+/** Does this first line ask to record a decision or a request (everything that needs the developer's own typed message)? */
+export function isDecisionLine(first: string): boolean {
+  return [RE, AUTH_PREVIEW, AUTH_REPAIR, AUTH_WORKSPACE, AUTH_MONITOR, AUTH_SETUP].some((r) => r.test(first));
+}
+
+/**
+ * THE ENTRY OF THE UserPromptSubmit HOOK (hooks/approvals.mjs). A message that would record a decision or a request is first proven to be one the developer typed in a real
+ * Claude Code session (provenance.ts), and is used up before anything is decided; every other message passes through unchanged. `handlePrompt` below is the recording step
+ * and takes whatever it is given: it is never the entry point of a hook (tests that exercise the decisions themselves call it directly; a test pins which one the hook script uses).
+ */
+export function handleVerifiedPrompt(input: PromptInput, o: { platform?: Platform; waitMs?: number } = {}): PromptHookResult {
+  if (input.agent_id || input.agent_type) return {};
+  const first = (input.prompt ?? "").split("\n")[0] ?? "";
+  if (!isDecisionLine(first)) return handlePrompt(input);
+  let store: Store;
+  try { store = new Store(resolveRepo(input.cwd ?? process.cwd())); } catch { return { additionalContext: "[esspi] Nothing was recorded: this directory is not a git repository." }; }
+  const v = verifyPrompt(store, input, o);
+  if (!v.ok) {
+    try { store.event("prompt-refused", { why: v.why.slice(0, 200) }); } catch { /* the log is best effort */ }
+    return { additionalContext: `[esspi] NOTHING WAS RECORDED: ESSPI could not prove that you typed this message in a Claude Code session (${v.why}). If you did type it, send it again; if you did not, it was refused on purpose. Do not proceed as if it were approved.` };
+  }
+  let fresh = false;
+  try { fresh = consumePrompt(store, v.evidence, "used"); } catch (e) { return { additionalContext: `[esspi] NOTHING WAS RECORDED (failing closed): ${(e as Error).message}` }; }
+  if (!fresh) { try { store.event("prompt-replay-refused", { session: v.evidence.session.slice(0, 8), prompt: v.evidence.prompt.slice(0, 8) }); } catch { /* best effort */ } return {}; }   // already handled once (a second copy of the hook, or a replay): nothing to say, nothing to record
+  return handlePrompt(input, v.evidence);
+}
+
+export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: string; agent_type?: string }, via?: Evidence): PromptHookResult {
   if (input.agent_id || input.agent_type) return {};                                   // never from inside a sub-agent; only the developer's own message counts
   const first = (input.prompt ?? "").split("\n")[0] ?? "";
   const typed = ((): { action: "preview" | "workspace" | "setup-apply" | "statusline" | "complete-repair"; scope: string; flags: string[] } | null => {
     let a: RegExpExecArray | null;
-    if ((a = AUTH_PREVIEW.exec(first))) return { action: "preview", scope: a[1]!, flags: flagsOf(a[2] ?? "") };
-    if ((a = AUTH_REPAIR.exec(first))) return { action: "complete-repair", scope: a[1]!, flags: [] };
+    if ((a = AUTH_PREVIEW.exec(first))) return { action: "preview", scope: a[1]!.toUpperCase(), flags: flagsOf(a[2] ?? "") };
+    if ((a = AUTH_REPAIR.exec(first))) return { action: "complete-repair", scope: a[1]!.toUpperCase(), flags: [] };
     if ((a = AUTH_WORKSPACE.exec(first))) return { action: "workspace", scope: a[1]!.toLowerCase(), flags: [] };
     if ((a = AUTH_MONITOR.exec(first))) return { action: "statusline", scope: a[1]!.toLowerCase(), flags: [] };
     if ((a = AUTH_SETUP.exec(first))) {
@@ -46,7 +76,7 @@ export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: 
   if (typed) {
     try {
       const store = new Store(resolveRepo(input.cwd ?? process.cwd()));
-      recordAuthorization(store, typed);
+      recordAuthorization(store, { ...typed, ...(via ? { via: { session: via.session, prompt: via.prompt } } : {}) });
       return { additionalContext: `[esspi] YOUR REQUEST IS RECORDED (typed by you, verified by the hook): ${typed.action} ${typed.scope === "*" ? "" : typed.scope} ${typed.flags.join(" ")}. It is valid for ${ttlMinutes(typed.action)} minutes and for ONE use, and covers only what you typed. Carry it out now; do not ask again.` };
     } catch (e) {
       return { additionalContext: `[esspi] Your request was NOT recorded (failing closed): ${(e as Error).message}` };
@@ -54,7 +84,8 @@ export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: 
   }
   const m = RE.exec(first);
   if (!m) return ambient(input.cwd ?? process.cwd());
-  const [, team, decision, type, restRaw] = m as unknown as [string, string, string, string, string];
+  const [, teamRaw, decision, type, restRaw] = m as unknown as [string, string, string, string, string];
+  const team = /^t/i.test(teamRaw) ? teamRaw.toUpperCase() : teamRaw;                  // a ticket lead is T<n>; a development team is a number
   let store: Store;
   try {
     store = new Store(resolveRepo(input.cwd ?? process.cwd()));
@@ -72,7 +103,7 @@ export function handlePrompt(input: { prompt?: string; cwd?: string; agent_id?: 
   try {
     const r = recordDecision(store, {
       team, type: type.toLowerCase() as ApprovalType, decision: decision.toLowerCase() as Decision,
-      feedback: feedback || undefined, expectHash,
+      feedback: feedback || undefined, expectHash, ...(via ? { via: { session: via.session, prompt: via.prompt } } : {}),
     });
     let next = "";
     if (r.ok && type.toLowerCase() === "plan" && decision.toLowerCase() === "approve") {
@@ -106,7 +137,7 @@ function jobHint(task: import("./types.ts").Task): string {
 }
 
 /** SessionStart: lazily reconcile with the Git host and tell the session what is waiting. */
-export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
+export function handleSessionStart(input: { cwd?: string; session_id?: string }): PromptHookResult {
   if (process.env.ESSPI_JOB_TOKEN) {
     try { markHook(new Store(resolveRepo(input.cwd ?? process.cwd())).ctx.stateDir, process.env.ESSPI_JOB_TOKEN, "session"); } catch { /* no repository: nothing to prove */ }
     return {};
@@ -117,6 +148,10 @@ export function handleSessionStart(input: { cwd?: string }): PromptHookResult {
   } catch {
     return {};
   }
+  // Tell this repository that THIS session runs an engine that understands collaborative state (sessions.ts). Before everything else, and even when no state exists yet: a
+  // session that does not register is, by design, treated as possibly older. Best effort: it never blocks the session and never reads or writes the task state.
+  // Only in a repository ESSPI is already used in (its state folder exists): a project that never used ESSPI is not touched by merely opening Claude Code in it.
+  try { if (existsSync(store.ctx.stateDir)) registerSession(store, { sessionId: typeof input.session_id === "string" ? input.session_id : undefined }); } catch { /* an unsupported platform or an unwritable state home: nothing to register */ }
   if (!existsSync(store.stateFile)) return {};
   const lines: string[] = [];
   try {

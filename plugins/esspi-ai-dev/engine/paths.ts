@@ -18,6 +18,19 @@ export function stateHome(): string {
   return process.env.ESSPI_STATE_HOME ? resolve(process.env.ESSPI_STATE_HOME) : join(homedir(), ".esspi-ai-dev");
 }
 
+/**
+ * ESSPI's state root holds approval keys, ticket records, the mailbox and launch requests, and the guard protects it as a whole. That only works if it is
+ * a separate place. A state root that CONTAINS the repository (the guard could not protect it without locking the agent out of its own checkout), EQUALS it,
+ * or sits INSIDE it (state, keys and mail would be one `git add -A` from being committed, and inside a worktree the guard's own-worktree exemption would
+ * leave it open) is refused outright, in every command and in the guard, rather than guarded less. Resolved paths are compared, so a symlink cannot hide it.
+ */
+export function assertSafeStateHome(repoRoot: string): void {
+  const root = realish(stateHome()); const repo = realish(repoRoot);
+  if (root === repo || isInside(repo, root) || isInside(root, repo)) {
+    throw new EsspiError("BAD_STATE_HOME", `ESSPI's state folder (${root}) overlaps the repository (${repo}). It must be a separate folder that neither contains nor sits inside the repository, because it holds approval keys, ticket records and the mailbox. Unset ESSPI_STATE_HOME to use ~/.esspi-ai-dev, or point it at a folder outside the repository. Nothing was changed.`);
+  }
+}
+
 export function resolveRepo(cwd: string): RepoCtx {
   let r = run("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 15_000 });
   for (let i = 1; i <= 3 && r.timedOut; i++) r = run("git", ["-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeoutMs: 15_000 * (i + 1) });   // a busy machine is not "not a repository"
@@ -27,6 +40,7 @@ export function resolveRepo(cwd: string): RepoCtx {
   if (basename(commonDir) !== ".git") throw new EsspiError("UNSUPPORTED_REPO", "Bare or non-standard git layouts are not supported.");
   const repoRoot = dirname(commonDir);
   const repoId = sha256(commonDir).slice(0, 12);
+  assertSafeStateHome(repoRoot);
   return {
     repoRoot,
     commonDir,

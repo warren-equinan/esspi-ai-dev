@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { currentIdentity } from "./capability.ts";
 import { sleepSync } from "./fsx.ts";
 import { procInfo } from "./preview.ts";
 import type { Store } from "./state.ts";
@@ -78,7 +79,7 @@ export function runWatcher(store: Store): number {
   const claimed = store.mutate((s) => {
     const w = s.monitor.watcher;
     if (w && !w.stoppedAt && w.pid !== process.pid && procInfo(w.pid).alive && Date.now() - Date.parse(w.heartbeatAt) < Math.max(w.intervalSeconds * 3, 120) * 1000) return false;   // another watcher is healthy
-    s.monitor.watcher = { pid: process.pid, pidStart: me.start, startedAt: now(), heartbeatAt: now(), intervalSeconds: Math.round(every / 1000) };
+    s.monitor.watcher = { pid: process.pid, pidStart: me.start, startedAt: now(), heartbeatAt: now(), intervalSeconds: Math.round(every / 1000), engine: currentIdentity() };
     return true;
   });
   if (!claimed) return 0;

@@ -20,9 +20,8 @@ function esspiSession() {
     const t = JSON.parse(run("status", "all", "--json", "--no-refresh").stdout).find((x) => x.team === n);
     writeFileSync(join(t.runDir, "plan.md"), `# Plan: ${title}\nWrite the feature test-first.\nAcceptance: file exists.`);
     run("plan-submit", `team${n}`, join(t.runDir, "plan.md"), "--files", `f${n}.txt`);
-  } else if ((m = /^\/esspi-ai-dev:coordinator team(\d+) approve (\w+)$/.exec(prompt))) {
-    const [, n, type] = m;
-    spawnSync(process.execPath, [join(plug, "hooks", "approvals.mjs")], { input: JSON.stringify({ prompt, cwd }), encoding: "utf8", env: process.env });
+  } else if ((m = /^The developer has just approved the (\w+) for team (\d+) /.exec(prompt))) {
+    const [, type, n] = m;                                    // the harness recorded the approval itself; a model never records one
     if (type !== "plan") return;
     const t = JSON.parse(run("status", "all", "--json", "--no-refresh").stdout).find((x) => x.team === n);
     writeFileSync(join(t.worktree, "feature.txt"), "built\n");

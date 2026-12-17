@@ -1,7 +1,7 @@
 // File-system primitives: atomic writes and a lease-based cross-process lock.
 // The lock works for any number of terminals/sessions on the same machine, with no server.
 import {
-  closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync, appendFileSync,
+  closeSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync, appendFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
 import { hostname } from "node:os";
@@ -134,6 +134,12 @@ export function withLock<T>(file: string, fn: () => T, opts: LockOptions = {}): 
     if (body !== null && isStale(file, body, leaseMs)) {
       try {
         renameSync(file, `${file}.stale.${token}`);
+        // Phase 9: the lock that was just moved aside must be the stale one that was judged. Another process may have recovered it first and created a fresh lock under the same name in the
+        // meantime; moving THAT aside would let two processes run in the critical section. If what was moved is not what was judged, put it back (when the name is still free) instead of deleting it.
+        const moved = readLock(`${file}.stale.${token}`);
+        if (moved !== null && moved !== "unreadable" && body !== "unreadable" && moved.token !== body.token) {
+          try { linkSync(`${file}.stale.${token}`, file); } catch { /* a newer lock already took the name: that owner's lease is not ours to judge */ }
+        }
         rmSync(`${file}.stale.${token}`, { force: true });
       } catch {
         /* another process recovered it first; just retry */

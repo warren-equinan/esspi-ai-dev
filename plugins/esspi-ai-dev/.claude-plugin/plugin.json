@@ -1,8 +1,8 @@
 {
   "name": "esspi-ai-dev",
   "displayName": "ESSPI AI-Dev",
-  "version": "0.1.0-beta.13",
-  "description": "Lightweight coordination of parallel AI dev teams on AI Blueprint: per-task worktrees, mandatory plan / PR-creation / merge gates, independent verification, GitHub and Bitbucket Cloud PR monitoring and safe branch sync.",
+  "version": "0.1.0-beta.14",
+  "description": "Coordination of parallel AI dev teams on AI Blueprint, independent or as one collaborative ticket: per-task worktrees, mandatory plan / PR-creation gates, automatic ticket delegation (Linux and WSL), independent verification, GitHub and Bitbucket Cloud PR monitoring and safe branch sync.",
   "author": {
     "name": "ESSPI"
   },
@@ -12,7 +12,9 @@
     "approvals",
     "github",
     "bitbucket",
-    "orchestration"
+    "orchestration",
+    "tickets",
+    "delegation"
   ],
   "homepage": "https://github.com/warren-equinan/esspi-ai-dev",
   "repository": "https://github.com/warren-equinan/esspi-ai-dev"

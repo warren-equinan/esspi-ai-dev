@@ -4,10 +4,31 @@
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { isInside, stateHome } from "./paths.ts";
+import type { RepoCtx } from "./paths.ts";
 import { credentialsPath } from "./credentials.ts";
 
 /** Files of the live monitor that Claude Code (or the developer) executes or trusts: no agent may read or change them (a changed script or `chain` command would run every 2 seconds, outside any hook). */
 export const monitorFiles = (): string[] => ["statusline.json", "statusline.mjs", "monitor-index.json"].map((f) => join(stateHome(), f));
+/**
+ * ESSPI's machine-wide state root (default ~/.esspi-ai-dev, or ESSPI_STATE_HOME) is private as a WHOLE: every repository's state folder, the launch
+ * inbox, ticket records, the mailbox, keys and the monitor files. Until Beta.14 only the current repository's own state folder was protected, so
+ * a task session could read or change a sibling repository's state, or any shared file placed directly under the root (the ticket launch inbox
+ * lives there). Agents never need a path here: the `esspi` command reads and writes it as its own process.
+ *
+ * There is no exception. A state folder that overlaps the repository is not "protected less": resolveRepo refuses it (BAD_STATE_HOME) before anything
+ * runs, and the guard fails closed on it (see paths.ts). The ctx parameter is kept so callers need not change.
+ */
+export function stateRootTargets(_ctx?: Pick<RepoCtx, "repoRoot" | "stateDir">): string[] {
+  return [stateHome()];
+}
+/** Is `target` anywhere in ESSPI's private state (the whole root, see above)? Symlinks and `..` are resolved on both sides. */
+export const isStatePath = (target: string, ctx?: Pick<RepoCtx, "repoRoot" | "stateDir">): boolean => stateRootTargets(ctx).some((t) => isInside(target, t));
+/** A pattern that finds the state root in text that builds a path at run time: the default folder name, or the full path of an ESSPI_STATE_HOME override. */
+export function stateNamePattern(): RegExp {
+  const full = stateHome().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:\\.esspi-ai-dev|${full})`);
+}
+
 /** The developer's own Claude Code settings files (user level). Task-bound agent sessions never have a reason to touch them; the developer's own sessions may. */
 export function userClaudeSettings(): string[] {
   const d = process.env.CLAUDE_CONFIG_DIR ? resolve(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), ".claude");

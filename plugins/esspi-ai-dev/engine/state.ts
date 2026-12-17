@@ -5,6 +5,11 @@ import { appendLine, readJson, withLock, writeJson, ensureDir } from "./fsx.ts";
 import type { RepoCtx } from "./paths.ts";
 import { DEFAULT_CONFIG, type Config, type State, type Task } from "./types.ts";
 import { EsspiError, now, redact } from "./util.ts";
+import { reconcileIn } from "./delegate.ts";
+import { normalizeMailbox, normalizeMaxActiveTeams, normalizeTicket } from "./ticketconfig.ts";
+
+/** Schemas this engine reads. 1 is the Beta.12/13 layout; 2 marks a state that holds ticket data (see compat.ts). Beta.13 reads only 1, so it refuses a ticket-bearing state instead of rewriting it. */
+export const SUPPORTED_SCHEMAS: ReadonlyArray<number> = [1, 2];
 
 export const emptyState = (): State => ({
   schema: 1, rev: 0, repo: null, teams: {}, tasks: {}, approvals: [],
@@ -30,7 +35,7 @@ export class Store {
   /** Lock-free read: writes are atomic renames, so a reader always sees a complete document. */
   read(): State {
     const s = readJson<State>(this.stateFile, emptyState());
-    if (s.schema !== 1) throw new EsspiError("CORRUPT_STATE", `Unsupported state schema ${String((s as { schema: unknown }).schema)}.`);
+    if (!SUPPORTED_SCHEMAS.includes(s.schema)) throw new EsspiError("CORRUPT_STATE", `Unsupported state schema ${String((s as { schema: unknown }).schema)}.`);
     return s;
   }
 
@@ -39,6 +44,8 @@ export class Store {
     return withLock(this.lockFile, () => {
       const s = this.read();
       const result = fn(s);
+      // Collaborative state: no write can leave a delegation standing whose parent plan, approval or task has changed (the worker is paused, the record ended).
+      if (s.schema === 2 && s.delegations?.some((d) => d.status === "active")) reconcileIn(this, s);
       s.rev += 1;
       writeJson(this.stateFile, s);
       if (commitHook) { try { commitHook(this, s); } catch { /* an observer must never affect the workflow */ } }
@@ -49,7 +56,9 @@ export class Store {
   config(): Config {
     const c = readJson<Partial<Config> & { sandbox?: unknown }>(this.configFile, {});
     delete c.sandbox;                                                                 // legacy Beta.1 key: ESSPI no longer manages a sandbox; ignored
-    return { ...DEFAULT_CONFIG, ...c, workspaceManager: { ...DEFAULT_CONFIG.workspaceManager, ...(c.workspaceManager ?? {}) }, minorChange: { ...DEFAULT_CONFIG.minorChange, ...(c.minorChange ?? {}) }, history: { ...DEFAULT_CONFIG.history, ...(c.history ?? {}) }, conflicts: { ...DEFAULT_CONFIG.conflicts, ...(c.conflicts ?? {}), headless: { ...DEFAULT_CONFIG.conflicts.headless, ...(c.conflicts?.headless ?? {}) } } };
+    const maxActiveTeams = normalizeMaxActiveTeams((c as { maxActiveTeams?: unknown }).maxActiveTeams);
+    delete (c as { maxActiveTeams?: unknown }).maxActiveTeams;                       // re-added below only when it is a valid number: a bad value means "no ceiling", never "a ceiling of nonsense"
+    return { ...DEFAULT_CONFIG, ...c, ticket: normalizeTicket((c as { ticket?: unknown }).ticket), mailbox: normalizeMailbox((c as { mailbox?: unknown }).mailbox), ...(maxActiveTeams === undefined ? {} : { maxActiveTeams }), workspaceManager: { ...DEFAULT_CONFIG.workspaceManager, ...(c.workspaceManager ?? {}) }, minorChange: { ...DEFAULT_CONFIG.minorChange, ...(c.minorChange ?? {}) }, history: { ...DEFAULT_CONFIG.history, ...(c.history ?? {}) }, conflicts: { ...DEFAULT_CONFIG.conflicts, ...(c.conflicts ?? {}), headless: { ...DEFAULT_CONFIG.conflicts.headless, ...(c.conflicts?.headless ?? {}) } } };
   }
 
   event(kind: string, data: Record<string, unknown> = {}): void {

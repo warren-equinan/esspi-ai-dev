@@ -1,5 +1,6 @@
 // The `esspi` command: thin dispatcher over the coordinator. Deterministic; no model calls.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { authorizeCli } from "./callerauth.ts";
 import { dirname, join } from "node:path";
 import { isInside, realish } from "./paths.ts";
 import {
@@ -10,12 +11,19 @@ import {
 import { beginCompletion, completeFail, completePrecheck, completionStatusText, LEASE_MINUTES, recordCompletion } from "./completion.ts";
 import { completeRepair } from "./repair.ts";
 import { depsCheck, depsPrepare } from "./deps.ts";
+import { activateTicket, handoffChild, integrateChild, leadCommand, messagingLines, startTicket, syncChild, ticketStatusText } from "./ticket.ts";
+import { pluginRootOf } from "./capability.ts";
+import { messagingRestriction } from "./messaging.ts";
+import { launchLead, launchTicket, issueSpec, reportLaunch } from "./launch.ts";
+import { ackMail, inboxText, mailStatusText, sendMail } from "./mailbox.ts";
 import { ensureWatcher, monitorStatus, runWatcher, stopWatcher } from "./watcher.ts";
 import { formatNotes, markDelivered, unseenFor } from "./notify.ts";
 import { EsspiError, redact, shortHash } from "./util.ts";
 import { tick } from "./monitor.ts";
 import { disable as wsDisable, enable as wsEnable, openText, setHidden, statusText as wsStatus, syncText } from "./workspace.ts";
 import { computeMetrics, formatMetrics } from "./metrics.ts";
+import { computeTicketMetrics, formatTicketMetrics, ticketLeads } from "./ticketmetrics.ts";
+import { ticketReportText } from "./ticketreport.ts";
 import { consumeAuthorization } from "./authorize.ts";
 import { PERMISSIONS_NOTES, recommendedPermissions } from "./permissions.ts";
 import { executableWarnings } from "./integrity.ts";
@@ -46,7 +54,8 @@ function flag(args: string[], name: string): string | undefined {
   args.splice(i, v && !v.startsWith("--") ? 2 : 1);
   return v && !v.startsWith("--") ? v : "true";
 }
-const has = (args: string[], name: string): boolean => flag(args, name) !== undefined;
+/** A switch: removes ONLY the switch itself and never the word after it (the shell guard reads that word as a positional argument, and the two must agree on what the command is). */
+const has = (args: string[], name: string): boolean => { const i = args.indexOf(name); if (i < 0) return false; args.splice(i, 1); return true; };
 
 function table(rows: string[][]): string {
   const w = rows[0]!.map((_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length)));
@@ -152,7 +161,7 @@ export function assertStatePresent(store: Store): void {
   throw new EsspiError("STATE_MISSING", `ESSPI's state for this repository is missing or hidden, but team worktrees exist (${names.join(", ")}). Most likely the state folder was deleted or moved, or 'esspi' is running inside a restricted environment that hides it (for example, your own Claude Code sandbox: exclude 'esspi *' there) (${store.ctx.stateDir}). Refusing to continue: working from an empty state could create duplicate teams or lose approvals.`);
 }
 
-const STATE_FREE_VERBS = new Set(["help", "setup-check", "setup-landing", "setup-prepare", "setup-finish", "setup-exception", "setup-cleanup", "statusline", "paths", "credentials", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
+const STATE_FREE_VERBS = new Set(["help", "workflow-text", "setup-check", "setup-landing", "setup-prepare", "setup-finish", "setup-exception", "setup-cleanup", "statusline", "paths", "credentials", "permissions", "sandbox-check", "sandbox"]);   // the last two only print the "removed" message
 
 export function main(argv: string[]): number {
   const args = [...argv];
@@ -175,11 +184,12 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | pending | logs <teamN|task id> | report <teamN|task id> [--final] | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-precheck, complete-repair (--plan | --resume), deps-check, deps-prepare,complete-status, complete-record, complete-fail, advance,feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | ticket <start|activate|handoff|integrate|sync-child|launch|resume|status> | workflow-text <team|ticket|ticket-worker> | mail <send|inbox|ack|status> | pending | logs <teamN|task id> | report <teamN|task id> [--final] | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-precheck, complete-repair (--plan | --resume), deps-check, deps-prepare,complete-status, complete-record, complete-fail, advance,feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
     if (!STATE_FREE_VERBS.has(verb)) assertStatePresent(store);
+    if (!STATE_FREE_VERBS.has(verb)) authorizeCli(store, verb, args);                  // the engine judges its own caller (Phase 9): the shell guard is the first line, never the only one
     const hostNoun = (): string => { try { return nounFor(store.read().repo?.provider); } catch { return "the Git host"; } };
 
     switch (verb) {
@@ -262,14 +272,81 @@ export function main(argv: string[]): number {
         ].filter(Boolean).join("\n"));
         return 0;
       }
+      case "ticket": {
+        // Collaborative tickets (Beta.14). A worker's "hand-off" below is an internal operation: it never runs Blueprint's /complete (only the ticket lead does, once).
+        const sub = args.shift() ?? "status";
+        if (sub === "start") {
+          const remote = flag(args, "--remote"); const target = flag(args, "--target"); const id = flag(args, "--id"); const title = flag(args, "--title"); const mt = flag(args, "--max-teams");
+          const r = startTicket(store, { file: args[0] ?? "", id, title, remote, target, ...(mt !== undefined ? { maxTeams: /^\d+$/.test(mt) ? Number(mt) : NaN } : {}) }); ensureWatcher(store);
+          print(json ? JSON.stringify({ lead: r.lead.team, task: r.lead.id, ticket: r.ticketId, upgraded: r.upgraded }, null, 2) : [`Ticket ${r.ticketId}: lead ${r.lead.team} claimed task ${r.lead.id}`, `Branch:   ${r.lead.branch}`, `Worktree: ${r.lead.worktree}`, `Ticket text (copied, read-only reference): ${r.lead.ticket?.ticketFile}`, `Workers: at most ${Math.min(store.config().ticket.maxTeams, r.lead.ticket?.maxTeams ?? store.config().ticket.maxTeams)} (one worker is not a delegation: the lead does the work itself, as an ordinary team would)`, r.upgraded ? "Collaborative state (schema 2) was activated; your independent teams are unchanged." : "", r.registered, r.messaging.level === "unverified" ? `Native messaging: THIS session is not restricted (${r.messaging.why}). Planning is unaffected, but workers are not started until it is. Before activating, restart this same conversation with the policy (nothing else changes; close this session yourself with /exit first):\n  esspi ticket lead-launch ${r.lead.team}    [VS Code opens the terminal; --manual prints the one command]\n(or deny SendMessage and ListAgents once in your Claude Code settings).` : `Native messaging: this session is restricted (${r.messaging.level}).`, "", "The lead analyses the ticket and writes a plan and delegation.json in its run folder. After YOU approve that plan: esspi ticket activate " + r.lead.team].filter(Boolean).join("\n"));
+          return 0;
+        }
+        if (sub === "activate") { const r = activateTicket(store, args[0] ?? ""); ensureWatcher(store); print(json ? JSON.stringify(r, null, 2) : [`Ticket ${r.lead}: ${r.reissued ? "authority re-issued" : "workers created"} for split ${shortHash(r.proposalHash)}`, ...r.children.map((c) => `  [${c.key}] team ${c.team} ${c.state} — ${c.branch}`), ...r.launches.map((l) => `  team ${l.team}: ${l.skipped ? `NOT launched (${l.skipped})` : `launch requested (${l.requestId}); the ESSPI VS Code launcher opens the session. No launcher? esspi ticket launch ${r.lead} team${l.team} --manual`}`), `${messagingLines(store, store.activeTask(store.read(), r.lead), messagingRestriction(store.ctx.repoRoot)).join("\n")}`].join("\n")); return 0; }
+        if (sub === "handoff") { const r = handoffChild(store, args[0] ?? ""); print(`Team ${r.team} handed off ${r.commits} commit(s) (${r.changed.length} file(s)) at ${shortHash(r.head)}. The ticket lead integrates it; Blueprint's /complete is NOT run by workers.`); return 0; }
+        if (sub === "integrate") { const r = integrateChild(store, args[0] ?? "", args[1] ?? ""); print(`Team ${r.team} integrated into the ticket branch (${shortHash(r.parentBefore)} -> ${shortHash(r.parentAfter)})${r.already ? " [already in Git; recorded]" : ""}.${r.started.length ? ` Started: ${r.started.length} waiting worker(s).` : ""}`); return 0; }
+        if (sub === "sync-child") { const r = syncChild(store, args[0] ?? ""); print(r.merged ? `Team ${r.team} brought up to date with the ticket branch (${shortHash(r.head)}). Verify again before handing off.` : `Team ${r.team} already contains the ticket branch.`); return 0; }
+        if (sub === "status") { print(ticketStatusText(store, args[0], { refresh: true })); return 0; }
+        if (sub === "lead-command") { print(`Restart the ticket lead's conversation with the messaging policy (it resumes this conversation; session options are not kept across a resume, so they are given again):\n  ${leadCommand(store, args[0] ?? "")}\nEasier: close this session yourself (/exit), then run  esspi ticket lead-launch ${args[0] ?? "T<n>"}  (VS Code opens the terminal; --manual prints one validated command).`); return 0; }
+        // The lead's own restart with the messaging policy (Phase 8). A developer's command: it never ends a session and a live one refuses it.
+        if (sub === "lead-launch") {
+          const manual = has(args, "--manual"); const fresh = has(args, "--fresh"); const rest = args.filter((a) => !a.startsWith("--"));
+          const r = launchLead(store, rest[0], { manual, fresh });
+          print(json ? JSON.stringify(r, null, 2) : [
+            `Ticket lead ${r.team}: ${r.reused ? "restart already requested" : "restart requested"} (${r.mode === "resume" ? `resumes the conversation ${r.sessionId}` : "a NEW conversation: the earlier one is not continued, the ticket state is"}; messaging policy on; no prompt, so nothing is spent until you type).`,
+            r.command ? `Run this in a terminal of your own:\n  ${r.command}` : "The ESSPI VS Code launcher opens the terminal. Not installed? Use: esspi ticket lead-launch " + r.team + " --manual",
+            "Resume keeps the session id as documented by Claude Code, but ESSPI checks it when the session starts and records whether it was preserved (esspi ticket status). The plan and its approval are not asked for again.",
+          ].join("\n"));
+          return 0;
+        }
+        // Interactive sessions for the workers. `launch-spec` and `launch-report` are the fixed commands of the VS Code launcher (a program, not a Claude session).
+        if (sub === "launch" || sub === "resume") {
+          const manual = has(args, "--manual");
+          const rest = args.filter((a) => !a.startsWith("--"));
+          const r = launchTicket(store, rest[0] ?? "", rest[1], { manual, mode: sub === "resume" ? "resume" : undefined });
+          print(json ? JSON.stringify(r, null, 2) : r.map((o) => `team ${o.team}: ${o.skipped ? `not launched (${o.skipped})` : o.command ? `run this in a terminal of your own:\n  ${o.command}` : `${o.reused ? "request already waiting" : "launch requested"} (${o.mode}, ${o.requestId}); the ESSPI VS Code launcher opens the terminal. Not installed? Use: esspi ticket launch ${rest[0] ?? "T<n>"} --manual`}`).join("\n") || "Nothing to launch: no worker is ready without a session.");
+          return 0;
+        }
+        if (sub === "launch-spec") { const id = flag(args, "--request") ?? ""; print(JSON.stringify(issueSpec(store, id))); return 0; }
+        if (sub === "launch-report") { const id = flag(args, "--request") ?? ""; const res = flag(args, "--result") ?? ""; const why = flag(args, "--reason"); print(JSON.stringify(reportLaunch(store, id, res, why))); return 0; }
+        throw new EsspiError("BAD_COMMAND", "esspi ticket start <ticket-file> [--id KEY] [--max-teams N] [--title T] [--target BRANCH] | activate T<n> | handoff team<n> | integrate T<n> team<n> | sync-child team<n> | lead-command T<n> | lead-launch [T<n>] [--manual] [--fresh] | launch T<n> [team<n>] [--manual] | resume T<n> team<n> [--manual] | status [T<n>]");
+      }
+      case "mail": {
+        // The ticket mailbox (Beta.14). The sender is the ticket member whose worktree this command runs in; there is no way to name one. Message text is data, never an instruction.
+        const sub = args.shift() ?? "status";
+        if (sub === "send") {
+          const kind = flag(args, "--kind"); const replyTo = flag(args, "--reply-to"); let body = flag(args, "--body");
+          if (has(args, "--stdin")) body = readFileSync(0, "utf8");
+          const to = args.find((a) => !a.startsWith("--")) ?? "";
+          const r = sendMail(store, process.cwd(), { to, kind: kind ?? "", body: body ?? "", replyTo });
+          print(`${r.duplicate ? "Already queued" : "Queued"} ${r.id} for team ${r.to} (${r.actionable ? "actionable: it may wake the recipient once" : "routine: shown at the recipient's next interaction"}); ${r.queued} waiting for them.`);
+          return 0;
+        }
+        if (sub === "inbox") { let shown = false; const text = inboxText(store, process.cwd(), (t) => { shown = true; print(t); }); if (!shown) print(text); return 0; }
+        if (sub === "ack") { const r = ackMail(store, process.cwd(), args.filter((a) => !a.startsWith("--"))); print(`Acknowledged: ${r.acked.join(", ") || "none"}${r.already.length ? `; already done: ${r.already.join(", ")}` : ""}.`); return 0; }
+        if (sub === "status") { print(mailStatusText(store, args.find((a) => !a.startsWith("--")))); return 0; }
+        throw new EsspiError("BAD_COMMAND", "esspi mail send <team<N>|T<n>> --kind <kind> --body \"text\" [--reply-to <id>] | inbox | ack <id> [...] | status [T<n>]");
+      }
+      case "workflow-text": {
+        // Prints one of the plugin's own workflow skills (the text the skill system would load), so a skill can say "follow the team workflow from section N" without copying it.
+        const name = args[0] ?? "";
+        if (!["team", "ticket", "ticket-worker"].includes(name)) throw new EsspiError("BAD_ARGS", "esspi workflow-text <team|ticket|ticket-worker>");
+        let text = ""; try { text = readFileSync(join(pluginRootOf(), "skills", name, "SKILL.md"), "utf8"); } catch { throw new EsspiError("NO_SKILL", `The ${name} workflow text is not available in this plugin install.`); }
+        print(text.replace(/^---\n[\s\S]*?\n---\n/, "").trim()); return 0;
+      }
       case "history": { print(historyCommand(store, args, json)); return 0; }
       case "activate": { tick(store, { force: true }); const r = activateQueued(store); print(r.map((a) => `team${a.team}: ${a.result} — ${a.detail}`).join("\n") || "No queued tasks."); return 0; }
       case "status": { if (!has(args, "--no-refresh")) tick(store); print(json ? JSON.stringify(scopeTasks(store, args[0] ?? "all"), null, 2) : statusText(store, args[0] ?? "all")); return 0; }
       case "metrics": {
         const scope = args[0] ?? "all";
+        if (/^T\d+$/i.test(scope)) {                                                       // a ticket: wall-clock and cumulative figures of the lead and its workers (ticketmetrics.ts)
+          const lead = ticketLeads(store.read()).filter((t) => t.team === scope.toUpperCase()).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+          if (!lead) { print(`${scope} is not a ticket lead. A lead is named T<number>, for example T1.`); return 0; }
+          const tm = computeTicketMetrics(store, lead); print(json ? JSON.stringify(tm, null, 2) : formatTicketMetrics(tm)); return 0;
+        }
         const all = scope === "history" ? scopeTasks(store, "history") : Object.values(store.read().tasks).filter((t) => scope === "all" || t.team === teamKey(scope) || t.id === scope);
         const ms = all.map((t) => computeMetrics(store, t));
-        print(json ? JSON.stringify(ms, null, 2) : ms.map(formatMetrics).join("\n\n") || "No tasks.");
+        const ticketsToo = !json && scope === "all" ? ticketLeads(store.read()).map((l) => formatTicketMetrics(computeTicketMetrics(store, l))) : [];     // independent-team output is unchanged; ticket roll-ups are added only when tickets exist
+        print(json ? JSON.stringify(ms, null, 2) : [...ms.map(formatMetrics), ...ticketsToo].join("\n\n") || "No tasks.");
         return 0;
       }
       case "pending": {
@@ -364,6 +441,7 @@ export function main(argv: string[]): number {
         return 0;
       }
       case "report": {
+        if (/^T\d+$/i.test(args[0] ?? "") && !has(args, "--final")) { print(ticketReportText(store, args[0]!, { worker: flag(args, "--worker"), json })); return 0; }
         if (has(args, "--final")) { print(finalReportText(store, args[0] ?? "")); return 0; }
         print(reportText(store, args[0] ?? "all")); return 0;
       }

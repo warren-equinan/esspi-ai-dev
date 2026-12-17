@@ -20,6 +20,7 @@ import type { Store } from "./state.ts";
 import type { State, Task, TaskState } from "./types.ts";
 import { sha256 } from "./util.ts";
 import { writeOutcome } from "./outcome.ts";
+import { buildTicketView } from "./ticketview.ts";
 
 // ---- locations ---------------------------------------------------------------------------------------------------------------------------------------
 export const indexFile = (): string => join(stateHome(), "monitor-index.json");
@@ -323,7 +324,17 @@ function onCommit(store: Store, s: State): void {
     if (!existsSync(task.worktree)) { if (existsSync(viewDirOf(store.ctx.stateDir, task.id))) removeView(store.ctx.stateDir, task); continue; }   // cleaned up or not created yet: nothing to show
     if (["COMPLETED", "CANCELLED", "FAILED"].includes(task.state) && Date.now() - Date.parse(task.updatedAt) > 7 * 24 * 3600_000) continue;      // old history is not projected
     writeStages(store.ctx.stateDir, task);
+    if (task.ticket) writeTicketView(store, s, task);
   }
+}
+/** The additive ticket projection (ticket.json): counts and states of ONE ticket, beside the member's own stage file. Written only when it changed; never throws; absent for independent teams. */
+function writeTicketView(store: Store, s: State, task: Task): void {
+  try {
+    const v = buildTicketView(store, s, task); if (!v) return;
+    const dir = viewDirOf(store.ctx.stateDir, task.id); ensureDir(dir);
+    const body = JSON.stringify(v); const file = join(dir, "ticket.json");
+    if (readJson<{ sig?: string }>(file, {}).sig !== sha256(body).slice(0, 16)) atomicWrite(file, JSON.stringify({ ...v, sig: sha256(body).slice(0, 16) }));
+  } catch { /* the monitor must never affect the workflow */ }
 }
 setCommitHook(onCommit);
 

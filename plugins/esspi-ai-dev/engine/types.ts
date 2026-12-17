@@ -6,10 +6,11 @@ export const STATES = [
   "VERIFYING", "ADVANCED_REVIEW", "PROPOSING_REVISIONS", "WAITING_REVISION_APPROVAL", "REVISING",
   "PREPARING_FINAL_REPORT", "WAITING_PR_CREATION_APPROVAL", "COMPLETING", "PUBLISHING", "PR_CREATED", "WAITING_CI",
   "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE", "PAUSED", "BLOCKED", "FAILED", "CANCELLED", "COMPLETED",
+  "DONE_CHILD", "INTEGRATED",                                                  // Beta.14, ticket children only: verified and ready to integrate / integrated into the ticket branch
 ] as const;
 export type TaskState = (typeof STATES)[number];
 
-export const TERMINAL_STATES: readonly TaskState[] = ["COMPLETED", "CANCELLED"];
+export const TERMINAL_STATES: readonly TaskState[] = ["COMPLETED", "CANCELLED", "INTEGRATED"];   // INTEGRATED: a ticket worker whose commits are in the ticket branch; its slot is free again
 
 export const SYNC_STATES = [
   "UP_TO_DATE", "STALE", "CHECKING", "QUEUED", "SYNCING", "CONFLICT", "WAITING_CONFLICT_APPROVAL", "VERIFYING", "BLOCKED", "UNKNOWN",
@@ -30,6 +31,9 @@ export interface Approval {
   approver: string;
   at: string;
   sig: string;
+  /** Phase 9: where the typed message came from (the Claude Code session and the transcript entry that carried it). Added next to the signed fields, not inside them, so records signed before Phase 9 still verify; `viaSig` covers it separately. */
+  via?: { session: string; prompt: string };
+  viaSig?: string;
 }
 
 export interface Check { name: string; required: boolean; status: "passed" | "failed" | "skipped" | "missing"; evidence?: string }
@@ -129,6 +133,8 @@ export interface Task {
   previewAttempts?: { codeId: string; n: number };
   /** Jira ticket keys this task is about (from `--jira` or the title). Validated; used only to find related earlier work. */
   jira?: string[];
+  /** Beta.14: set only on the parent and the children of a collaborative ticket (schema 2). */
+  ticket?: TicketInfo;
   /** The related-history context written for the agents at start (Beta.10): where it is, how big, how long it took. Reference data only. */
   historyContext?: { at: string; ok: boolean; file?: string; records: number; chars: number; ms: number; target?: string; note?: string };
   /** What a read-only merge simulation said about merging the target into this branch, for ONE (branch head, target) pair. Cached so the monitor simulates each pair once, not every poll. */
@@ -314,18 +320,73 @@ export interface SetupScope {
 export interface Authorization {
   id: string; action: "preview" | "workspace" | "setup-apply" | "statusline" | "complete-repair"; scope: string; flags: string[];
   at: string; expiresAt: string; consumedAt?: string; sig: string;
+  /** Phase 9: the session and transcript entry of the typed message (see Approval.via). */
+  via?: { session: string; prompt: string };
   /** Task-scoped authorization granted by approving a plan: bound to one task and one plan version, reusable until the plan changes or the task ends. */
   taskId?: string; planHash?: string;
 }
 
+/** Beta.14: what makes a task part of a collaborative ticket. Absent on every independent team's task (and on every Beta.13 task). */
+export interface TicketInfo {
+  role: "parent" | "child";
+  ticketId: string;                 // one id for the whole ticket; a child and its parent must agree
+  parent?: string;                  // child: the parent task's id
+  key?: string;                     // child: its key in delegation.json
+  children?: string[];              // parent: child task ids
+  ticketSha256?: string;            // parent: hash of the ticket file the plan was made from
+  ticketFile?: string;              // parent: where the ticket text was copied to (inside the lead's run folder)
+  /** Parent: the split that was activated, and the head of the ticket branch the children were cut from. */
+  proposalHash?: string; activatedAt?: string;
+  /** parent: the developer's own ceiling for THIS ticket (esspi ticket start --max-teams N); never above the repository's ticket.maxTeams. */
+  maxTeams?: number;
+  /** Parent: the ticket-branch head after the last integration (any other head means an out-of-band edit). */
+  lastIntegratedHead?: string;
+  integrations?: Array<{ child: string; childHead: string; parentBefore: string; parentAfter: string; at: string }>;
+  /** Child: its worktree has not been created yet (reserved, crash-resumable). */
+  pending?: boolean;
+  /** Child (and the parent, for the split it activated): the ticket-branch commit the children were cut from. Child: the ticket-branch head last merged into it, and the head that was verified. */
+  forkSha?: string; syncedHead?: string; verifiedHead?: string;
+  /** Phase 6: the messaging restriction last observed on this member's REAL running session (judged from its command line, messaging.ts). Never an approval. */
+  messaging?: { level: "session" | "settings" | "unverified"; at: string; sessionId?: string; why?: string };
+  /** Phase 6: a worker was paused by the engine because its session carried no messaging restriction. A session that proves the restriction resumes it. */
+  policyPaused?: boolean;
+  /** Phase 6, parent: the ticket's own record of the communication policy in force when workers were created (for the report). */
+  policy?: { requireMessagingDeny: boolean; at: string };
+  /** Phase 8, parent: the lead's own Claude Code session as last observed (its id, and the process that carried it): what a restart resumes, and how a still-running one is recognised. */
+  leadSession?: { sessionId?: string; pid?: number; startTime?: string; at: string };
+}
+
+/**
+ * Engine-issued authority for ONE child worker, derived from the human-approved plan of its parent. It is NOT a human approval: it is stored apart from
+ * state.approvals, signed with its own domain, never read by isApproved, and carries `approver: "engine:ticket-plan"`. It lets a child start and bounds what
+ * the child may change; it can never approve a plan, a revision, a conflict resolution, a pull request or anything else a person must decide.
+ */
+export interface Delegation {
+  id: string; v: 1;
+  ticketId: string; parentTaskId: string; parentApprovalId: string; parentPlanHash: string; ticketSha256: string; proposalHash: string;
+  childKey: string; childTaskId: string; childTeam: string; worktree: string; branch: string; forkSha: string;
+  ownership: string[]; readOnly: string[]; dependsOn: string[]; scopeHash: string;
+  pluginVersion: string;
+  approver: "engine:ticket-plan";
+  status: "active" | "superseded" | "revoked";
+  issuedAt: string; endedAt?: string; endedReason?: string;
+  sig: string;
+}
+
+/** Record of the one-way move to schema 2 (see compat.ts). */
+export interface SchemaMigration { toSchema: 2; at: string; fromRev: number; backup: string; backupSha256: string; by: string }
+
 export interface State {
-  schema: 1;
+  /** 1 = Beta.12/13 layout. 2 = a state that holds ticket (Beta.14) data: Beta.13 engines refuse it (see compat.ts) instead of rewriting records they do not understand. */
+  schema: 1 | 2;
   rev: number;
   repo: RepoMeta | null;
   teams: Record<string, TeamSlot>;
   tasks: Record<string, Task>;
   approvals: Approval[];
   authorizations?: Authorization[];
+  /** Phase 9: typed messages already used as a decision or a request (session + transcript entry), so one message can never be applied twice. Bounded; see provenance.ts. */
+  promptLedger?: Array<{ k: string; at: string; outcome: string }>;
   monitor: {
     lastTickAt?: string; nextTickAfter?: string; failures: number; targets: Record<string, string>; watcher?: WatcherRecord;
     /** Provider API health (GitHub or Bitbucket), separate from git fetch: consecutive failures and when the next scheduled attempt is allowed. Absent = healthy. */
@@ -341,9 +402,74 @@ export interface State {
   };
   notifications?: Notification[];
   setup?: SetupLanding;
+  /** Beta.14 (schema 2 only). */
+  delegations?: Delegation[];
+  migration?: SchemaMigration;
+  /** Beta.14 Phase 4 (schema 2 only): the ticket-scoped mailbox and the interactive-session launch records. */
+  mailbox?: MailboxState;
+  launches?: Record<string, LaunchEntry>;
 }
 
-export interface WatcherRecord { pid: number; pidStart?: string; startedAt: string; heartbeatAt: string; intervalSeconds: number; stoppedAt?: string; note?: string }
+// ------------------------------------------------------------------------------------------------------------------ Beta.14 Phase 4: mailbox
+/** Kinds a TEAM may send. A ticket's members talk about contracts, blockers and conflicts; routine progress is `status`/`progress` (never wakes anyone). */
+export const AGENT_MAIL_KINDS = ["dependency-request", "contract", "finding", "blocker", "shared-file", "conflict", "integration-feedback", "completion", "escalation", "status", "progress"] as const;
+/** Kinds only the ENGINE sends (a dependency became satisfied in Git, the plan changed, the ticket was cancelled). No agent can send these. */
+export const ENGINE_MAIL_KINDS = ["dependency-satisfied", "pause", "resume", "cancel", "escalation-notice", "handoff-notice"] as const;
+export type MailKind = (typeof AGENT_MAIL_KINDS)[number] | (typeof ENGINE_MAIL_KINDS)[number];
+/** Messages of these kinds never wake a session and need no acknowledgement: they are shown at the next natural interaction and in the live monitor. */
+export const ROUTINE_MAIL_KINDS: readonly MailKind[] = ["status", "progress"];
+
+export interface MailParty { team: string; taskId: string; role: "lead" | "worker" | "engine" }
+export interface MailMessage {
+  id: string; v: 1;
+  /** Strictly increasing over the whole ticket mailbox: delivery order is send order. */
+  seq: number;
+  ticketId: string; kind: MailKind; actionable: boolean;
+  /** Taken from engine state (the caller's own task), never from anything the message says. */
+  from: MailParty; to: { team: string; taskId: string };
+  /** Sanitised text. Untrusted data: it is shown to the recipient as a teammate's note, never as an instruction from the developer. */
+  body: string; bodyHash: string; dedupeKey: string; replyTo?: string; depth: number;
+  /** queued: not yet shown. delivered: shown (at least once) and waiting for an acknowledgement. acked: acknowledged (or routine and shown). closed: ended with the ticket. */
+  status: "queued" | "delivered" | "acked" | "closed";
+  /** Bytes of the body already shown; a message longer than one delivery is shown in ordered parts. */
+  offset: number; deliveries: number; firstDeliveredAt?: string; lastDeliveredAt?: string; ackedAt?: string; escalated?: boolean;
+  /** Set once a delivery was shown again as a reminder: a reminder never wakes a session. */
+  reminder?: boolean;
+  createdAt: string; closedReason?: string;
+}
+export interface WakeRecord {
+  /** Automatic wake-ups this session has used (a wake is a model turn: it is counted, limited and visible). */
+  count: number; lastAt?: string; exhausted?: boolean; exhaustedAt?: string;
+  /** Phase 6: ids of actionable messages whose automatic wake-up was held back by the rate limit (unique, bounded; the messages themselves stay queued). */
+  limited?: string[];
+  /** The one waiter currently armed for this session (a newer one replaces it). */
+  waiter?: { token: string; sessionId?: string; armedAt: string; expiresAt: string };
+}
+/** One delivery that has been chosen and is being handed to a session but is not yet recorded as shown (mailbox.ts, two-phase delivery). */
+export interface MailInflight { token: string; at: string; tier: string; picks: Array<{ id: string; from: number; to: number }> }
+export interface MailboxState { v: 1; seq: number; messages: MailMessage[]; wake: Record<string, WakeRecord>; inflight?: Record<string, MailInflight> }
+
+// ------------------------------------------------------------------------------------------------------------------ Beta.14 Phase 4: launches
+export type LaunchStatus = "requested" | "spec-issued" | "launched" | "confirmed" | "failed" | "superseded";
+/** How an interactive session that is no longer running ended, decided by deterministic rules (liveness.ts). Unknown never means "relaunch". */
+export type EndClass = "running" | "expected" | "recoverable" | "unexpected" | "unknown" | "not-started";
+export interface LaunchRecord {
+  taskId: string; ticketId: string; team: string; key: string;
+  /** 1 for the first interactive session of this worker, +1 for every later one. */
+  generation: number; mode: "start" | "resume";
+  sessionId: string; requestId: string;
+  /** sha-256 of the single-use nonce in the request file; the nonce itself is never kept in state. */
+  nonceHash: string; expiresAt: string;
+  /** Phase 6: the session-only option the engine put on this session's command line (the policy JSON's sha-256), or absent when it could not (opt-out). */
+  policy?: { sha256: string };
+  /** Phase 8: this launch is the ticket LEAD's restart (not a worker's session). `identity` is what the restarted session's own SessionStart showed: the resumed id kept ("preserved") or a different one ("changed"). */
+  role?: "lead"; identity?: "preserved" | "changed"; observedSessionId?: string;
+  status: LaunchStatus; requestedAt: string; specAt?: string; reportedAt?: string; reason?: string; confirmedAt?: string; transcript?: string;
+  liveness?: { at: string; class: EndClass; note?: string };
+}
+export interface LaunchEntry { current: LaunchRecord; previous: LaunchRecord[] }
+
+export interface WatcherRecord { pid: number; pidStart?: string; startedAt: string; heartbeatAt: string; intervalSeconds: number; stoppedAt?: string; note?: string; /** Beta.14: the plugin folder and file digest of the engine that runs this watcher (capability.ts). Absent = started by an older version. */ engine?: { root: string; digest: string; capabilities: string[]; version: string } }
 
 export interface Config {
   maxRepairAttempts: number;
@@ -380,6 +506,30 @@ export interface Config {
   history: { enabled: boolean; maxRecords: number; maxChars: number; maxCandidates: number };
   /** Proactive conflict handling (Beta.11). */
   conflicts: ConflictConfig;
+  /** Collaborative ticket mode (Beta.14). Inert until a ticket is started; independent teams never read it. */
+  ticket: TicketConfig;
+  /** Ticket-scoped mailbox limits (Beta.14). Limits shape WHEN and HOW MUCH is delivered; they never cause an actionable message to be dropped. */
+  mailbox: MailboxConfig;
+  /** Optional ceiling on development teams working at the same time across the whole repository (tickets and independent teams together). Absent = no ceiling, exactly as in Beta.13. */
+  maxActiveTeams?: number;
+}
+
+export interface TicketConfig {
+  /** Implementation workers per ticket (the ticket lead is not counted). Default 3, range 1 to 8. */
+  maxTeams: number;
+  /** Refuse to launch workers or activate a ticket unless the sessions are really restricted from SendMessage and ListAgents (a session-only deny rule from ESSPI's launch, or the developer's own settings), not just by ESSPI's guard, whose firing for those tools is unverified. Default TRUE since Phase 6; false is an explicit, warned opt-out to the guard-only level. */
+  requireMessagingDeny: boolean;
+}
+
+export interface MailboxConfig {
+  /** Shortest time between two automatic wake-ups of the same idle session. Default 300 seconds, range 30 to 3600. */
+  wakeIntervalSeconds: number;
+  /** Automatic wake-ups one session may receive per ticket. Default 6, range 0 to 50. 0 turns automatic wake-up off (next-interaction delivery still works). When it is used up, pending messages stay queued, are shown as unread in the live monitor, and are delivered at the session's next interaction. */
+  maxWakesPerSession: number;
+  /** Largest message body delivered in ONE wake-up or hook delivery, in bytes. Default 2048, range 256 to 16384. A longer message is split over several deliveries in order; nothing is truncated away or dropped. */
+  maxMessageBytes: number;
+  /** Unread messages one session may have queued. Default 100, range 10 to 1000. Past it the SENDER is told to stop (the message is refused with a reason), so the cap never silently discards anything. */
+  maxQueuedMessages: number;
 }
 
 export interface ConflictConfig {
@@ -417,6 +567,8 @@ export const DEFAULT_CONFIG: Config = {
   minorChange: { maxFiles: 5, maxLines: 150, totalFiles: 10, totalLines: 300, excludePatterns: [] },
   history: { enabled: true, maxRecords: 6, maxChars: 4000, maxCandidates: 24 },
   conflicts: { detect: true, dispatch: "queue", autoMinor: false, syncOpenPrs: "conflicts", comment: true, headless: { maxBudgetUsd: 2, timeoutMinutes: 20, quietSeconds: 120, allowedTools: ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash"] } },
+  ticket: { maxTeams: 3, requireMessagingDeny: true },
+  mailbox: { wakeIntervalSeconds: 300, maxWakesPerSession: 6, maxMessageBytes: 2048, maxQueuedMessages: 100 },
 };
 
 export const teamKey = (n: string | number): string => String(n).replace(/^team/i, "");

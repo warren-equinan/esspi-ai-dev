@@ -1,5 +1,6 @@
 // Deterministic workflow: which state may follow which, and which transitions need a valid human approval.
-import { isApproved } from "./approval.ts";
+import { verifyDelegation } from "./delegate.ts";
+import { isApproved } from "./approvalcore.ts";
 import type { Store } from "./state.ts";
 import { TERMINAL_STATES, type State, type Task, type TaskState } from "./types.ts";
 import { EsspiError, now } from "./util.ts";
@@ -12,11 +13,12 @@ const T: Record<string, TaskState[]> = {
   PLANNING: ["WAITING_PLAN_APPROVAL"],
   WAITING_PLAN_APPROVAL: ["DEVELOPING", "PLANNING"],
   DEVELOPING: ["VERIFYING", "WAITING_PLAN_APPROVAL"],
-  VERIFYING: ["ADVANCED_REVIEW", "PROPOSING_REVISIONS", "PREPARING_FINAL_REPORT", "REVISING"],            // VERIFYING -> REVISING only for a routine repair (see the gate below)
+  VERIFYING: ["ADVANCED_REVIEW", "PROPOSING_REVISIONS", "PREPARING_FINAL_REPORT", "REVISING", "DONE_CHILD"],            // VERIFYING -> REVISING only for a routine repair (see the gate below)
   ADVANCED_REVIEW: ["PROPOSING_REVISIONS", "PREPARING_FINAL_REPORT"],
   PROPOSING_REVISIONS: ["WAITING_REVISION_APPROVAL", "REVISING", "PLANNING"],                              // REVISING: authorized-minor feedback only; PLANNING: a material change
   WAITING_REVISION_APPROVAL: ["REVISING", "PROPOSING_REVISIONS"],
   REVISING: ["VERIFYING", "WAITING_PLAN_APPROVAL", "PROPOSING_REVISIONS", "PLANNING"],                      // the last two: a "minor" cycle turned out to need approval / a new plan
+  DONE_CHILD: ["INTEGRATED", "VERIFYING"],                                                                 // a worker's hand-off, then the engine's fast-forward integration (ticket.ts); both ticket children only (gated below)
   PREPARING_FINAL_REPORT: ["WAITING_PR_CREATION_APPROVAL", "VERIFYING", "PROPOSING_REVISIONS", "ADVANCED_REVIEW"],
   WAITING_PR_CREATION_APPROVAL: ["COMPLETING", "PUBLISHING", "PROPOSING_REVISIONS", "VERIFYING", "PREPARING_FINAL_REPORT"],       // COMPLETING: Blueprint's /complete, authorized by that approval; PUBLISHING directly when it is not needed or already valid
   COMPLETING: ["PUBLISHING", "PREPARING_FINAL_REPORT", "PROPOSING_REVISIONS", "VERIFYING"],
@@ -68,11 +70,18 @@ export function transition(s: State, task: Task, to: TaskState, opts: { store?: 
     if (to !== task.resumeTo && !ANY_ACTIVE.includes(to)) {
       throw new EsspiError("BAD_TRANSITION", `Task ${task.id} is ${from}; resume it first.`);
     }
+  } else if (task.ticket?.role === "child" && from === "INITIALIZING" && to === "DEVELOPING") {
+    // A ticket worker starts from its delegation, never from a plan of its own: the approval gate below is replaced by the delegation check.
   } else if (!(opts.reason === "spec-drift" && to === "PLANNING") && !(opts.reason === "spec-recover" && from === "PLANNING" && SPEC_RECOVER_TARGETS.includes(to)) && !canTransition(from, to)) {
     throw new EsspiError("BAD_TRANSITION", `Illegal transition ${from} -> ${to} for ${task.id}.`);
   }
 
-  if (to === "DEVELOPING" && from !== "DEVELOPING") {
+  if ((to === "DONE_CHILD" || to === "INTEGRATED") && task.ticket?.role !== "child") throw new EsspiError("BAD_TRANSITION", `${to} belongs to ticket workers only (task ${task.id}).`);
+  if (to === "DEVELOPING" && from !== "DEVELOPING" && task.ticket?.role === "child") {
+    // Engine authority, not a human approval: an active, unforged delegation for THIS child under the parent's CURRENT approved plan.
+    const v = opts.store ? verifyDelegation(opts.store, s, task.id) : null;
+    if (!v || !v.ok) throw new EsspiError("GATE_DELEGATION", `A ticket worker may develop only under a valid delegation from its ticket lead's approved plan${v && !v.ok ? ` (${v.reason})` : ""}. Nothing was changed.`);
+  } else if (to === "DEVELOPING" && from !== "DEVELOPING") {
     if (!task.plan || !isApproved(s, task, "plan", task.plan.hash, opts.store)) {
       throw new EsspiError("GATE_PLAN", "Implementation requires an approved plan for the exact current plan version.");
     }
@@ -82,6 +91,10 @@ export function transition(s: State, task: Task, to: TaskState, opts: { store?: 
     if (reg && reg.mode !== "not-required" && reg.registeredFor !== task.plan.hash) {
       throw new EsspiError("GATE_REGISTRATION", `Development cannot start: the build-plan registration of "${reg.title}" has not been ensured for the approved plan (the engine does that when the plan is approved). Nothing was changed.`);
     }
+  }
+  if (to === "VERIFYING" && task.ticket?.role === "parent" && from !== "VERIFYING") {
+    const open = (task.ticket.children ?? []).map((id) => s.tasks[id]).filter((c) => !c || c.state !== "INTEGRATED");
+    if (open.length) throw new EsspiError("GATE_CHILDREN", `The ticket cannot be verified as a whole until every worker's commits are integrated into the ticket branch. Not integrated yet: ${open.map((c) => (c ? `team ${c.team} (${c.state})` : "a missing worker")).join(", ")}.`);
   }
   if (to === "REVISING" && from !== "REVISING") {
     // Two ways in, and nothing else: the developer approved THIS revision proposal, or an authorized-minor cycle was opened (a signed typed

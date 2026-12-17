@@ -12,6 +12,7 @@
 //   * it works on ONE task's worktree and record. No repository-wide lock is taken, no other team's state, worktree or lease is read for a decision or changed.
 // The approval survives only when everything it was given for is still true (reviewed head and code, verification, plan and spec, target tip after a fresh fetch, repository identity, the
 // signed PR approval itself); otherwise it is invalidated and the normal report and approval loop starts again.
+import { refuseChild } from "./role.ts";
 import { existsSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isApproved } from "./approval.ts";
@@ -120,6 +121,7 @@ const setPhase = (store: Store, id: string, n: number, phase: RepairEntry["phase
 /** `--plan` is read-only. Otherwise the repair runs (or resumes) and the typed request is consumed once, when it starts. */
 export function completeRepair(store: Store, teamArg: string, opts: { plan?: boolean; resume?: boolean } = {}): RepairResult {
   const t0 = store.activeTask(store.read(), teamKey(teamArg));
+  refuseChild(t0, "A completion repair");
   if (t0.state !== "COMPLETING" || !t0.completion) throw new EsspiError("WRONG_STATE", `A completion repair applies only while Blueprint's /complete is running for the task (it is ${t0.state}).`);
   needWorktree(t0);
   const resuming = active(t0);

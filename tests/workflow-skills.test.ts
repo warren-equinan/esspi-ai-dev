@@ -10,7 +10,7 @@ const team = read("skills", "team", "SKILL.md");
 const cli = read("engine", "cli.ts");
 
 test("every `esspi <verb>` the skills and agents tell anyone to run exists in the CLI", () => {
-  const texts = [team, read("skills", "coordinator", "SKILL.md"), read("skills", "setup", "SKILL.md"), ...readdirSync(join(PLUGIN, "agents")).map((f) => read("agents", f))];
+  const texts = [team, read("skills", "coordinator", "SKILL.md"), read("skills", "setup", "SKILL.md"), read("skills", "ticket", "SKILL.md"), read("skills", "ticket-worker", "SKILL.md"), ...readdirSync(join(PLUGIN, "agents")).map((f) => read("agents", f))];
   const verbs = new Set<string>();
   for (const t of texts) for (const m of t.matchAll(/`esspi ((?:coordinator )?[a-z][a-z-]*)/g)) verbs.add(m[1]!.replace(/^coordinator /, ""));
   assert.ok(verbs.size > 10);

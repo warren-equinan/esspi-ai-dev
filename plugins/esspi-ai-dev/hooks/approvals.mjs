@@ -6,8 +6,8 @@ try { input = JSON.parse(readFileSync(0, "utf8")); } catch { process.exit(0); }
 try {
   const { recordHookActivity } = await import("../engine/metrics.ts");
   recordHookActivity(input, "session");
-  const { handlePrompt } = await import("../engine/hooks.ts");
-  const r = handlePrompt(input);
+  const { handleVerifiedPrompt } = await import("../engine/hooks.ts");
+  const r = handleVerifiedPrompt(input);
   if (r.additionalContext) writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: r.additionalContext } }));
 } catch (e) {
   writeSync(1, JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: `[esspi] approvals hook error (nothing was approved): ${e.message}` } }));

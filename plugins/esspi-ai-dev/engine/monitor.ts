@@ -9,6 +9,9 @@
 // Beta.12 (Bitbucket Cloud, same defaults): the PRs due this cycle are read with ONE batch request, CI is read separately and only when it can have changed (not settled, a new head or
 // PR stamp, the target moved, or the settled interval passed, which is how a pipeline rerun on the same commit is noticed), and every request is counted in a shared hourly budget
 // (rateBudgetPerHour, default 800). At 80% of it the scheduled PR reads slow down smoothly and the monitor says so; at 100% they pause. git fetch and local conflict detection are never slowed.
+import { refreshLiveness } from "./launch.ts";
+import { maintainMailbox } from "./mailbox.ts";
+import { isChild } from "./role.ts";
 import { existsSync } from "node:fs";
 import { fetchRemote, git, headSha, isAncestor, revParse } from "./git.ts";
 import { tryLock } from "./fsx.ts";
@@ -64,7 +67,21 @@ const defined = (o: PrRecord): PrRecord => Object.fromEntries(Object.entries(o).
 
 /** One monitoring cycle. A check the developer asked for (`force` without `scheduled`) is never withheld by a provider pause: it makes its one attempt and reports what the provider says. */
 export function tick(store: Store, opts: TickOptions = {}): TickReport {
-  return asManualCheck(!!opts.force && !opts.scheduled, () => tickCycle(store, opts));
+  const r = asManualCheck(!!opts.force && !opts.scheduled, () => tickCycle(store, opts));
+  maintainTickets(store);
+  return r;
+}
+
+/** Collaborative tickets only (a no-op for every repository without one): refresh each worker session's liveness verdict and look after the mailbox. Throttled, never throws, never calls a model. */
+let lastTicketCheck = 0;
+function maintainTickets(store: Store): void {
+  try {
+    if (Date.now() - lastTicketCheck < 5_000) return;
+    lastTicketCheck = Date.now();
+    const s = store.read(); if (s.schema !== 2) return;
+    for (const p of Object.values(s.tasks)) if (p.ticket?.role === "parent" && !isTerminal(p.state)) refreshLiveness(store, p.id);
+    maintainMailbox(store);
+  } catch { /* the monitor must never affect the workflow */ }
 }
 
 function tickCycle(store: Store, opts: TickOptions): TickReport {
@@ -84,7 +101,7 @@ function tickCycle(store: Store, opts: TickOptions): TickReport {
     const say = (n: Note): void => { changes.push(n.text); notes.push(n); };
     if (meta.drift) say({ key: `drift:${meta.drift.since}`, level: "warn", text: driftMessage(meta)! });
     const calls = { fetch: 1, prView: 0, prReused: 0, prNotDue: 0, ciRead: 0, batchRead: 0 };
-    const active = Object.values(s0.tasks).filter((t) => !isTerminal(t.state));
+    const active = Object.values(s0.tasks).filter((t) => !isTerminal(t.state) && !isChild(t));     // a ticket worker is judged against the TICKET branch (ticket.ts), never against the target: no sync, merge simulation or conflict job of its own
 
     // 1. Refresh the target ref(s). Failure => stale/unknown, with exponential backoff.
     const fetched = fetchRemote(store.ctx.repoRoot, meta.remote);
@@ -335,7 +352,7 @@ function tickCycle(store: Store, opts: TickOptions): TickReport {
     if (provider && ref) { try { postPendingComments(store, provider, ref); } catch { /* a courtesy; retried next cycle */ } }       // a conflict-resolution comment that could not be posted at publish time
     // After a confirmed merge (or any target move): synchronize the teams that are idle at a safe checkpoint, then say what happened to everyone else.
     const moved = movedRefs.size > 0 || changes.some((c) => /MERGED/.test(c));
-    if (moved && cfg.autoSyncOnMerge) for (const line of autoSync(store, cfg)) say({ level: /CONFLICT/.test(line) ? "warn" : "info", team: /^team (\d+)\b/.exec(line)?.[1], text: line });
+    if (moved && cfg.autoSyncOnMerge) for (const line of autoSync(store, cfg)) say({ level: /CONFLICT/.test(line) ? "warn" : "info", team: /^team (T?\d+)\b/.exec(line)?.[1], text: line });
     try { const c = cleanupSetup(store); if (c.action === "cleaned" || c.action === "merged") say({ text: c.detail }); }       // setup PR merged into the expected target: remove ESSPI's own setup leftovers
     catch (e) { store.event("setup-cleanup-failed", { err: (e as Error).message }); }
     if (notes.some((n) => !n.silent)) {
@@ -343,7 +360,7 @@ function tickCycle(store: Store, opts: TickOptions): TickReport {
         for (const n of notes) {
           if (n.silent) continue;
           if (n.key && !once(s, n.key)) continue;                                        // announced before (possibly before a restart)
-          const m = /^team (\d+)\b/.exec(n.text);
+          const m = /^team (T?\d+)\b/.exec(n.text);
           notify(s, { team: n.team ?? m?.[1], level: n.level ?? (/CONFLICT|WITHOUT|FAILING|REJECT/i.test(n.text) ? "warn" : "info"), text: n.text });
         }
       });
@@ -366,7 +383,7 @@ function addCalls(s: State, c: { fetch: number; prView: number; prReused: number
 function autoSync(store: Store, cfg: Config): string[] {
   const out: string[] = [];
   for (const t of Object.values(store.read().tasks)) {
-    if (isTerminal(t.state) || t.sync.state !== "STALE") continue;
+    if (isTerminal(t.state) || isChild(t) || t.sync.state !== "STALE") continue;
     const auto = t.state === "WAITING_PLAN_APPROVAL" || (cfg.conflicts.syncOpenPrs === "always" && ["WAITING_CI", "WAITING_HUMAN_REVIEW", "WAITING_HUMAN_MERGE"].includes(t.state));
     if (!auto) continue;                                                                 // told already by the "moved" notice; synchronized at its own checkpoint
     if (t.mergeCheck?.targetSha === t.sync.targetSha && t.mergeCheck?.status === "conflict" && t.state !== "WAITING_PLAN_APPROVAL") continue;   // a conflict is a job, not an automatic merge

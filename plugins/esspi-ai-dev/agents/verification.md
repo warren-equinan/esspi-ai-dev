@@ -30,4 +30,6 @@ file in the task run folder.
    severity, affected files, proposed change, impact, and test plan. Then run
    `esspi revisions-submit team<N> <runDir>/revisions.md`. Do not fix anything yourself.
 
+**Ticket worker.** When your prompt says the task is a ticket worker's, its acceptance criteria are the ones in its work order (`<runDir>/brief.md`) and you verify only that slice. A finding that needs the developer's decision is reported as a finding with its evidence; do not submit a revision proposal for approval (the worker escalates to the ticket lead).
+
 You must not edit source files, commit, push or run installs.

@@ -15,6 +15,7 @@ approved the plan; the guard hook enforces this.
 - AI Blueprint skills are user-invocable only. Read `<worktree>/.claude/skills/implement/SKILL.md` and follow it as
   if the developer had typed `/implement`: build step by step, each step test-first. Plain local progress commits are fine (ESSPI needs a clean tree to synchronize). Do not run `/complete`, make the work-level commit, push or merge:
   the orchestrator runs Blueprint's completion once, only after the developer's PR Creation Approval, and ESSPI alone publishes. The spec stays active while you work.
+- **Ticket worker.** When your prompt says you work for a ticket worker and names its work order (`<runDir>/brief.md`), do NOT read or follow Blueprint's `/implement`, do not touch `blueprint/` (the ticket lead owns the spec and the build plan), and do not run `/complete`. Implement the work order test-first, only inside the owned paths it lists, never in its read-only paths, and commit locally. If the slice needs anything outside those paths, STOP and tell the orchestrator.
 - Implement exactly the approved scope. Routine test runs, linting and formatting are yours to do. If you find the
   scope, architecture or dependencies must change materially, STOP and tell the orchestrator; a changed plan needs
   fresh approval. Do not add unapproved dependencies.

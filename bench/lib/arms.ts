@@ -2,6 +2,7 @@
 // identically, counting each reply as a human intervention. This measures workflow cost and quality, NOT human wait time.
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { runClaude, SIMULATED } from "./claude.ts";
 import type { ClaudeCall, Suite, Usage } from "./types.ts";
 
@@ -35,6 +36,22 @@ function esspiProbe(ctx: DriveCtx): EsspiTask | null {
   return { team: t.team, id: t.taskId, state: t.state, worktree: full?.worktree, pending: t.pending };
 }
 
+/**
+ * Benchmark-only (Beta.14): record the scripted developer's approval WITHOUT the plugin's approvals hook. The hook refuses anything it cannot prove a person typed
+ * (bench runs are `claude -p`, where nobody types), and the production plugin has no scripted route at all. This calls the recording step of the plugin under test, in this
+ * process, against THIS run's own throw-away state folder (ESSPI_STATE_HOME below); that folder has its own approval key, so nothing recorded here verifies anywhere else.
+ * Returns null on success, or the reason.
+ */
+async function scriptedApproval(ctx: DriveCtx, type: string): Promise<string | null> {
+  const prev = process.env.ESSPI_STATE_HOME; process.env.ESSPI_STATE_HOME = ctx.stateHome;
+  try {
+    const mod = await import(pathToFileURL(join(ctx.pluginDir, "engine", "hooks.ts")).href) as { handlePrompt: (i: { prompt: string; cwd: string }, via?: { session: string; prompt: string; transcript: string }) => { additionalContext?: string } };
+    const r = mod.handlePrompt({ prompt: `/esspi-ai-dev:coordinator team${ctx.team} approve ${type}`, cwd: ctx.runDir }, { session: "benchmark", prompt: "benchmark", transcript: "" });
+    return /DECISION RECORDED/.test(r.additionalContext ?? "") ? null : (r.additionalContext ?? "no answer").slice(0, 200);
+  } catch (e) { return (e as Error).message.slice(0, 200); }
+  finally { if (prev === undefined) delete process.env.ESSPI_STATE_HOME; else process.env.ESSPI_STATE_HOME = prev; }
+}
+
 export async function driveEsspi(ctx: DriveCtx): Promise<DriveOutcome> {
   const startedAt = new Date().toISOString(); const calls: ClaudeCall[] = []; const notes: string[] = [];
   let replies = 0, continues = 0, session: string | undefined, prompt = `/esspi-ai-dev:team ${ctx.team} "${ctx.title}"`, last: EsspiTask | null = null;
@@ -48,7 +65,11 @@ export async function driveEsspi(ctx: DriveCtx): Promise<DriveOutcome> {
     if (!last) { prompt = "Continue the workflow."; continues++; if (continues > ctx.suite.limits.maxContinues) return done(false, "STALLED:no-task"); continue; }
     if (last.state === "WAITING_PR_CREATION_APPROVAL") return done(true, "ENDPOINT"); // verified, reported, ready for PR Creation Approval
     if (["FAILED", "BLOCKED", "CANCELLED", "PAUSED"].includes(last.state)) return done(false, `FAILED:${last.state}`);
-    if (last.pending) { prompt = `/esspi-ai-dev:coordinator team${ctx.team} approve ${last.pending.type}`; replies++; continue; }
+    if (last.pending) {
+      const why = await scriptedApproval(ctx, last.pending.type);                                                 // the harness IS the scripted developer: it records the approval itself, in its own state folder
+      if (why) { notes.push(`scripted approval was not recorded: ${why}`); return done(false, "FAILED:approval-not-recorded"); }
+      prompt = `The developer has just approved the ${last.pending.type} for team ${ctx.team} (ESSPI recorded it; \`esspi pending\` shows the state). Continue the workflow.`; replies++; continue;
+    }
     prompt = `Continue the workflow for team ${ctx.team}: do whatever the current state (${last.state}) requires.`; continues++;
     if (continues > ctx.suite.limits.maxContinues) return done(false, `STALLED:${last.state}`);
   }

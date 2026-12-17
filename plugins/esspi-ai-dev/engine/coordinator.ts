@@ -1,4 +1,8 @@
 // The Main Coordinator: deterministic operations on teams and tasks. No model calls anywhere in here.
+import { validateProposal } from "./delegation.ts";
+import { delegationBlock, stripDelegationBlock, verifyDelegation } from "./delegate.ts";
+import { ticketCeiling } from "./ticketconfig.ts";
+import { isChild, isParent, refuseChild } from "./role.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { genuineDecision, isApproved, releaseSlot } from "./approval.ts";
@@ -9,6 +13,7 @@ import {
   headSha, isAncestor, isClean, prHash, remotes, revParse, treeDiff, uncoveredFiles,
 } from "./git.ts";
 import { resolveRepo, realish, isInside } from "./paths.ts";
+import { isDevTeamKey, isLeadId } from "./identity.ts";
 import { nounFor, providerFor, type Provider, type RepoRef } from "./provider.ts";
 import { blockedMessage, describeIdentity, detectHosting, driftMessage, hostingMatches, identityOfMeta, noteDrift, sameIdentity, selectedRemote } from "./hosting.ts";
 import { Store } from "./state.ts";
@@ -30,6 +35,7 @@ import { writeOutcome } from "./outcome.ts";
 import { writeHistoryContext } from "./history.ts";
 import { jiraKeys, okJira } from "./historytext.ts";
 import { classifyConflict } from "./conflictcheck.ts";
+import { collectTicketReport, ticketSectionLines } from "./ticketreport.ts";
 import { CONFLICT_CLASS_TEXT, conflictClass, ensureJob, markResolvedByApproval, postPendingComments, supersedeJob } from "./conflictjob.ts";
 import { jobKey } from "./conflictlease.ts";
 
@@ -117,6 +123,7 @@ function resolveDependencies(s: State, team: string, tokens: string[]): Task[] {
     const tok = raw.trim();
     if (!tok) continue;
     let dep: Task | undefined;
+    if (isLeadId(teamKey(tok))) throw new EsspiError("NO_DEPENDENCY", `Cannot wait for '${tok}': a ticket lead is not a development team. Wait for a numbered team or a task id.`);
     if (/^T-/.test(tok)) dep = s.tasks[tok];
     else {
       const slot = s.teams[teamKey(tok)];
@@ -130,12 +137,19 @@ function resolveDependencies(s: State, team: string, tokens: string[]): Task[] {
   return out;
 }
 
-export function startTeam(store: Store, args: { team: string; title: string; remote?: string; target?: string; after?: string[]; feature?: string; jira?: string[] }): Task {
+export type StartArgs = { team: string; title: string; remote?: string; target?: string; after?: string[]; feature?: string; jira?: string[] };
+export function startTeam(store: Store, args: StartArgs): Task { return startTeamInternal(store, args, null); }
+/** The ticket lead's own task: the same start as a team (it owns the ticket's ONE Blueprint feature), under a lead identity `T<n>` that startTeam never accepts. Only ticket.ts calls this. */
+export function startLeadTask(store: Store, args: StartArgs, ticket: NonNullable<Task["ticket"]>): Task { return startTeamInternal(store, args, ticket); }
+
+function startTeamInternal(store: Store, args: StartArgs, lead: NonNullable<Task["ticket"]> | null): Task {
   const team = teamKey(args.team);
   const badKey = (args.jira ?? []).find((k) => !okJira(k));
   if (badKey) throw new EsspiError("BAD_TICKET", `'${badKey}' is not a Jira key such as ABC-123.`);
   const jira = [...new Set([...(args.jira ?? []), ...jiraKeys(args.title)])].slice(0, 5);
-  if (!/^\d+$/.test(team)) throw new EsspiError("BAD_TEAM", "Team must be a number, for example 1 or team1.");
+  if (lead) { if (!isLeadId(team) || (args.after ?? []).length) throw new EsspiError("BAD_TEAM", `A ticket lead is named T<number> and never waits for another team (got '${team}').`); }
+  else if (isLeadId(team)) throw new EsspiError("BAD_TEAM", `${team} is a ticket-lead identity. A development team must be a number, for example 1 or team1; a ticket lead is created only by the ticket command, never as a team slot.`);
+  if (!lead && !isDevTeamKey(team)) throw new EsspiError("BAD_TEAM", "Team must be a number, for example 1 or team1.");
   if (!args.title.trim()) throw new EsspiError("BAD_TITLE", "A task title is required.");
   const meta = connectRepo(store, { remote: args.remote, target: args.target });
   { const d = driftMessage(meta); if (d) throw new EsspiError("HOSTING_CHANGED", `${d} A new team is not started until then, so it is never created for the wrong repository.`); }
@@ -169,7 +183,7 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
     }
     assertFeatureFree(s.tasks, reservation);
     const branch = reservation.branch;
-    const worktree = join(store.ctx.worktreesDir, `team${team}-${id.slice(-8)}`);
+    const worktree = join(store.ctx.worktreesDir, `${lead ? "ticket" : "team"}${team}-${id.slice(-8)}`);
     const runDir = join(worktree, ".esspi", "run");
     if (waitingFor.length) {
       // Queued: claim the team slot but create nothing on disk; the worktree is made when every dependency is merged.
@@ -190,7 +204,7 @@ export function startTeam(store: Store, args: { team: string; title: string; rem
     prepareRunDir(runDir);
     const t: Task = {
       id, team, title: args.title.trim(), slug, state: "INITIALIZING", history: [{ state: "INITIALIZING", at: now() }], branch, worktree: realish(worktree), runDir: realish(runDir),
-      remote: meta.remote, hosting: hostingOf(meta), targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0, feature: reservation, ...(jira.length ? { jira } : {}),
+      remote: meta.remote, hosting: hostingOf(meta), targetRef: meta.targetRef, baseSha, createdAt: now(), updatedAt: now(), retries: 0, feature: reservation, ...(jira.length ? { jira } : {}), ...(lead ? { ticket: lead } : {}),
       sync: { state: fetched.ok ? "UP_TO_DATE" : "UNKNOWN", targetSha: baseSha, headSha: baseSha, checkedAt: now(), note: fetched.ok ? undefined : `fetch failed: ${fetched.err}` },
     };
     s.tasks[id] = t;
@@ -303,6 +317,16 @@ function archive(store: Store, task: Task, name: string, content: string): strin
   return file;
 }
 
+function ticketSplitBlock(store: Store, task: Task, files: string[]): string {
+  const file = join(task.runDir, "delegation.json");
+  if (!existsSync(file)) return "";                                                                    // the lead is not proposing a split: an ordinary plan, and nothing can be delegated from it
+  let raw: unknown; try { raw = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw new EsspiError("BAD_PROPOSAL", `${file} is not valid JSON, so the plan was NOT submitted: ${(e as Error).message}`); }
+  const v = validateProposal(raw, { maxTeams: ticketCeiling(store.config().ticket, task), planFiles: files });
+  if (!v.ok) throw new EsspiError("DELEGATION_INVALID", `delegation.json is not valid, so the plan was NOT submitted:\n- ${v.errors.join("\n- ")}`);
+  if (v.proposal.ticketId !== task.ticket!.ticketId) throw new EsspiError("DELEGATION_INVALID", `delegation.json is for ticket ${v.proposal.ticketId}, but this lead's ticket is ${task.ticket!.ticketId}. The plan was NOT submitted.`);
+  return delegationBlock(v.proposal, v.hash);
+}
+
 // ---- planning gate ------------------------------------------------------------------------------------
 export function planSubmit(store: Store, teamArg: string, file: string, files: string[] = [], opts: { noPreview?: string; depsScripts?: string } = {}): { version: number; hash: string; warnings: string[] } {
   // Best effort, outside the state lock: the registration is proposed against the freshest target (a feature another developer registered on another machine included).
@@ -310,6 +334,7 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
   if (repo0) fetchRemote(store.ctx.repoRoot, repo0.remote);
   return store.mutate((s) => {
     const task = lookup(store, s, teamArg);
+    refuseChild(task, "Submitting a plan (a worker's plan is the ticket's approved delegation)");
     mustBeIn(task, ["INITIALIZING", "ANALYZING", "PLANNING", "DEVELOPING", "REVISING"], "Submitting a plan");
     needWorktree(task);
     const submitted = readSubmitted(task, file);
@@ -329,8 +354,10 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
     if (proposed.problems.length) throw new EsspiError("REGISTRATION_INVALID", `The build-plan registration for "${task.feature?.title ?? task.title}" is not valid, so the plan was NOT submitted: ${proposed.problems.join("; ")}.`);
     // Dependencies (Beta.13): ESSPI describes what an install would be (or that it installs nothing); a project with no manifest and no other stack gets no block, so such plans are unchanged.
     const deps = planDeps(task, opts.depsScripts);
-    const stripped = stripRegistrationBlock(submitted.replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").replace(new RegExp(`${DEPS_BEGIN}[\\s\\S]*?${DEPS_END}\\s*`, "g"), "").trimEnd());
-    const text = `${stripped}\n\n${registrationBlock(proposed.reg, task.targetRef)}\n\n${previewBlock(preview, store.config().autoPreview, store.config().previewRetries)}\n${deps ? `\n${depsBlock(deps)}\n` : ""}`;
+    // A ticket lead's plan also carries the split it proposes, written by the engine from delegation.json (so the person approves exactly that file's content).
+    const split = isParent(task) ? ticketSplitBlock(store, task, files) : "";
+    const stripped = stripRegistrationBlock(stripDelegationBlock(submitted).replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").replace(new RegExp(`${DEPS_BEGIN}[\\s\\S]*?${DEPS_END}\\s*`, "g"), "").trimEnd());
+    const text = `${stripped}\n\n${registrationBlock(proposed.reg, task.targetRef)}\n\n${previewBlock(preview, store.config().autoPreview, store.config().previewRetries)}\n${deps ? `\n${depsBlock(deps)}\n` : ""}${split ? `\n${split}\n` : ""}`;
     if (isInside(realish(file), task.runDir)) atomicWrite(realish(file), text);                 // the developer reads this file: show the block there too
     const version = (task.plan?.version ?? 0) + 1;
     // The approval covers the plan AND Blueprint's feature specification: change either and the hash changes, so the old approval no longer matches.
@@ -384,7 +411,7 @@ export function specCheck(store: Store, task: Task): ReturnType<typeof specStatu
  */
 export function enforceSpecContract(store: Store, teamArg: string, where: string): void {
   const t0 = lookup(store, store.read(), teamArg);
-  if (!POST_APPROVAL.includes(t0.state)) return;
+  if (!POST_APPROVAL.includes(t0.state) || isChild(t0)) return;                      // a worker has no spec of its own: the ticket's spec belongs to the lead, and a worker cannot change it (scope check, guard)
   const st = specCheck(store, t0);
   if (st.kind !== "drift") return;
   store.mutate((s) => {
@@ -575,6 +602,9 @@ export function verifyRecord(store: Store, teamArg: string, input: VerifyInput):
     const routine = task.state === "VERIFYING" && !passed && substantive === 0 && failed.length > 0 && failed.every(isRoutineFailure) && task.retries < store.config().maxRepairAttempts;
     const next: TaskState = routine ? "REVISING" : !passed || substantive > 0 ? "PROPOSING_REVISIONS" : "PREPARING_FINAL_REPORT";
     if (routine) task.autoRevision = { kind: "routine", baseCodeId: codeId, at: now() };
+    // A passed worker verification does not lead to a report or a pull request (only the lead has them): it stays VERIFYING with the evidence recorded, and the worker's
+    // own `esspi ticket handoff` (scope-checked, committed, clean) is what moves it to DONE_CHILD.
+    if (isChild(task) && next === "PREPARING_FINAL_REPORT") { store.event("verification", { task: task.id, passed, substantive, requiredChecks: required.length, next: "VERIFYING", worker: true }); return { passed, next: "VERIFYING" as TaskState, substantive, routine }; }
     transition(s, task, next, { store });
     store.event("verification", { task: task.id, passed, substantive, requiredChecks: required.length, next, routine });
     return { passed, next, substantive, routine };
@@ -673,6 +703,7 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
   enforceSpecContract(store, teamArg, "report-prepare");
   const early = store.read();
   const t0 = lookup(store, early, teamArg);
+  refuseChild(t0, "Preparing a final report and pull request");
   const meta = early.repo;
   if (!meta) throw new EsspiError("NO_REPO", "Repository is not connected; run setup.");
   fetchRemote(store.ctx.repoRoot, meta.remote); // network outside the state lock
@@ -715,6 +746,7 @@ export function reportPrepare(store: Store, teamArg: string, args: { title: stri
       "", "## Open findings", ...(task.verification.findings.length ? task.verification.findings.map((f) => `- ${f.severity} ${f.title}${f.files?.length ? ` (${f.files.slice(0, 5).join(", ")})` : ""}${f.detail ? ` — ${f.detail.replace(/\s+/g, " ").slice(0, 400)}` : ""}`) : ["- none"]),
       "", "## Revision history", ...(history.length ? history : ["- none"]),
       "", `Autonomous repair cycles used: ${task.retries}. Developer feedback cycles: ${task.feedbackCycles ?? 0}. Verifications recorded: ${task.verificationLog?.length ?? 1}.`,
+      ...(isParent(task) ? ["", "## Collaborative ticket", ...ticketSectionLines(collectTicketReport(store, task))] : []),     // one lifecycle, one PR: the workers' facts, from the engine and Git, are part of what the developer approves
     ];
     const reportFile = archive(store, task, `report.${shortHash(hash)}.md`, lines.join("\n"));
     task.report = { uncovered, file: reportFile, title: args.title, bodyFile: archive(store, task, `pr-body.${shortHash(hash)}.md`, body), codeId, headSha: head, targetSha, targetRef: task.targetRef, hash, preparedAt: now() };
@@ -739,6 +771,7 @@ export function publish(store: Store, teamArg: string): PublishResult {
 function publishInner(store: Store, teamArg: string): PublishResult {
   const s0 = store.read();
   const t0 = lookup(store, s0, teamArg);
+  refuseChild(t0, "Creating a pull request");
   const meta = s0.repo;
   const provider = providerOf(meta);
   if (!meta || !provider) throw new EsspiError("NO_PROVIDER", blockedMessage(store, meta) ?? "Remote publishing is blocked for this repository's host. Local work is unaffected.");
@@ -894,6 +927,11 @@ export function resume(store: Store, teamArg: string): Task {
     const task = lookup(store, s, teamArg);
     if (task.state !== "PAUSED" && task.state !== "BLOCKED") throw new EsspiError("NOT_PAUSED", `Task is ${task.state}; only PAUSED or BLOCKED tasks can be resumed.`);
     needWorktree(task);
+    if (task.ticket?.role === "child") {                                                                 // a ticket worker is un-paused by the engine's own rules, not by a command it can type for itself
+      if (task.ticket.policyPaused) throw new EsspiError("POLICY_PAUSED", `Team ${task.team} was paused because its session is not restricted from native cross-session messaging. It continues when a restricted session starts for it (esspi ticket resume <lead> team${task.team}), not by this command.`);
+      const v = verifyDelegation(store, s, task.id);
+      if (!v.ok) throw new EsspiError("DELEGATION_INVALID", `Team ${task.team} has no valid delegation (${v.reason}), so it is not resumed. The ticket lead re-issues authority (esspi ticket activate) or the plan is re-approved.`);
+    }
     const to = task.resumeTo ?? "PLANNING";
     if (task.preview?.stoppedBy) task.preview = { ...task.preview, stoppedBy: undefined };   // resuming the team lifts "I stopped the preview myself"
     transition(s, task, to, { store }); // approval gates are re-checked here
@@ -913,6 +951,11 @@ export function cancel(store: Store, teamArg: string): { task: Task; dirty: bool
     store.event("cancel", { task: task.id, dirtyWorktreePreserved: dirty });
     return { task, dirty };
   });
+  // Cancelling a ticket lead ends the whole ticket: its delegations ended with the write above, and every worker still running is cancelled too (work and branches are kept).
+  if (isParent(out.task)) for (const id of out.task.ticket!.children ?? []) {
+    const c = store.read().tasks[id];
+    if (c && !isTerminal(c.state)) { try { cancel(store, c.team); } catch (e) { store.event("cancel-child-failed", { task: id, error: (e as Error).message.slice(0, 200) }); } }
+  }
   safeReconcile(store);
   return out;
 }
@@ -978,6 +1021,7 @@ function restoreApprovedResolution(store: Store, taskId: string, remote: string)
 export function syncTask(store: Store, teamArg: string): SyncOutcome {
   const s0 = store.read();
   const task = lookup(store, s0, teamArg);
+  refuseChild(task, "Syncing with the target branch (a worker is brought up to date with the ticket branch by 'esspi ticket sync-child')");
   const meta = s0.repo;
   if (!meta) throw new EsspiError("NO_REPO", "Repository is not connected.");
   const team = task.team;

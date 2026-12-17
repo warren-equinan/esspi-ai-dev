@@ -10,6 +10,7 @@
 //     Blueprint's recovery contract names as completion bookkeeping, with the approved spec archived and the active spec reset. Anything else is a material change.
 //   * Blueprint's own commit question (Step 2) is skill text. ESSPI cannot make the model skip it; what it CAN do is refuse to publish unless the resulting Git state is exactly what
 //     a correct /complete leaves behind, and refuse every push/PR/merge before that.
+import { refuseChild } from "./role.ts";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isApproved } from "./approval.ts";
@@ -240,6 +241,7 @@ function staleApproval(store: Store, taskId: string, why: string): never {
 export function beginCompletion(store: Store, teamArg: string, opts: { token?: string; retry?: boolean } = {}): BeginResult {
   const s0 = store.read();
   const t0 = store.activeTask(s0, teamKey(teamArg));
+  refuseChild(t0, "Blueprint's /complete");
   if (t0.state !== "COMPLETING") throw new EsspiError("WRONG_STATE", `Blueprint's /complete is run only while the task is COMPLETING (it is ${t0.state}). ${t0.state === "PUBLISHING" ? "Completion is not needed or already validated: run 'esspi publish'." : t0.state === "WAITING_PR_CREATION_APPROVAL" ? "It starts when the developer approves the PR." : ""}`.trim());
   needWorktree(t0);
   const meta = s0.repo;
@@ -446,6 +448,7 @@ function failRecord(store: Store, taskId: string, kind: "gate" | "error" | "shap
 /** The orchestrator reports that /complete itself refused (or an error stopped it). PR creation stays blocked; with `needsChanges` the approval is invalidated and the revision loop starts. */
 export function completeFail(store: Store, teamArg: string, token: string, reason: string, needsChanges: boolean): string {
   const t = store.activeTask(store.read(), teamKey(teamArg));
+  refuseChild(t, "Reporting a Blueprint /complete failure");
   if (t.state !== "COMPLETING" || !t.completion) throw new EsspiError("WRONG_STATE", `Nothing is being completed (task is ${t.state}).`);
   if (!reason.trim()) throw new EsspiError("NO_REASON", "Say exactly what Blueprint's /complete refused or why it stopped.");
   // Reporting a failure only ever BLOCKS (or sends the task back to review), it can never advance anything: so once no live lease exists (the run failed validation, or its
@@ -463,6 +466,7 @@ export function completeFail(store: Store, teamArg: string, token: string, reaso
 export function recordCompletion(store: Store, teamArg: string, token: string): RecordResult {
   const s0 = store.read();
   const t0 = store.activeTask(s0, teamKey(teamArg));
+  refuseChild(t0, "Recording Blueprint's /complete");
   if (t0.state !== "COMPLETING" || !t0.completion) throw new EsspiError("WRONG_STATE", `Nothing is being completed (task is ${t0.state}).`);
   needWorktree(t0);
   const rec0 = t0.completion;
@@ -548,6 +552,7 @@ export interface PrecheckResult { ok: boolean; problems: string[]; detail: strin
 export function completePrecheck(store: Store, teamArg: string, token: string): PrecheckResult {
   const s0 = store.read();
   const t0 = store.activeTask(s0, teamKey(teamArg));
+  refuseChild(t0, "The completion precheck");
   if (t0.state !== "COMPLETING" || !t0.completion) throw new EsspiError("WRONG_STATE", `The completion precheck runs only while Blueprint's /complete is running for this task (it is ${t0.state}).`);
   needWorktree(t0);
   const rec0 = t0.completion;

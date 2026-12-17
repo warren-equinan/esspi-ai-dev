@@ -63,6 +63,8 @@ export function run(cmd: string, args: string[], opts: { cwd?: string; timeoutMs
       // A project's git hooks live in files an agent can edit, so every git process ESSPI spawns runs with hooks
       // disabled: agent-authored hook code must never run during ESSPI's merge, push or sync. (Applies only to git processes started by ESSPI, not to the developer's own git use.)
       GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/dev/null",
+      // refs/replace/* is writable by any session that can run git: a replacement object would change what every diff, rev-list and merge-base of the engine sees. Never honoured.
+      GIT_NO_REPLACE_OBJECTS: "1",
     },
   });
   const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";

@@ -24,14 +24,14 @@ const payload = (a: Omit<Authorization, "sig" | "consumedAt">): string => JSON.s
 /** Called only from the UserPromptSubmit hook, for a message the developer typed. */
 export const ttlMinutes = (a: AuthAction): number => TTL_MIN[a];
 
-export function recordAuthorization(store: Store, args: { action: AuthAction; scope: string; flags: string[] }): Authorization {
+export function recordAuthorization(store: Store, args: { action: AuthAction; scope: string; flags: string[]; via?: { session: string; prompt: string } }): Authorization {
   return store.mutate((s) => {
     const base = { id: newId("U"), action: args.action, scope: args.scope, flags: args.flags, at: now(), expiresAt: new Date(Date.now() + TTL_MIN[args.action] * 60_000).toISOString() };
-    const rec: Authorization = { ...base, sig: signText(store, payload(base)) };
+    const rec: Authorization = { ...base, sig: signText(store, payload(base)), ...(args.via ? { via: args.via } : {}) };
     // keep the list small: drop anything expired for a day or consumed
     const cutoff = Date.now() - 24 * 3600 * 1000;
     s.authorizations = [...(s.authorizations ?? []).filter((x) => !x.consumedAt && Date.parse(x.expiresAt) > cutoff), rec];
-    store.event("authorization-recorded", { action: rec.action, scope: rec.scope, flags: rec.flags });
+    store.event("authorization-recorded", { action: rec.action, scope: rec.scope, flags: rec.flags, ...(args.via ? { session: args.via.session.slice(0, 8), prompt: args.via.prompt.slice(0, 8) } : {}) });
     return rec;
   });
 }

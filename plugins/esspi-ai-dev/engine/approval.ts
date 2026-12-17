@@ -3,10 +3,7 @@
 //
 // Only the UserPromptSubmit hook calls recordDecision(): approvals come from messages the human typed,
 // never from an agent. The CLI deliberately has no approve/reject command.
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { atomicWrite, ensureDir } from "./fsx.ts";
+import { sign, signVia } from "./approvalcore.ts";
 import type { Store } from "./state.ts";
 import { markState, transition } from "./workflow.ts";
 import { onPrApproved } from "./completion.ts";
@@ -15,42 +12,7 @@ import { writeOutcome } from "./outcome.ts";
 import type { Approval, ApprovalType, Decision, State, Task, TaskState } from "./types.ts";
 import { newId, now, shortHash } from "./util.ts";
 
-function keyFor(store: Store): Buffer {
-  const file = join(store.ctx.stateDir, "keys", "approval.key");
-  if (!existsSync(file)) {
-    ensureDir(join(store.ctx.stateDir, "keys"));
-    // wx-style creation race is harmless: atomicWrite replaces with a complete key and all readers re-read.
-    if (!existsSync(file)) atomicWrite(file, randomBytes(32).toString("hex"));
-  }
-  return Buffer.from(readFileSync(file, "utf8").trim(), "hex");
-}
-
-/** Generic signing with the coordinator's key (used for developer-typed authorizations as well as approvals). */
-export function signText(store: Store, text: string): string { return createHmac("sha256", keyFor(store)).update(text).digest("hex"); }
-export function verifyText(store: Store, text: string, sig: string): boolean {
-  const expect = Buffer.from(signText(store, text), "hex"); const got = Buffer.from(String(sig), "hex");
-  return got.length === expect.length && timingSafeEqual(got, expect);
-}
-
-const payload = (a: Omit<Approval, "sig">): string =>
-  JSON.stringify([a.id, a.taskId, a.team, a.type, a.decision, a.hash, a.feedback ?? "", a.approver, a.at]);
-
-export function sign(store: Store, a: Omit<Approval, "sig">): string {
-  return createHmac("sha256", keyFor(store)).update(payload(a)).digest("hex");
-}
-
-function sigOk(store: Store, a: Approval): boolean {
-  const { sig, ...rest } = a;
-  const expect = Buffer.from(sign(store, rest), "hex");
-  const got = Buffer.from(String(sig), "hex");
-  return got.length === expect.length && timingSafeEqual(got, expect);
-}
-
-/** True when `id` is a genuine, untampered, developer-typed decision record for this task. Used to authorize a minor cycle from the developer's own feedback. */
-export function genuineDecision(store: Store, s: State, taskId: string, id: string): Approval | undefined {
-  const a = s.approvals.find((x) => x.id === id && x.taskId === taskId);
-  return a && sigOk(store, a) ? a : undefined;
-}
+export { genuineDecision, isApproved, sign, signText, verifyText } from "./approvalcore.ts";
 
 /** The hash of what is currently awaiting a decision of this type, or undefined if nothing is. */
 export function subjectHash(task: Task, type: ApprovalType): string | undefined {
@@ -69,26 +31,14 @@ const AWAITING: Record<ApprovalType, (t: Task) => boolean> = {
   conflicts: (t) => t.sync.state === "WAITING_CONFLICT_APPROVAL",
 };
 
-/**
- * True only if the latest decision for (task,type) is "approve", is bound to `currentHash`,
- * and carries a valid signature. Any mismatch (changed plan/code, other task, tampering) -> false.
- * Signature checking needs the store; callers without one use `isApprovedUnsigned` for hook-time reads.
- */
-export function isApproved(s: State, task: Task, type: ApprovalType, currentHash: string, store?: Store): boolean {
-  const recs = s.approvals.filter((a) => a.taskId === task.id && a.type === type);
-  const last = recs[recs.length - 1];
-  if (!last || last.decision !== "approve" || last.hash !== currentHash) return false;
-  if (store && !sigOk(store, last)) return false;
-  return true;
-}
-
 export interface DecisionResult { ok: boolean; message: string; task?: Task }
 
 /** Record a human decision and apply its workflow consequence. Called by the approvals hook only. */
 export function recordDecision(
   store: Store,
-  args: { team: string; type: ApprovalType; decision: Decision; feedback?: string; expectHash?: string; approver?: string },
+  args: { team: string; type: ApprovalType; decision: Decision; feedback?: string; expectHash?: string; approver?: string; via?: { session: string; prompt: string } },
 ): DecisionResult {
+  if (/^engine:/i.test(String(args.approver ?? ""))) return { ok: false, message: "An approval can only be recorded for a person; 'engine:' identities cannot approve." };
   return store.mutate((s): DecisionResult => {
     const slot = s.teams[args.team];
     const task = slot?.activeTaskId ? s.tasks[slot.activeTaskId] : undefined;
@@ -108,7 +58,7 @@ export function recordDecision(
       id: newId("A"), taskId: task.id, team: args.team, type: args.type, decision: args.decision,
       hash, feedback: args.feedback, approver: args.approver ?? process.env.USER ?? "developer", at: now(),
     };
-    const signed = { ...rec, sig: sign(store, rec) };
+    const signed: Approval = { ...rec, sig: sign(store, rec), ...(args.via ? { via: args.via, viaSig: signVia(store, rec.id, args.via) } : {}) };
     s.approvals.push(signed);
     applyConsequence(s, store, task, args.type, args.decision, args.feedback, signed);
     store.event("approval", { task: task.id, team: args.team, type: args.type, decision: args.decision, hash: shortHash(hash) });

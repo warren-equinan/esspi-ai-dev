@@ -84,7 +84,9 @@ export function layout(view, opts) {
   // --- pieces
   const live = over ? (sf.final.ok ? `${P.green}✓ COMPLETED${P.r}` : `${P.red}✗ ${sf.state === "CANCELLED" ? "CANCELLED" : "FAILED"}${P.r}`) : `${P.green}● LIVE${P.r}`;
   const liveW = vlen(live);
-  const titleL = `ESSPI AI-DEV | TEAM ${clean(sf.team, 8)}`;
+  // Collaborative ticket (Beta.14): an additive block read from ticket.json. Without it (every independent team) nothing below changes.
+  const tk = view.ticket && view.ticket.v === 1 && Array.isArray(view.ticket.workers) ? view.ticket : null;
+  const titleL = tk ? (tk.role === "lead" ? `ESSPI AI-DEV | TICKET ${clean(sf.team, 8)}` : `ESSPI AI-DEV | TEAM ${clean(sf.team, 8)} · ticket ${clean(tk.ticketId, 24)}`) : `ESSPI AI-DEV | TEAM ${clean(sf.team, 8)}`;
   const taskText = clean(sf.title, 160);
   const sep = `${P.grey}${"─".repeat(inner)}${P.r}`;
   const twoCol = (left, leftPlain, right, rightPlain) => {
@@ -136,6 +138,39 @@ export function layout(view, opts) {
     return twoCol(left, `x ${fit(text, inner - 14)}`, r ? `${P.grey}${r}${P.r}` : "", r);
   };
 
+  // --- ticket pieces (counts and states only; message text never reaches this file)
+  const num = (x) => (Number.isFinite(x) ? Math.max(0, Math.floor(x)) : 0);
+  const mailBadge = (m) => {
+    if (!m) return "";
+    const exhausted = m.wake === "exhausted";
+    const parts = [];
+    if (num(m.unread) > 0) parts.push(`✉ ${num(m.unread)}${num(m.actionable) > 0 && num(m.actionable) !== num(m.unread) ? ` (${num(m.actionable)} act)` : ""}`);
+    if (exhausted) parts.push(`wakes used up ${num(m.wakesUsed)}/${num(m.wakesMax)}`);
+    else if (m.wake === "rate-limited") parts.push("wake queued");
+    return parts.join(" · ");
+  };
+  const STATUS = { waiting: "waiting for dependencies", "worktree-pending": "setting up", ready: "ready", running: "running", interrupted: "INTERRUPTED", "session-unknown": "session unknown", "launch-requested": "launching", "launch-failed": "launch failed", "not-launched": "no session yet", paused: "paused", "handed-off": "handed off", integrated: "integrated", ended: "ended" };
+  const wIcon = (w) => (w.status === "integrated" ? `${P.green}✓${P.r}` : w.status === "handed-off" ? `${P.yellow}✓${P.r}` : w.status === "running" ? `${P.blue}${SPIN[Math.floor(now / 2000) % 4]}${P.r}` : w.status === "interrupted" || w.status === "launch-failed" ? `${P.red}!${P.r}` : w.status === "waiting" || w.status === "ended" ? `${P.grey}○${P.r}` : `${P.yellow}●${P.r}`);
+  const ticketSummary = () => {
+    if (!tk) return "";
+    const p = tk.progress ?? {}; const b = mailBadge(tk.mail);
+    const text = `Ticket ${clean(tk.ticketId, 24)} · ${num(p.integrated)}/${num(p.total)} integrated${num(tk.handedOff) ? ` · ${num(tk.handedOff)} handed off` : ""}${tk.role === "worker" ? ` · lead ${clean(tk.lead?.team, 6)} ${clean(tk.lead?.state, 16)}` : ""}${b ? ` · ${b}` : ""}`;
+    const hot = tk.mail && (num(tk.mail.unread) > 0 || tk.mail.wake === "exhausted");
+    return `${hot ? P.yellow : P.lav}${fit(text, inner)}${P.r}`;
+  };
+  const workerRow = (w) => {
+    const dep = w.status === "waiting" ? w.deps.filter((d) => d.state !== "INTEGRATED").map((d) => clean(d.key, 12)).join(",") : "";
+    const right = `${STATUS[w.status] ?? clean(w.status, 16)}${dep ? ` (${dep})` : ""}${mailBadge({ unread: w.unread, actionable: w.actionable, wake: w.wake, wakesUsed: w.wakesUsed, wakesMax: w.wakesMax }) ? ` · ${mailBadge({ unread: w.unread, actionable: w.actionable, wake: w.wake, wakesUsed: w.wakesUsed, wakesMax: w.wakesMax })}` : ""}`;
+    const rc = w.status === "interrupted" || w.status === "launch-failed" ? P.red : w.status === "integrated" ? P.green : w.status === "running" ? P.blue : P.grey;
+    const left = `team ${clean(w.team, 4)} ${clean(w.key, 14)} · ${clean(w.stage, 16)}`;
+    const rightFit = fit(right, Math.max(8, inner - 6 - 8));
+    const room = Math.max(6, inner - 2 - vlen(rightFit) - 2);
+    const l = fit(left, room);
+    return twoCol(`${wIcon(w)} ${P.white}${l}${P.r}`, `x ${l}`, `${rc}${rightFit}${P.r}`, rightFit);
+  };
+  const ticketFull = () => (tk ? [ticketSummary, ...tk.workers.slice(0, 8).map((w) => () => workerRow(w))] : []);
+  const badgeOnly = () => { if (!tk) return ""; const p = tk.progress ?? {}; const b = mailBadge(tk.mail); return `T ${num(p.integrated)}/${num(p.total)}${b ? ` ${b}` : ""}`; };
+
   // --- footer pieces
   const pending = sf.pending;
   const activityLine = () => {
@@ -185,10 +220,12 @@ export function layout(view, opts) {
     if (n <= 1) {
       const cur = current ? `${current.label}${current.timed && current.status === "running" ? ` ${fmtDur(stageTime(current, now))}` : ""}` : "";
       const e = elapsed();
-      const l = fit(`ESSPI T${clean(sf.team, 4)} ${over ? (sf.final.ok ? "✓" : "✗") : "●"} ${cur} | ${tokensText(0)} | ${e}`, inner);
+      const l = fit(`ESSPI ${tk && tk.role === "lead" ? "" : "T"}${clean(sf.team, 4)} ${over ? (sf.final.ok ? "✓" : "✗") : "●"} ${cur} | ${tokensText(0)} | ${e}${tk ? ` | ${badgeOnly()}` : ""}`, inner);
       return [`${P.b}${P.lav}${l}${P.r}`];
     }
+    if (tk && n === 2) { const r = ribbon(); const b = badgeOnly(); return [headerMerged(), vlen(r) + vlen(b) + 2 <= inner ? `${r}  ${P.lav}${b}${P.r}` : r]; }
     if (n === 2) return [headerMerged(), ribbon()];
+    if (tk) return [headerMerged(), ribbon(), ticketSummary()];
     return [headerMerged(), ribbon(), tokElapsedLineWithActivity()];
   };
   function tokElapsedLineWithActivity() {
@@ -230,13 +267,17 @@ export function layout(view, opts) {
     }
     return out;
   };
-  for (let foldTail = 0; foldTail <= Math.max(0, tailCount); foldTail += foldTail === 0 ? Math.max(2, 1) : 1) {
-    if (foldTail === 1) continue;
-    for (let foldHead = 0; foldHead <= lead; foldHead++) {
-      if (foldHead === 1) continue;
-      const body = build(foldHead, foldTail);
-      for (const fr of frames) {
-        if (fr.h.length + body.length + fr.f.length <= rows) return [...fr.h.map((x) => x()), ...body.map((x) => x()), ...fr.f.map((x) => x())];
+  // A ticket member keeps its ticket lines in preference to unfolded stages: the full block, then its one-line summary, then (only when nothing else fits) none.
+  const tlOptions = tk ? [ticketFull(), [ticketSummary], []] : [[]];
+  for (const tl of tlOptions) {
+    for (let foldTail = 0; foldTail <= Math.max(0, tailCount); foldTail += foldTail === 0 ? Math.max(2, 1) : 1) {
+      if (foldTail === 1) continue;
+      for (let foldHead = 0; foldHead <= lead; foldHead++) {
+        if (foldHead === 1) continue;
+        const body = build(foldHead, foldTail);
+        for (const fr of frames) {
+          if (fr.h.length + body.length + tl.length + fr.f.length <= rows) return [...fr.h.map((x) => x()), ...body.map((x) => x()), ...tl.map((x) => x()), ...fr.f.map((x) => x())];
+        }
       }
     }
   }
@@ -265,7 +306,7 @@ export function readView(input, env = process.env) {
   const dir = join(hit.stateDir, "monitor", hit.taskId);
   const stages = readJson(join(dir, "stages.json"), null);
   if (!stages || !Array.isArray(stages.stages)) return null;
-  return { stages, activity: readJson(join(dir, "activity.json"), null), tokens: readJson(join(dir, "tokens.json"), null), input, home };
+  return { stages, activity: readJson(join(dir, "activity.json"), null), tokens: readJson(join(dir, "tokens.json"), null), ticket: readJson(join(dir, "ticket.json"), null), input, home };
 }
 
 /** Everything the status line prints for this stdin document. Pure apart from reading files; returns "" when this session is not an ESSPI team's. */

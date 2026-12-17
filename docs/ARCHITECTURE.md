@@ -1,4 +1,4 @@
-# ESSPI AI-Dev: architecture (as built, 0.1.0-beta.8; Beta.11 section below)
+# ESSPI AI-Dev: architecture (as built; original text 0.1.0-beta.8, later sections per release; Beta.14 section at the end)
 
 ## Ownership
 - **Main Coordinator** = the `esspi` CLI (`engine/*.ts`) + hooks. Deterministic TypeScript, **no model calls**. One logical authority
@@ -246,3 +246,26 @@ preview (two teams on distinct ports while a third develops, unverified/stale/fa
 
 **Task history and context retrieval (0.1.0-beta.10, `engine/history.ts`, `historytext.ts`, `outcome.ts`).** History is task-based (unique task id; the team is an attribute, so reusing a team number never overwrites a record). `startTeam` / `activateQueued` call `writeHistoryContext` after the task exists, outside the state lock: `searchHistory` reads LOCAL records from `state.json` (+ `tasks/<id>/` artifacts of the few records shown) and SHARED records from Blueprint archives on the target ref (`git ls-tree` + `git grep -l` prefilter + one `git cat-file --batch`, validated with `splitArchive` and the completion annotation), merges a local task with the archive of its branch, ranks (ticket, files, verified feature identity, words, status, recency), validates freshness against the current target, and renders `history-context.md` (one JSON line per record, within `history.maxChars`). `outcome.json` is written by `removeView` and at every task end, before the monitor view's agent and token data can be deleted. No network beyond the fetch the caller already did; no model call; every failure is a note.
 
+## Collaborative tickets and Automatic Ticket Delegation (0.1.0-beta.14)
+Full design and phase-by-phase implementation record: `docs/BETA14-ATD-PROPOSAL.md` (sections 20 to 28). This section is the summary.
+
+**Ownership is unchanged**: the Main Coordinator (deterministic TypeScript, no model calls) enforces; the Team Orchestrator and the agents reason. Beta.14 adds **no new agent**: in ticket mode the Team Orchestrator runs as the **ticket lead** `T<n>` (skill `ticket`), and a worker session follows the internal `ticket-worker` procedure with the same Planning (lead only), Development and Verification agents.
+
+| Part | Where | What it does |
+|---|---|---|
+| Ticket lead identity `T<n>` | `ticket.ts`, `state.ts` | Separate namespace from numbered teams; own branch and worktree; the ticket text is data |
+| Schema migration | `state.ts`, `compat.ts`, `identity.ts` | Schema 2 (ticket data) only when the first ticket starts; plugin identity and capability check so an older plugin refuses to operate; Beta.13 state is kept |
+| Delegation | `delegation.ts`, `delegate.ts`, `capability.ts` | The AI's `delegation.json` is a **proposal** the engine validates (ownership, dependencies, limits, criteria); `Delegation` is **engine-signed** from the approved plan and is never a human approval |
+| Worker scope and parent lock | `workerscope.ts`, `parentlock.ts`, `guard.ts`, `shellguard.ts` | Guardrails refuse out-of-scope edits and git operations that publish or rewrite refs; hand-off and integration re-check scope, contracts and merge provenance from Git |
+| Slots and dependency scheduling | `ticket.ts` | Free numbered slots only (never an occupied one; optional `maxActiveTeams`); dependents start when a dependency is integrated |
+| Integration | `ticket.ts` | `integrate`: per-ticket lock, fast-forward only, `NEEDS_SYNC`/`sync-child`, crash-safe and repeatable |
+| Sessions and launching | `platform.ts`, `sessions.ts`, `launch.ts`, `liveness.ts`, `sessionpolicy.ts`, `messaging.ts` | Linux/WSL `/proc` process identity (executable verified); registry; duplicate prevention; restricted lead restart; the pull-model launch protocol (fixed command, single-use nonce) used by the VS Code extension and by `--manual` |
+| VS Code extension | `extensions/esspi-launcher/` | One dependency-free file that runs the fixed `esspi ticket launch-spec` command and opens terminals; decides nothing; optional |
+| Mailbox and wake-up | `mailbox.ts`, `hookmail.ts`, `hooks/ticket-mail.mjs`, `hooks/ticket-wake.mjs` | Ticket-scoped messages with batching and limits; delivery at prompt, tool call and session start; automatic idle wake through a Claude Code hook |
+| Approval provenance | `provenance.ts`, `hooks.ts`, `approvalcore.ts` | A decision is recorded only if the hook was started by a real interactive session and the typed text is the latest human entry of its transcript; replay ledger; signed `via` on the record |
+| Caller authentication | `callerauth.ts`, `cli.ts` | Every store-using engine command: which session owns the caller, is it registered and not stale, does the command match its task and role; `CALLER_NOT_AUTHENTICATED` and no change otherwise |
+| Live Monitor, reports, metrics | `ticketview.ts`, `livemon.ts`, `report`, `metrics` | Parent and child views; ticket and worker reports; measured tokens only |
+
+**Lifecycle of a ticket**: `ticket start` (lead T<n>) -> analysis (default one worker) -> plan and proposal -> **one** Plan Approval -> `ticket activate` (slots, worktrees, signed delegations, launch requests) -> workers develop, verify and hand off -> `ticket integrate` in plan order -> integrated verification and preview -> PR Creation Approval -> **one** Blueprint `/complete` by the lead -> `publish`: **one** PR.
+
+**Limits (Beta.14).** Guardrails are **application-level**, not OS isolation; same-OS-user code is outside them (proposal 28.5). Ticket mode needs Linux or WSL2 (`/proc`). Wake-up depends on a Claude Code hook behaviour proven only in feasibility experiments. **Not live-validated** (see CHANGELOG and `docs/BETA14-MANUAL-TESTING.md`); 892 offline and simulated tests pass.
