@@ -413,7 +413,7 @@ The token itself is never shown. Note that ESSPI cannot prove **write** permissi
 
 ## Step 12. Install ESSPI AI-Dev from a marketplace
 
-Skip this step if `claude plugin list` already shows `esspi-ai-dev` at version `0.1.0-beta.15` or newer.
+Skip this step if `claude plugin list` already shows `esspi-ai-dev` at version `0.1.0-beta.16` or newer.
 
 **Choose ONE marketplace source.** Both contain the same code and use the same marketplace name (`esspi-marketplace`), so only one can be configured at a time. Use the source your team tells you to use. If a source is private, you need your own Git access to it.
 
@@ -435,7 +435,7 @@ claude plugin install esspi-ai-dev@esspi-marketplace
 claude plugin list
 ```
 
-Expected result of `claude plugin list`: an entry `esspi-ai-dev@esspi-marketplace` with `Version: 0.1.0-beta.15` and `Status: ✔ enabled`.
+Expected result of `claude plugin list`: an entry `esspi-ai-dev@esspi-marketplace` with `Version: 0.1.0-beta.16` and `Status: ✔ enabled`.
 
 To switch sources later: `claude plugin marketplace remove esspi-marketplace`, then add the other one. Check the current source with `claude plugin marketplace list`.
 
@@ -501,7 +501,7 @@ Tick every line. If one is not true, go back to the step in brackets.
 - [ ] I created a scoped API token with the three scopes and an expiry date, and I did not paste it anywhere except `credentials.json` (Step 8)
 - [ ] `credentials.json` is in the right place for my system (Linux or WSL: inside WSL), is valid JSON, and has an entry for my repository (Step 9)
 - [ ] The folder is mode `700` and the file is mode `600` (Windows: only my account is listed by `icacls`) (Steps 10 and 11)
-- [ ] `claude plugin list` shows `esspi-ai-dev@esspi-marketplace`, version `0.1.0-beta.15`, enabled (Step 12)
+- [ ] `claude plugin list` shows `esspi-ai-dev@esspi-marketplace`, version `0.1.0-beta.16`, enabled (Step 12)
 - [ ] I started `claude` from my project folder, in the terminal with the loaded key (Step 13)
 - [ ] `/esspi-ai-dev:setup` shows that the credential is OK and that the repository and pull requests are readable (Step 13)
 - [ ] `/esspi-ai-dev:setup` reports `READY` or `READY with warnings`, and any setup pull request is merged (Steps 13 and 14)

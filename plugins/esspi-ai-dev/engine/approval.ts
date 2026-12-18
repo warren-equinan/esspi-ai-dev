@@ -33,26 +33,40 @@ const AWAITING: Record<ApprovalType, (t: Task) => boolean> = {
 
 export interface DecisionResult { ok: boolean; message: string; task?: Task }
 
+/** What a decision would act on right now, or why it cannot be made. Read-only: the hook uses it to bind a claim, recordDecision to judge it. `bind` is what the claim was made against. */
+export type DecisionCheck = { ok: false; message: string; task?: Task } | { ok: true; task: Task; type: ApprovalType; hash: string };
+export function checkDecision(s: State, args: { team: string; type: ApprovalType; decision: Decision; expectHash?: string; bind?: { taskId: string; type: ApprovalType; hash: string } }): DecisionCheck {
+  const slot = s.teams[args.team];
+  const task = slot?.activeTaskId ? s.tasks[slot.activeTaskId] : undefined;
+  if (!task) return { ok: false, message: `Team ${args.team} has no active task.` };
+  let type = args.type;
+  // A conflict resolution is decided as a REVISION proposal. The old `... conflicts` wording still works and is mapped onto it.
+  if (type === "conflicts" && task.state === "WAITING_REVISION_APPROVAL" && task.revisions?.kind === "conflict") type = "revisions";
+  if (!AWAITING[type](task)) {
+    return { ok: false, message: `Team ${args.team} is not waiting for a ${type} decision (state: ${task.state}, sync: ${task.sync.state}).`, task };
+  }
+  const hash = subjectHash(task, type);
+  if (!hash) return { ok: false, message: `Nothing to ${args.decision} yet: no ${type} version has been submitted.`, task };
+  if (args.expectHash && !hash.startsWith(args.expectHash)) {
+    return { ok: false, message: `Stale: you referred to ${args.expectHash}, but the current ${type} version is ${shortHash(hash)}. Review it and decide again.`, task };
+  }
+  // Beta.16: a decision that was submitted for one task and one version is never applied to another (the plan or report changed, or the team has a new task, since you typed it).
+  if (args.bind && (args.bind.taskId !== task.id || args.bind.type !== type || args.bind.hash !== hash)) {
+    return { ok: false, message: `Stale: you decided on ${type} version ${shortHash(args.bind.hash)}${args.bind.taskId !== task.id ? " of an earlier task" : ""}, but the current ${type} version is ${shortHash(hash)}. Nothing was approved; review the current one and decide again.`, task };
+  }
+  return { ok: true, task, type, hash };
+}
+
 /** Record a human decision and apply its workflow consequence. Called by the approvals hook only. */
 export function recordDecision(
   store: Store,
-  args: { team: string; type: ApprovalType; decision: Decision; feedback?: string; expectHash?: string; approver?: string; via?: { session: string; prompt: string } },
+  args: { team: string; type: ApprovalType; decision: Decision; feedback?: string; expectHash?: string; approver?: string; via?: { session: string; prompt: string }; bind?: { taskId: string; type: ApprovalType; hash: string } },
 ): DecisionResult {
   if (/^engine:/i.test(String(args.approver ?? ""))) return { ok: false, message: "An approval can only be recorded for a person; 'engine:' identities cannot approve." };
   return store.mutate((s): DecisionResult => {
-    const slot = s.teams[args.team];
-    const task = slot?.activeTaskId ? s.tasks[slot.activeTaskId] : undefined;
-    if (!task) return { ok: false, message: `Team ${args.team} has no active task.` };
-    // A conflict resolution is decided as a REVISION proposal. The old `... conflicts` wording still works and is mapped onto it.
-    if (args.type === "conflicts" && task.state === "WAITING_REVISION_APPROVAL" && task.revisions?.kind === "conflict") args = { ...args, type: "revisions" };
-    if (!AWAITING[args.type](task)) {
-      return { ok: false, message: `Team ${args.team} is not waiting for a ${args.type} decision (state: ${task.state}, sync: ${task.sync.state}).`, task };
-    }
-    const hash = subjectHash(task, args.type);
-    if (!hash) return { ok: false, message: `Nothing to ${args.decision} yet: no ${args.type} version has been submitted.`, task };
-    if (args.expectHash && !hash.startsWith(args.expectHash)) {
-      return { ok: false, message: `Stale: you referred to ${args.expectHash}, but the current ${args.type} version is ${shortHash(hash)}. Review it and decide again.`, task };
-    }
+    const c = checkDecision(s, args);
+    if (!c.ok) return { ok: false, message: c.message, ...(c.task ? { task: c.task } : {}) };
+    const { task, hash } = c; args = { ...args, type: c.type };
 
     const rec: Omit<Approval, "sig"> = {
       id: newId("A"), taskId: task.id, team: args.team, type: args.type, decision: args.decision,

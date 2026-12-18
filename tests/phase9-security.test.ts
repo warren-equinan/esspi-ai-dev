@@ -43,7 +43,9 @@ function transcripts(f: Fixture, sid = SID) {
 }
 const APPROVE = "/esspi-ai-dev:coordinator team1 approve plan";
 const hook = (s: ReturnType<typeof scene>, prompt: string, o: { platform?: Platform; extra?: Record<string, unknown> } = {}) => handleVerifiedPrompt(s.input(prompt, s.f.work, o.extra), { platform: o.platform ?? sessionIn(s.f.work), waitMs: 0 });
-const nothing = (r: { additionalContext?: string }): void => assert.match(r.additionalContext ?? "", /NOTHING WAS RECORDED/);
+// Beta.16: a message that cannot be proven at once is not refused on the spot but noted as a claim, which grants nothing and expires; both outcomes record NOTHING. (Tests that need the expiry
+// itself call `expireAll`.) A decision that is not even awaiting says so without a claim.
+const nothing = (r: { additionalContext?: string }): void => assert.match(r.additionalContext ?? "", /NOTHING WAS RECORDED|NOT VERIFIED YET|NOT recorded/);
 const state1 = (s: ReturnType<typeof scene>): string => s.store.task(s.t1.id).state;
 
 // ------------------------------------------------------------------------------------------------------------------ human approval provenance
@@ -55,7 +57,7 @@ test("a typed approval that is in the session's transcript is recorded, once, wi
   const a = s.store.read().approvals.at(-1)!;
   assert.equal(a.via?.session, SID); assert.ok(a.via?.prompt); assert.ok(a.viaSig); assert.ok(sigOk(s.store, a));
   const before = s.store.read().approvals.length;
-  assert.deepEqual(hook(s, APPROVE), {}, "a replay of the same message is silently ignored, and says nothing that could be mistaken for a decision");
+  assert.doesNotMatch(hook(s, APPROVE).additionalContext ?? "", /DECISION RECORDED|REQUEST IS RECORDED/, "a replay of the same message records nothing and says nothing that could be mistaken for a decision");
   assert.equal(s.store.read().approvals.length, before);
   assert.ok(s.store.read().promptLedger?.length);
   // tampering with the recorded provenance breaks the record

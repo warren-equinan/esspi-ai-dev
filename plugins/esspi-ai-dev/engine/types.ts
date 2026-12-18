@@ -326,6 +326,31 @@ export interface Authorization {
   taskId?: string; planHash?: string;
 }
 
+/**
+ * Beta.16: a developer message that WOULD record a decision or a request, waiting for its proof. The UserPromptSubmit hook runs BEFORE Claude Code writes the typed message into the
+ * session's transcript, so the hook can only note the claim; the proof (an entry marked as typed by a person, written after the claim) is looked for when ESSPI next runs (claims.ts).
+ * A claim carries NO authority: nothing is approved, recorded or unlocked until it is verified, and an unverified claim expires. It is bound, when it is made, to the exact task,
+ * operation and approval hash the developer was looking at, so it can never be applied to a changed plan, report or team.
+ */
+export interface Claim {
+  id: string; v: 1;
+  session: string; transcript: string; cwd: string;
+  /** The message as the hook received it (compared with what the transcript recorded). */
+  prompt: string;
+  at: string; expiresAt: string;
+  /** Size of the transcript file when the claim was made (0 when it did not exist yet); used only when an entry has no usable time. */
+  offset: number;
+  bind: { kind: "decision"; team: string; type: ApprovalType; taskId: string; hash: string } | { kind: "request"; action: string; scope: string; taskId?: string };
+  /** pending: waiting for the transcript. settling: proven and being applied by one process. applied: the decision/request was recorded. refused: proven, but the decision itself was refused (stale, wrong state). expired / failed: never proven. */
+  state: "pending" | "settling" | "applied" | "refused" | "expired" | "failed";
+  settledAt?: string; why?: string;
+  /** The transcript entry that proved it (set when it moves to settling) and how many times an interrupted settlement was taken over: a crashed settler is recovered once or twice, never forever. */
+  proof?: string; recoveries?: number;
+  /** What the developer and the agent are told; `delivered` once some command printed it. */
+  result?: string; delivered?: boolean;
+  sig: string;
+}
+
 /** Beta.14: what makes a task part of a collaborative ticket. Absent on every independent team's task (and on every Beta.13 task). */
 export interface TicketInfo {
   role: "parent" | "child";
@@ -388,6 +413,8 @@ export interface State {
   authorizations?: Authorization[];
   /** Phase 9: typed messages already used as a decision or a request (session + transcript entry), so one message can never be applied twice. Bounded; see provenance.ts. */
   promptLedger?: Array<{ k: string; at: string; outcome: string }>;
+  /** Beta.16: typed messages waiting for (or just given) their proof, see Claim. Bounded. */
+  claims?: Claim[];
   monitor: {
     lastTickAt?: string; nextTickAfter?: string; failures: number; targets: Record<string, string>; watcher?: WatcherRecord;
     /** Provider API health (GitHub or Bitbucket), separate from git fetch: consecutive failures and when the next scheduled attempt is allowed. Absent = healthy. */

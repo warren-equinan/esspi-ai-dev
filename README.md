@@ -2,7 +2,7 @@
 
 **Plan, develop, test and review software with Claude Code and AI Blueprint.**
 
-`0.1.0-beta.15` · Developer preview · GitHub & Bitbucket Cloud
+`0.1.0-beta.16` · Developer preview · GitHub & Bitbucket Cloud
 
 ESSPI AI-Dev is a Claude Code plugin that turns tasks into approved plans, coordinates AI development teams, verifies changes and prepares pull requests (PRs).
 
@@ -257,7 +257,7 @@ For a private marketplace, your own Git credentials must be able to read the rep
 claude plugin list
 ```
 
-Look for `esspi-ai-dev@esspi-marketplace`, enabled, at version `0.1.0-beta.15`. Restart Claude Code if it is already running.
+Look for `esspi-ai-dev@esspi-marketplace`, enabled, at version `0.1.0-beta.16`. Restart Claude Code if it is already running.
 
 Already installed? Go to [Updating ESSPI](#updating-esspi). Do not add both marketplace sources: they share the same marketplace name.
 

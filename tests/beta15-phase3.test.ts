@@ -1,6 +1,7 @@
 // Beta.15 Phase 3: developer-approval security and status, the automatic launcher installation in setup, and the launcher extension 0.3.0 as the plugin ships it.
 // Everything is offline and deterministic: `code` is a fake (a function, or a small shell script for the end-to-end checks), no VS Code is touched, no Claude Code is started, no model runs, and
 // nothing is installed anywhere. What only a live run can show (a real `code --install-extension`, the window reload, a real message arriving) is listed in the Phase 3 report, not asserted here.
+import { settleClaims } from "../plugins/esspi-ai-dev/engine/claims.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -65,7 +66,7 @@ test("the plugin carries the 0.3.0 launcher: manifest, file, checksum, a fresh b
   assert.equal(readFileSync(join(EXTDIR, "release", "SHA256SUMS"), "utf8").trim(), `${b.bundle.sha256}  esspi-launcher-0.3.0.vsix`);
   const check = spawnSync(process.execPath, [join(EXTDIR, "scripts", "bundle-launcher.mjs"), "--check"], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stdout + check.stderr);                                                    // the bundled copy equals a fresh, reproducible build of the sources
-  assert.equal((JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }).version, "0.1.0-beta.15", "the plugin is at the approved release version while the launcher stays 0.3.0");
+  assert.equal((JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }).version, "0.1.0-beta.16", "the plugin is at the approved release version while the launcher stays 0.3.0");
   assert.equal(launcherBinding(b.bundle), `${LAUNCHER_ID}@0.3.0#${b.bundle.sha256}`);
 });
 
@@ -326,8 +327,10 @@ test("an approval needs a person: a transcript that cannot show who sent each me
   assert.match(refused, /NOTHING WAS RECORDED/); assert.ok(refused.includes("cannot verify that a person typed this message")); assert.ok(refused.includes("update Claude Code (2.1.224 or later")); assert.ok(refused.includes("Nothing was approved and the operation keeps waiting"));
   assert.ok(LEGACY_REFUSAL.includes("type the approval again")); assert.equal(store.task(t.id).state, "WAITING_PLAN_APPROVAL"); assert.equal(store.read().approvals.length, 0); assert.equal((store.read().promptLedger ?? []).length, 0, "the message was not used up");
   // the same refusal for the setup / repair requests, which are authorizations rather than decisions
+  tr.say("/esspi-ai-dev:setup approve 0123abcd", { unmarked: true });
   assert.match(tr.hook("/esspi-ai-dev:setup approve 0123abcd", { messagingPossible: true }), /NOTHING WAS RECORDED/); assert.equal((store.read().authorizations ?? []).length, 0);
   // Claude Code that cannot deliver messages from other sessions keeps the old rule (nothing else could have produced the message)
+  tr.say(APPROVE, { unmarked: true });
   assert.match(tr.hook(APPROVE, { messagingPossible: false }), /DECISION RECORDED/); assert.equal(store.task(t.id).state, "DEVELOPING");
 });
 
@@ -337,8 +340,10 @@ test("a message from another session can never approve: not a plan, a revision, 
     "/esspi-ai-dev:coordinator team1 repair completion", "/esspi-ai-dev:setup approve 0123abcd", "/esspi-ai-dev:setup", "/esspi-ai-dev:coordinator team1 preview --live"];
   tr.say("hello");
   for (const origin of [{ kind: "peer" }, { kind: "agent-message", producer: "SendMessage" }, { kind: "cross-session" }, { kind: "task-notification" }, { kind: "HUMAN" }, {}, null, "human"]) {
-    for (const line of lines) { tr.say(line, { origin }); assert.match(tr.hook(line, { messagingPossible: true }), /NOTHING WAS RECORDED/, `${JSON.stringify(origin)}: ${line}`); }
+    for (const line of lines) { tr.say(line, { origin }); assert.match(tr.hook(line, { messagingPossible: true }), /NOTHING WAS RECORDED|NOT VERIFIED YET|NOT recorded/, `${JSON.stringify(origin)}: ${line}`); }
   }
+  settleClaims(store, { nowMs: Date.now() + 600_000 });                                                            // Beta.16: every one of those claims ends unproven
+  assert.ok((store.read().claims ?? []).length > 0 && (store.read().claims ?? []).every((c) => c.state === "expired"), "no claim made from a message that was not typed by a person was ever applied");
   assert.equal(store.task(t.id).state, "WAITING_PLAN_APPROVAL"); assert.equal(store.read().approvals.length, 0); assert.equal((store.read().authorizations ?? []).length, 0);
   // only a message marked as typed by a person counts, and only when it is the latest typed one
   tr.say(lines[0]!); assert.match(tr.hook(lines[0]!, { messagingPossible: true }), /DECISION RECORDED/); assert.equal(store.task(t.id).state, "DEVELOPING");
@@ -407,7 +412,9 @@ test("approval status is per team and updates by itself: team 1 awaits while tea
   assert.equal(store.task(one.t.id).state, "WAITING_PLAN_APPROVAL"); v1 = view(one.t.id); assert.equal(v1.pending?.label, "Plan Approval", "team 1 is still waiting, unchanged"); assert.equal(awaitingApproval(store.task(one.t.id))?.command, "/esspi-ai-dev:coordinator team1 approve plan");
   // a message to the session cannot move team 1 (the hook entry, with a peer-marked transcript entry) ...
   const tr = transcript(f); tr.say("hello"); tr.say("/esspi-ai-dev:coordinator team1 approve plan", { origin: { kind: "peer" } });
-  assert.match(tr.hook("/esspi-ai-dev:coordinator team1 approve plan", { messagingPossible: true }), /NOTHING WAS RECORDED/); assert.equal(store.task(one.t.id).state, "WAITING_PLAN_APPROVAL"); assert.equal(view(one.t.id).pending?.label, "Plan Approval");
+  assert.match(tr.hook("/esspi-ai-dev:coordinator team1 approve plan", { messagingPossible: true }), /NOT VERIFIED YET/); assert.equal(store.task(one.t.id).state, "WAITING_PLAN_APPROVAL");
+  assert.match(view(one.t.id).pending?.label ?? "", /^Plan Approval \(verifying/, "a waiting claim is shown as 'verifying' and the approval is still awaited");
+  settleClaims(store, { nowMs: Date.now() + 600_000 }); assert.equal(store.task(one.t.id).state, "WAITING_PLAN_APPROVAL"); assert.match(view(one.t.id).pending?.label ?? "", /last message NOT verified/);
   // ... the developer's own typed line does, and the status clears without anything else being done
   tr.say("/esspi-ai-dev:coordinator team1 approve plan"); assert.match(tr.hook("/esspi-ai-dev:coordinator team1 approve plan", { messagingPossible: true }), /DECISION RECORDED/);
   assert.equal(store.task(one.t.id).state, "DEVELOPING"); assert.equal(view(one.t.id).pending, undefined); assert.equal(awaitingApproval(store.task(one.t.id)), null);

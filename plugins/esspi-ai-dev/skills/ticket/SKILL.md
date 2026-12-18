@@ -30,7 +30,8 @@ Below, `T<n>` is your lead id (for example `T1`); it replaces `team<N>` in every
 8. `esspi plan-submit T<n> <runDir>/plan.md --files <owned paths of every worker + contracts + anything you edit>`. The engine validates `delegation.json` itself, lists every problem at once, and adds the split and its hash to the plan text. Fix what it names and submit again. If it says one worker is an ordinary task, delete `delegation.json`: it is the single-worker path (below).
 9. Show the plan, the split block and the plan hash. Tell the developer to type `/esspi-ai-dev:coordinator T<n> approve plan` (or `revise plan "..."`, `reject plan`). **STOP and wait.**
 
-## 4. After "DEVELOPER DECISION RECORDED ... plan"
+## 4. After "DEVELOPER DECISION RECORDED ... plan" (in your context or printed by `esspi settle`)
+**How an approval reaches you.** When the developer types a decision or a request, the hook only NOTES it: your context says "RECEIVED BUT IS NOT VERIFIED YET" (Claude Code writes the typed message into the session transcript just after the hook, and ESSPI records nothing before it has seen it there). Run `esspi settle` right away: it confirms the message and prints "DEVELOPER DECISION RECORDED ..." (or "YOUR REQUEST IS RECORDED ...") with what to do next. Until that line appears, nothing is approved; if `esspi settle` says the message could not be verified, tell the developer exactly what it says and stop. They never need to type an approval twice for this.
 **One worker (no `delegation.json`):** you are the worker. Read the team workflow with `esspi workflow-text team` and follow it from "3. Develop" to the end as the Team Orchestrator of `T<n>`. Nothing else in this skill applies except that the final report, PR and `/complete` are the team workflow's.
 
 **A split:**

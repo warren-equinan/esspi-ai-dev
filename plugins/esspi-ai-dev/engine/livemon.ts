@@ -22,6 +22,7 @@ import { sha256 } from "./util.ts";
 import { writeOutcome } from "./outcome.ts";
 import { buildTicketView } from "./ticketview.ts";
 import { AWAITING_DETAILED, awaitingApproval } from "./awaiting.ts";
+import { claimNotice } from "./claims.ts";
 
 // ---- locations ---------------------------------------------------------------------------------------------------------------------------------------
 export const indexFile = (): string => join(stateHome(), "monitor-index.json");
@@ -51,7 +52,7 @@ export interface StageView {
 export interface StagesFile {
   v: 1; taskId: string; team: string; title: string; branch: string; state: TaskState;
   createdAt: string; endedAt?: string; stages: StageView[];
-  pending?: { label: string; cmd: string; reason?: string; kind?: string };      // the developer approval this task is waiting for (see awaiting.ts); absent when it is not waiting on the developer
+  pending?: { label: string; cmd: string; reason?: string; kind?: string; /** Beta.16: a typed message is being verified / the last one could not be (it does not change what is awaited). */ verifying?: boolean; problem?: string };      // the developer approval this task is waiting for (see awaiting.ts); absent when it is not waiting on the developer
   final?: { ok: boolean; text: string };         // set once the task is over
   sig: string;
 }
@@ -249,9 +250,13 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
 }
 
 /** The approval the developer owes, with the exact way to give it. */
-function pendingOf(task: Task): StagesFile["pending"] {
+function pendingOf(task: Task, notice?: { verifying: boolean; problem?: string }): StagesFile["pending"] {
   const a = awaitingApproval(task);
-  return a ? { label: a.label, cmd: a.command, reason: clean(a.reason, 160), kind: a.kind } : undefined;
+  if (!a) return undefined;
+  // Awaiting stays awaiting until the message has been PROVEN (claims.ts): a pending claim approves nothing, so it never advances this view; it only says what is happening.
+  if (notice?.verifying) return { label: `${a.label} (verifying your message…)`, cmd: a.command, reason: "Your message was received; ESSPI confirms it as soon as Claude Code has written it into the session transcript", kind: a.kind, verifying: true };
+  if (notice?.problem) return { label: `${a.label} (last message NOT verified)`, cmd: a.command, reason: clean(`Your last message was not verified: ${notice.problem}. Type it again`, 160), kind: a.kind, problem: clean(notice.problem, 160) };
+  return { label: a.label, cmd: a.command, reason: clean(a.reason, 160), kind: a.kind };
 }
 
 // ---- reading and writing the view --------------------------------------------------------------------------------------------------------------------
@@ -271,13 +276,15 @@ export function writeStages(stateDir: string, task: Task): void {
     ensureDir(dir);
     const agents = readAgents(dir); const tokens = readTokens(dir);
     const nowIso = new Date().toISOString();
-    const pc = readJson<Partial<State>>(join(stateDir, "state.json"), {}).monitor?.pace;               // lock-free read of the repository's request pace (Bitbucket)
+    const st0 = readJson<Partial<State>>(join(stateDir, "state.json"), {});                                   // lock-free read of the repository's request pace (Bitbucket) and of any message being verified
+    const pc = st0.monitor?.pace;
+    const notice = st0.claims?.length && awaitingApproval(task) ? claimNotice(st0 as State, task.id) : undefined;
     const prPace = pc && pc.state !== "normal" ? (pc.state === "paused" ? "PR reads paused: request budget used" : `PR reads every ${pc.intervalSeconds}s`) : undefined;
     const stages = deriveStages(task, Object.values(agents.agents), tokensByRole(agents, tokens), nowIso, prPace);
     const over = ["COMPLETED", "CANCELLED", "FAILED"].includes(task.state);
     const body: Omit<StagesFile, "sig"> = {
       v: 1, taskId: task.id, team: task.team, title: clean(task.title, 120), branch: clean(task.branch, 120), state: task.state, createdAt: task.createdAt,
-      endedAt: over ? task.updatedAt : undefined, stages, pending: pendingOf(task),
+      endedAt: over ? task.updatedAt : undefined, stages, pending: pendingOf(task, notice),
       final: over ? { ok: task.state === "COMPLETED", text: task.state === "COMPLETED" ? "Task completed: the PR was merged." : task.state === "CANCELLED" ? "Task cancelled." : "Task failed." } : undefined,
     };
     const sig = sha256(JSON.stringify(body)).slice(0, 16);

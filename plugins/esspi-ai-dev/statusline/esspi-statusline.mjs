@@ -71,7 +71,7 @@ export function layout(view, opts) {
   const { stages: sf0, activity: act0, tokens, input } = view;
   // Everything read from a file is cleaned again here: the renderer is the last thing before the terminal, so it does not trust the files.
   const sf = { ...sf0, stages: sf0.stages.map((s) => ({ ...s, label: clean(s.label, 40), detail: s.detail === undefined ? undefined : clean(s.detail, 30) })),
-    pending: sf0.pending ? { label: clean(sf0.pending.label, 40), cmd: clean(sf0.pending.cmd, 120), reason: sf0.pending.reason ? clean(sf0.pending.reason, 160) : "" } : undefined, final: sf0.final ? { ...sf0.final, text: clean(sf0.final.text, 120) } : undefined };
+    pending: sf0.pending ? { label: clean(sf0.pending.label, 64), cmd: clean(sf0.pending.cmd, 120), reason: sf0.pending.reason ? clean(sf0.pending.reason, 160) : "" } : undefined, final: sf0.final ? { ...sf0.final, text: clean(sf0.final.text, 120) } : undefined };
   const activity = act0 ? { ...act0, text: clean(act0.text, 80) } : act0;
   const P = palette(opts.color !== false);
   const now = opts.now ?? Date.now();

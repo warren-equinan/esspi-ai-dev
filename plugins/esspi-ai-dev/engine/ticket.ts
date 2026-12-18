@@ -41,7 +41,7 @@ import { isChild, isParent } from "./role.ts";
 const TICKET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_TICKET_BYTES = 1_000_000, MAX_PROPOSAL_BYTES = 256_000;
 const ENDED = ["COMPLETED", "CANCELLED", "FAILED", "INTEGRATED"];
-const PLUGIN_VERSION = "0.1.0-beta.15";
+const PLUGIN_VERSION = "0.1.0-beta.16";
 const ticketLock = (store: Store, parentId: string): string => store.lockPath(`ticket-${parentId}`);
 
 const parentOf = (s: State, child: Task): Task => {

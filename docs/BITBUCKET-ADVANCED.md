@@ -146,7 +146,7 @@ Symptom: `claude plugin marketplace update esspi-marketplace` fails ("could not 
 2. **Check SSH from your terminal:** `ssh -T git@ssh.bitbucket.org`. If it fails, fix the key or agent first ([SSH-SETUP.md](SSH-SETUP.md) section C: `ssh-add -l` must list your key in this terminal).
 3. **Verify the repository and the release exist** at the remote Claude Code uses, without cloning:
    ```bash
-   git ls-remote --tags git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git "v0.1.0-beta.15"
+   git ls-remote --tags git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git "v0.1.0-beta.16"
    git ls-remote git@ssh.bitbucket.org:eye-clinic-practice-env/esspi-ai-dev.git HEAD
    ```
    The tag must be listed, and its commit must be the one the release notes name. If the tag is missing here but present on GitHub, the Bitbucket copy has not been updated yet (the maintainer pushes both by hand).
@@ -156,7 +156,7 @@ Symptom: `claude plugin marketplace update esspi-marketplace` fails ("could not 
    claude plugin update esspi-ai-dev@esspi-marketplace
    claude plugin list
    ```
-   `claude plugin list` shows the installed version; it should read `0.1.0-beta.15`. Claude Code applies the update after a **restart**: quit every running Claude Code session (close any active team's session at a safe checkpoint first) and start it again.
+   `claude plugin list` shows the installed version; it should read `0.1.0-beta.16`. Claude Code applies the update after a **restart**: quit every running Claude Code session (close any active team's session at a safe checkpoint first) and start it again.
 5. **Still failing?** Run `git ls-remote <source URL> HEAD` in the same terminal: if that fails, the problem is SSH, not Claude Code or ESSPI. If it works in your terminal but not from Claude Code, Claude Code was started without your agent: quit it, load the key (`ssh-add <key>`) and start `claude` from that terminal. As a last resort, the HTTPS source (`https://bitbucket.org/eye-clinic-practice-env/esspi-ai-dev.git`, with a credential helper) is an alternative you configure yourself.
 
 ### Updating from Beta.13 to Beta.14

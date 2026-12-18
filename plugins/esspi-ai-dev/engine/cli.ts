@@ -45,6 +45,10 @@ import { historyCommand, resolveTaskRef } from "./history.ts";
 import { abortJob, beginJob, failJob, finishJob, jobLine, jobStatusText, postPendingComments } from "./conflictjob.ts";
 import { dispatchHeadless, hookCanary, preflight, runJob } from "./conflictrun.ts";
 import type { Store } from "./state.ts";
+import { settlePending } from "./hooks.ts";                                                 // also registers the step that applies a proven developer message (claims.ts)
+import { claimNotice, claimsReport, settleClaims } from "./claims.ts";
+import { trustedTranscriptRoots } from "./provenance.ts";
+import { messagingPossible } from "./native.ts";
 import "./livemon.ts";                                                                // registers the projection that keeps the live monitor's stage file current after every state change
 import { applyStatusline, disableStatusline, formatStatuslinePlan, planStatusline, setMonitorMode, setupStatusline, statuslineStatus } from "./statusline-setup.ts";
 
@@ -104,7 +108,7 @@ function statusText(store: Store, scope: string): string {
   for (const t of tasks) {
     const p = describePending(t);
     const aw = awaitingApproval(t);                                               // Beta.15: one wording for every developer approval (awaiting.ts); only THIS team is affected
-    if (aw) out.push(`\nteam${t.team} ${AWAITING_DETAILED}: ${aw.label}. ${aw.reason}.\n  Type: ${aw.command}`);
+    if (aw) { const cn = claimNotice(s, t.id); out.push(`\nteam${t.team} ${AWAITING_DETAILED}: ${aw.label}${cn.verifying ? " (your message is being verified: run esspi settle)" : ""}. ${aw.reason}.\n  Type: ${aw.command}${cn.problem ? `\n  Your last message was NOT verified: ${cn.problem}. Type it again.` : ""}`); }
     else if (p) out.push(`\nteam${t.team} is waiting: ${p.what}`);
     if (t.state === "QUEUED") out.push(`\nteam${t.team} is queued: ${t.sync.note ?? "waiting for another team's merge"}`);
     if (t.blockedReason) out.push(`team${t.team} ${t.state}: ${t.blockedReason}`);
@@ -188,10 +192,13 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | ticket <start|activate|handoff|integrate|sync-child|launch|resume|status|messaging|messaging-record [--note TEXT]|migrate-beta15> | workflow-text <team|ticket|ticket-worker> | pending | logs <teamN|task id> | report <teamN|task id> [--final] | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] [--without-launcher|--with-launcher] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-precheck, complete-repair (--plan | --resume), deps-check, deps-prepare,complete-status, complete-record, complete-fail, advance,feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | ticket <start|activate|handoff|integrate|sync-child|launch|resume|status|messaging|messaging-record [--note TEXT]|migrate-beta15> | workflow-text <team|ticket|ticket-worker> | pending | logs <teamN|task id> | report <teamN|task id> [--final] | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | settle | provenance-check | setup-check [--apply] [--without-launcher|--with-launcher] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-precheck, complete-repair (--plan | --resume), deps-check, deps-prepare,complete-status, complete-record, complete-fail, advance,feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
+    // Beta.16: a message the developer typed is proven when ESSPI next runs (claims.ts). Before ANY command acts, apply the messages whose proof has arrived, so the decision the developer
+    // just typed is already in effect (and printed, on the error stream so a command's own output stays parseable). Waits a few seconds only when a message is waiting.
+    if (verb !== "settle") for (const n of settlePending(store, { waitMs: 6000 })) console.error(redact(n));
     if (!STATE_FREE_VERBS.has(verb)) assertStatePresent(store);
     if (!STATE_FREE_VERBS.has(verb)) authorizeCli(store, verb, args);                  // the engine judges its own caller (Phase 9): the shell guard is the first line, never the only one
     const hostNoun = (): string => { try { return nounFor(store.read().repo?.provider); } catch { return "the Git host"; } };
@@ -360,12 +367,30 @@ export function main(argv: string[]): number {
         print(json ? JSON.stringify(ms, null, 2) : [...ms.map(formatMetrics), ...ticketsToo].join("\n\n") || "No tasks.");
         return 0;
       }
+      case "settle": {
+        const r = settleClaims(store, { waitMs: 10_000 });
+        print(r.notes.length ? r.notes.join("\n") : r.pending ? "Your message is still not in the session's transcript. Nothing was recorded; run `esspi settle` again in a moment, or type it again if this does not clear." : "No developer message is waiting to be verified.");
+        return 0;
+      }
+      case "provenance-check": {
+        const s = store.read();
+        const roots = trustedTranscriptRoots();
+        let refusals: string[] = []; try { refusals = readFileSync(store.eventsFile, "utf8").split("\n").filter((l) => l.includes('"prompt-refused"')).slice(-5); } catch { /* no log yet */ }
+        print(["How ESSPI checks that you typed a decision (read-only):",
+          `  Claude Code transcript folders ESSPI trusts: ${roots.length ? roots.join(", ") : "none found"}   (more: one absolute path per line in ${join(dirname(store.ctx.stateDir), "transcript-roots")})`,
+          `  This Claude Code can deliver messages between sessions: ${messagingPossible() ? "yes, so only messages Claude Code marks as typed by a person are accepted" : "no"}`,
+          "  Your message is noted when you send it and proven a moment later, when Claude Code has written it into the session transcript (esspi settle does this on demand).",
+          "", "Recent messages submitted for verification:", ...claimsReport(s).map((l) => `  ${l}`),
+          ...(refusals.length ? ["", "Recent refusals before a message could be noted:", ...refusals.map((l) => `  ${l.slice(0, 260)}`)] : [])].join("\n"));
+        return 0;
+      }
       case "pending": {
         const tasks = scopeTasks(store, args[0] ?? "all"); const lines: string[] = [];
         if (json) { print(JSON.stringify(tasks.map((t) => ({ team: t.team, taskId: t.id, state: t.state, pending: pendingKind(t), awaiting: awaitingApproval(t) })), null, 2)); return 0; }
         for (const t of tasks) {
           const p = describePending(t); const aw = awaitingApproval(t);
-          if (aw) lines.push(`team${t.team} (${t.id}): ${AWAITING_DETAILED}: ${aw.label}\n  Reason: ${aw.reason}${p ? `\n  ${p.what}` : ""}\n  Type one of:\n    ${[aw.command, ...aw.alternatives].join("\n    ")}`);
+          const cn = aw ? claimNotice(store.read(), t.id) : { verifying: false };
+          if (aw) lines.push(`team${t.team} (${t.id}): ${AWAITING_DETAILED}: ${aw.label}${cn.verifying ? " (your message is being verified: run esspi settle)" : ""}${cn.problem ? `\n  Your last message was NOT verified: ${cn.problem}. Type it again.` : ""}\n  Reason: ${aw.reason}${p ? `\n  ${p.what}` : ""}\n  Type one of:\n    ${[aw.command, ...aw.alternatives].join("\n    ")}`);
           else if (p) lines.push(`team${t.team} (${t.id}): ${p.what}${p.how.length ? "\n  " + p.how.join("\n  ") : ""}`);
         }
         print(lines.join("\n\n") || "Nothing is waiting for you."); return 0;

@@ -4,6 +4,7 @@
 // by any esspi command or Claude session in the repository and gone when no team is active. It makes no model calls. Its heartbeat is recorded in the
 // coordinator state, so `status` can say plainly whether monitoring is ACTIVE or INACTIVE and why. Nothing is monitored while it is not running;
 // the same checks still run lazily on every `esspi status` / session start, which is why the inactive notice says so.
+import { settleClaims } from "./claims.ts";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -88,6 +89,7 @@ export function runWatcher(store: Store): number {
   const t0 = Date.now(); let idle = 0;
   for (;;) {
     const cycleStart = Date.now();                                                           // the interval is start-to-start: a slow cycle (network) must not stretch it
+    try { settleClaims(store, { deliver: false }); } catch { /* a message waiting for its proof stays waiting; the next command settles it */ }   // applies a typed message whose proof has arrived; the RESULT stays for the next command to print
     try { tick(store, { force: true, scheduled: true }); } catch (e) { store.event("watcher-error", { err: String((e as Error).message).slice(0, 200) }); }
     try { for (const line of dispatchHeadless(store)) store.event("watcher-dispatch", { line: line.slice(0, 200) }); } catch (e) { store.event("watcher-error", { err: String((e as Error).message).slice(0, 200) }); }
     const w = store.read().monitor.watcher;
