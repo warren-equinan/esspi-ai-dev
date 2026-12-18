@@ -191,7 +191,7 @@ Replace the workspace and repository names. Use your actual selected remote if i
    - `write:pullrequest:bitbucket`
 4. Copy the token and store it securely.
 
-The email-based method and minimum scopes above have not been live-verified in ESSPI. See the [advanced Bitbucket guide](docs/BITBUCKET-ADVANCED.md) for the previously tested Bearer method. Do not grant unnecessary permissions.
+The three scopes above are the intended minimum. The token the maintainers tested live also had `write:repository:bitbucket`: if Bitbucket refuses a request with only three scopes, create a **new** token that adds it. Do not grant unnecessary permissions.
 
 **Create your ESSPI credential file**
 
@@ -214,17 +214,18 @@ Use this format (replace the placeholders yourself, and merge the entry if a cre
   "version": 1,
   "credentials": {
     "bitbucket.org/YOUR-WORKSPACE/YOUR-REPO": {
-      "type": "user-api-token",
-      "email": "your-atlassian-email@example.com",
+      "type": "repository-access-token",
       "token": "YOUR_API_TOKEN"
     }
   }
 }
 ```
 
+There is **no `email`** in this entry. Despite its name, `repository-access-token` is simply the entry type that sends the token to Bitbucket as a Bearer token. It is the form the maintainers tested live, and it works with the scoped API token you created above and with a real repository access token.
+
 Keep the file private and outside your repository. Never paste the token into Claude Code. The repository key does not limit the token’s permissions on Bitbucket.
 
-**Using a repository access token instead?** If your Bitbucket plan offers **Repository settings → Access tokens**, you can create one there. Give it **Repositories: Read** and **Pull requests: Read and Write**, and nothing else. In the credential file use `"type": "repository-access-token"` and omit `email`. ESSPI has not verified this token type live; if the menu does not exist on your plan, use the API token above. Details: [Bitbucket advanced guide](docs/BITBUCKET-ADVANCED.md#token-types-the-full-story).
+**Using a repository access token instead?** If your Bitbucket plan offers **Repository settings → Access tokens**, you can create one there (**Repositories: Read**, **Pull requests: Read and Write**, nothing else) and put it in the same `repository-access-token` entry. ESSPI has not verified a real repository access token live; if the menu does not exist on your plan, use the API token above. A third, untested form (`user-api-token`, which also needs your Atlassian `email`) is described in the [Bitbucket advanced guide](docs/BITBUCKET-ADVANCED.md#token-types-the-full-story).
 
 **Enable Bitbucket Pipelines (optional, done by you).** ESSPI never turns Pipelines on and never changes repository settings. To get CI results in the Live Monitor, open your repository in Bitbucket, go to **Repository settings → Pipelines → Settings**, and switch **Enable Pipelines** on. During setup ESSPI can propose a `bitbucket-pipelines.yml` that runs your project's test command; it is included in the setup PR only after you approve it. Without a pipeline, CI is shown as **unknown** and the project is still ready. See [Bitbucket setup](docs/BITBUCKET-SETUP.md).
 

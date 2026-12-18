@@ -253,17 +253,17 @@ ESSPI uses the API token to read pull requests and CI status, to create **one** 
 
 **Two different things have the word "token" in Bitbucket. Do not mix them up.**
 
-| | Scoped API token (**recommended**) | Repository access token |
+| | Scoped API token (**recommended**) | Repository access token (real) |
 | --- | --- | --- |
 | Belongs to | **You** (your Atlassian account) | **One repository** (a bot-like token) |
 | Created at | Atlassian account, Security, API tokens | Bitbucket, Repository settings, Access tokens |
 | Works for | Every repository you can reach | That one repository |
 | Plan | Works on the free plan | Depends on your plan; it did **not** appear on the maintainers' free test account |
 | Documented way to use it | Your Atlassian **email** plus the token (Basic authentication) | Bearer token, no email |
-| ESSPI entry type | `user-api-token` | `repository-access-token` |
-| Live-tested by the maintainers? | **No** (the email form). See the note below. | **No** |
+| ESSPI entry type | `repository-access-token` (live-tested; no email). `user-api-token` (email form) is also supported but **not** live-tested | `repository-access-token` |
+| Live-tested by the maintainers? | **Yes**, as a `repository-access-token` entry. The email form: no. | **No** |
 
-This guide uses the **scoped API token**. A repository access token is covered in [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md#token-types-the-full-story) if your plan offers it.
+This guide uses the **scoped API token** in a `repository-access-token` entry. A repository access token is covered in [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md#token-types-the-full-story) if your plan offers it.
 
 **Recommended: an API token with scopes.** It works on the free plan.
 
@@ -284,7 +284,7 @@ Do not select admin, delete, webhook or pipeline-write scopes.
 > - The token acts as **you**, in every repository you can reach. Keep the scopes narrow and the expiry short. Revoke it from your Atlassian account when you no longer need it.
 > - Write the token **only** into the file in Step 9. Never paste it into a chat, a command line or a repository file.
 > - Scopes cannot be edited later. If you need different ones, create a new token.
-> - **Verification status (honest summary).** Atlassian's documentation says an API token with scopes is used with your **Atlassian account email** and the token (Basic authentication). ESSPI does exactly that with the `user-api-token` entry in Step 9. **This email form has not been live-tested by the maintainers, and neither has the three-scope minimum.** What the maintainers did live-test (Beta.12, free plan) was a scoped API token with four scopes (the three above plus `write:repository:bitbucket`), entered in `credentials.json` as a **different entry type**. That method is the alternative in Step 9. If a check fails with an "Unauthorized" message, use it.
+> - **Verification status (honest summary).** What the maintainers live-tested (Beta.12, free plan) was a scoped API token with four scopes (the three above plus `write:repository:bitbucket`), entered in `credentials.json` as a `repository-access-token` entry (Bearer token, no email). That is the entry used in Step 9. **The three-scope minimum was never tested alone**: if a request is refused for a missing permission, create a **new** token that also has `write:repository:bitbucket`. Atlassian's documentation describes a different way to use the same token (your **Atlassian account email** plus the token, Basic authentication); ESSPI supports it as the `user-api-token` entry (see the end of Step 9), but the maintainers have **not** tested it live.
 
 ## Step 9. Create the ESSPI credentials.json file
 
@@ -322,8 +322,7 @@ Paste this into the file and replace the placeholders:
   "version": 1,
   "credentials": {
     "bitbucket.org/<workspace>/<repo>": {
-      "type": "user-api-token",
-      "email": "<your Atlassian account email>",
+      "type": "repository-access-token",
       "token": "<paste the API token from Step 8>"
     }
   }
@@ -334,20 +333,21 @@ Rules:
 
 - `"version": 1` is required.
 - The key `bitbucket.org/<workspace>/<repo>` limits the entry to one repository. You can use `bitbucket.org/<workspace>` for a whole workspace or `bitbucket.org` for everything. The most specific key wins. To cover several projects, add more entries inside `"credentials"`.
-- `email` is your **Atlassian account email**, not your Bitbucket username.
+- There is no `email` in this entry. The name `repository-access-token` only says that the token is sent as a Bearer token; it works with the scoped API token from Step 8.
 - The token is one string with no spaces (8 to 4096 characters).
 - Save the file. The JSON must be valid: quotes and commas matter.
 
-### Alternative entry (only if the recommended entry is refused)
+### Alternative entry (only if the entry above is refused)
 
-Use this **only** if ESSPI reports "Unauthorized" or HTTP 401 with the entry above, and you have checked your email, token, expiry and scopes. It is the method the maintainers **did** live-test in Beta.12. Replace the entry in `credentials.json` with:
+Use this **only** if ESSPI reports "Unauthorized" or HTTP 401 with the entry above, and you have checked your token, expiry and scopes. It is the form Atlassian documents for API tokens with scopes (your account email plus the token), but the maintainers have **not** live-tested it. Replace the entry in `credentials.json` with:
 
 ```json
 {
   "version": 1,
   "credentials": {
     "bitbucket.org/<workspace>/<repo>": {
-      "type": "repository-access-token",
+      "type": "user-api-token",
+      "email": "<your Atlassian account email>",
       "token": "<paste the SAME scoped API token from Step 8>"
     }
   }
@@ -356,9 +356,9 @@ Use this **only** if ESSPI reports "Unauthorized" or HTTP 401 with the entry abo
 
 Read this carefully:
 
-- It is still your **scoped API token** from Step 8. It is **not** a repository access token. The entry type is called `repository-access-token` only because that is the name of the entry type that sends the token as a Bearer token with no email.
-- **The email form (recommended) is the one Atlassian documents. This Bearer form is the one that worked in the live test.** Neither is guaranteed for your account, which is why both are described honestly here.
-- The live test token also had `write:repository:bitbucket`. ESSPI is not known to need it, but the three-scope set was never tested alone. If both entry types fail, add that scope on a **new** token as a last step.
+- `email` is your **Atlassian account email**, not your Bitbucket username.
+- It is the **same** scoped API token from Step 8; only the way ESSPI sends it changes.
+- If both entry types fail, add `write:repository:bitbucket` on a **new** token as a last step (the live-tested token had it; the three-scope set was never tested alone).
 - A **real** repository access token (created in a repository's settings) also uses this entry type, but ESSPI has not verified that it exists on your plan or which permissions it needs. See [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md#token-types-the-full-story).
 
 ## Step 10. Secure the credential file
@@ -519,8 +519,8 @@ Tick every line. If one is not true, go back to the step in brackets.
 | Works in your terminal, not inside Claude Code | Claude Code was started without your agent | Quit Claude Code. In the terminal where `ssh-add -l` lists your key, start `claude` again |
 | ESSPI says there is no Bitbucket credential | The file is missing, in the wrong place, or has no entry for this repository | Check the path (Step 9) and the key `bitbucket.org/<workspace>/<repo>`. Remember Windows and WSL have separate home folders |
 | ESSPI says it is `Refusing to use` the file | Others can read it | Step 10 |
-| ESSPI says the credential file is not valid | JSON mistake, or `version` missing, or a wrong `type` | Compare with the example in Step 9. `type` must be `user-api-token` (needs `email`) or `repository-access-token` |
-| Pull request status is `UNKNOWN`, or an "Unauthorized" / HTTP 401 message | Wrong email or token, expired or revoked token, missing scopes, or the email form is not accepted | Check the email is your Atlassian account email. Create a new token with the three scopes. If it still fails, use the [alternative entry in Step 9](#alternative-entry-only-if-the-recommended-entry-is-refused) |
+| ESSPI says the credential file is not valid | JSON mistake, or `version` missing, or a wrong `type` | Compare with the example in Step 9. `type` must be `repository-access-token` (no `email`) or `user-api-token` (needs `email`) |
+| Pull request status is `UNKNOWN`, or an "Unauthorized" / HTTP 401 message | Wrong or expired token, revoked token or missing scopes (or, with the email form, a wrong email) | Create a new token with the three scopes, and add `write:repository:bitbucket` if it is still refused. Check the entry has `"type": "repository-access-token"` and no `email`. As a last step try the [alternative entry in Step 9](#alternative-entry-only-if-the-entry-above-is-refused) |
 | `claude plugin marketplace update` fails | Claude Code cannot reach your SSH key or agent | Run `ssh -T git@ssh.bitbucket.org` in the same terminal. Fix the agent. More in [BITBUCKET-ADVANCED.md](BITBUCKET-ADVANCED.md#marketplace-update-troubleshooting-the-esspi-marketplace-is-a-bitbucket-ssh-remote) |
 | Windows key or file not found in WSL | Windows and WSL do not share anything | Repeat the steps inside WSL |
 
