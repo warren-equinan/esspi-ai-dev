@@ -11,7 +11,11 @@ import {
 import { beginCompletion, completeFail, completePrecheck, completionStatusText, LEASE_MINUTES, recordCompletion } from "./completion.ts";
 import { completeRepair } from "./repair.ts";
 import { depsCheck, depsPrepare } from "./deps.ts";
-import { activateTicket, handoffChild, integrateChild, integrateRelay, memberRelay, startTicket, syncChild, ticketStatusText } from "./ticket.ts";
+import { activateTicket, handoffChild, integrateChild, integrateRelay, memberRelay, startTicket, syncChild, ticketCapacity, ticketStatusText } from "./ticket.ts";
+import { capacityText } from "./ticketcapacity.ts";
+import { cleanupPass, cleanupText } from "./ticketcleanup.ts";
+import { confirmClose, issueCloseSpec, reportClose } from "./launchclose.ts";
+import { autoAfterHandoff } from "./ticketauto.ts";
 import { AWAITING_DETAILED, awaitingApproval } from "./awaiting.ts";
 import { nativeReport, nativeText, recordAttestation, validateNote } from "./native.ts";
 import { pluginRootOf } from "./capability.ts";
@@ -305,10 +309,20 @@ export function main(argv: string[]): number {
           return 0;
         }
         if (sub === "activate") { const r = activateTicket(store, args[0] ?? ""); ensureWatcher(store); print(json ? JSON.stringify(r, null, 2) : [`Ticket ${r.lead}: ${r.reissued ? "authority re-issued" : "workers created"} for split ${shortHash(r.proposalHash)}`, ...r.children.map((c) => `  [${c.key}] team ${c.team} ${c.state} — ${c.branch}`), ...r.launches.map((l) => `  team ${l.team}: ${l.skipped ? `NOT launched (${l.skipped})` : `launch requested (${l.requestId}); the ESSPI VS Code launcher opens the session. No launcher? esspi ticket launch ${r.lead} team${l.team} --manual`}`), "Workers coordinate with the lead through Claude Code's own messaging (SendMessage / ListAgents). ESSPI state, not a message, decides what is allowed."].join("\n")); return 0; }
-        if (sub === "handoff") { const r = handoffChild(store, args[0] ?? ""); print(`Team ${r.team} handed off ${r.commits} commit(s) (${r.changed.length} file(s)) at ${shortHash(r.head)}. The ticket lead integrates it; Blueprint's /complete is NOT run by workers.`); return 0; }
+        if (sub === "handoff") {
+          const r = handoffChild(store, args[0] ?? "");
+          // Beta.17: the engine integrates (and, when the ticket branch moved, synchronizes) by itself; the lead is not asked to run each integration. ticket.autoIntegrate: false keeps the manual flow.
+          const auto = autoAfterHandoff(store, args[0] ?? "");
+          print([`Team ${r.team} handed off ${r.commits} commit(s) (${r.changed.length} file(s)) at ${shortHash(r.head)}. Blueprint's /complete is NOT run by workers.`, ...(store.config().ticket.autoIntegrate ? [] : ["The ticket lead integrates it."]), ...auto].join("\n"));
+          return 0;
+        }
         if (sub === "integrate") { const r = integrateChild(store, args[0] ?? "", args[1] ?? ""); print(`Team ${r.team} integrated into the ticket branch (${shortHash(r.parentBefore)} -> ${shortHash(r.parentAfter)})${r.already ? " [already in Git; recorded]" : ""}.${r.started.length ? ` Started: ${r.started.length} waiting worker(s).` : ""}${r.waiting.length ? `\n${integrateRelay(store, args[0] ?? "", r.waiting)}` : ""}`); return 0; }
         if (sub === "sync-child") { const r = syncChild(store, args[0] ?? ""); print(r.merged ? `Team ${r.team} brought up to date with the ticket branch (${shortHash(r.head)}). Verify again before handing off.` : `Team ${r.team} already contains the ticket branch.`); return 0; }
         if (sub === "status") { print(ticketStatusText(store, args[0], { refresh: true, native: true })); return 0; }
+        // Beta.17: how many workers a plan may name now. Read-only; reserves nothing. With T<n> it is that ticket's view.
+        if (sub === "capacity") { const r = ticketCapacity(store, args.find((x) => !x.startsWith("--"))); print(json ? JSON.stringify(r, null, 2) : capacityText(r)); return 0; }
+        // Beta.17: where a completed ticket's cleanup stands; with the gates met it runs the next due step (archive, summary window, retire this ticket's monitor views). Deterministic and idempotent.
+        if (sub === "cleanup") { const lead = args.find((x) => !x.startsWith("--")); const r = cleanupPass(store, lead ? { lead } : {}); print(json ? JSON.stringify({ steps: r, text: cleanupText(store, lead) }, null, 2) : cleanupText(store, lead)); return 0; }
         // Native messaging as ESSPI can see it: detected from the version and the settings, never from a delivery. Read-only.
         if (sub === "messaging") { const r = nativeReport(store.ctx.repoRoot); print(json ? JSON.stringify(r, null, 2) : nativeText(r)); return 0; }
         // The developer's own note that a message was seen to arrive. A note, not proof; nothing in ESSPI reads it for a decision (the guard refuses this verb to Claude sessions).
@@ -336,9 +350,13 @@ export function main(argv: string[]): number {
           print(json ? JSON.stringify(r, null, 2) : r.map((o) => `team ${o.team}: ${o.skipped ? `not launched (${o.skipped})` : o.command ? `run this in a terminal of your own:\n  ${o.command}` : `${o.reused ? "request already waiting" : "launch requested"} (${o.mode}, ${o.requestId}); the ESSPI VS Code launcher opens the terminal. Not installed? Use: esspi ticket launch ${rest[0] ?? "T<n>"} --manual`}`).join("\n") || "Nothing to launch: no worker is ready without a session.");
           return 0;
         }
+        // Beta.17: the launcher's two fixed commands for closing a finished ticket's worker terminals (launchclose.ts). Run by the VS Code extension, never from a Claude session.
+        if (sub === "close-spec") { const id = flag(args, "--request") ?? ""; print(JSON.stringify(issueCloseSpec(store, id))); return 0; }
+        if (sub === "close-check") { const id = flag(args, "--request") ?? ""; print(JSON.stringify(confirmClose(store, id))); return 0; }      // Phase 6: the engine's last word, immediately before the launcher disposes a terminal
+        if (sub === "close-report") { const id = flag(args, "--request") ?? ""; const res = flag(args, "--result") ?? ""; const why = flag(args, "--reason"); print(JSON.stringify(reportClose(store, id, res, why))); return 0; }
         if (sub === "launch-spec") { const id = flag(args, "--request") ?? ""; print(JSON.stringify(issueSpec(store, id))); return 0; }
         if (sub === "launch-report") { const id = flag(args, "--request") ?? ""; const res = flag(args, "--result") ?? ""; const why = flag(args, "--reason"); print(JSON.stringify(reportLaunch(store, id, res, why))); return 0; }
-        throw new EsspiError("BAD_COMMAND", "esspi ticket start <ticket-file> [--id KEY] [--max-teams N] [--title T] [--target BRANCH] | activate T<n> | handoff team<n> | integrate T<n> team<n> | sync-child team<n> | migrate-beta15 | launch T<n> [team<n>] [--manual] | resume T<n> team<n> [--manual] | status [T<n>] | messaging | messaging-record [--note TEXT]");
+        throw new EsspiError("BAD_COMMAND", "esspi ticket start <ticket-file> [--id KEY] [--max-teams N] [--title T] [--target BRANCH] | activate T<n> | handoff team<n> | integrate T<n> team<n> | sync-child team<n> | migrate-beta15 | launch T<n> [team<n>] [--manual] | resume T<n> team<n> [--manual] | status [T<n>] | capacity [T<n>] | cleanup [T<n>] | messaging | messaging-record [--note TEXT]");
       }
       case "mail": {
         // Beta.14's ticket mailbox is gone. This stub only explains that; it reads and writes nothing.

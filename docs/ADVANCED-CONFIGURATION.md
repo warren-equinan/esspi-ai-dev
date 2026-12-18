@@ -15,7 +15,11 @@ ESSPI works with no configuration. Settings are **defaults built into the plugin
 
 | Setting | Default | Range / values | Meaning |
 | --- | --- | --- | --- |
-| `ticket.maxTeams` | 3 | 1 to 8 | **Maximum worker count** per ticket (the lead is not counted). `--max-teams N` on one ticket can lower it, never raise it |
+| `ticket.maxTeams` | 6 | 1 to 8 | **Maximum worker count** per ticket (the lead is not counted). It is a ceiling, never a target: the orchestrator sizes each split to the work (simple 1, moderate 2-3, complex 4-6) and may use fewer. `--max-teams N` on one ticket can lower it, never raise it. `esspi ticket capacity [T<n>]` shows what is usable now |
+| `ticket.autoIntegrate` | true | true / false | Beta.17. ESSPI integrates a handed-off worker into the ticket branch itself, when it is its turn (plan order, dependencies integrated), through the same checks as `esspi ticket integrate`; when the ticket branch moved it brings the worker up to date (a clean merge only, never a conflict resolution) and requires a fresh verification before integrating. `false` keeps Beta.16's manual integration by the lead |
+| `ticket.retireMonitor` | true | true / false | Beta.17. After the merge, the final summary is shown and the finished ticket's monitor views are retired (its history, reports and metrics are kept). `false`: the final views stay |
+| `ticket.closeWorkerTerminals` | true | true / false | Beta.17. After the merge and the summary, ask the VS Code launcher (0.4.0 or newer) to close the worker terminals it opened. `false`: nothing is requested and each terminal is listed as kept for you. A value that is not a real boolean keeps the default |
+| `ticket.summarySeconds` | 15 | 5 to 300 | How long a finished ticket's final summary stays before the lead's view shows READY FOR NEXT TASK and the monitor is retired |
 | `maxActiveTeams` | unset (no ceiling) | 1 to 64 | **Global active-team limit** across independent teams and ticket workers together; invalid values mean "no ceiling" |
 | `pollIntervalSeconds` / `prPollSeconds` | 15 / 15 | minimum 5 | How often the monitor fetches the target branch / reads each open PR |
 | `ciRefreshSeconds` | 60 | minimum 15 | Bitbucket: how often settled CI is re-read |
@@ -40,6 +44,6 @@ ESSPI works with no configuration. Settings are **defaults built into the plugin
 
 **Launcher setting.** Whether setup offers the VS Code launcher is a choice you make with the developer-only commands `esspi setup-check --without-launcher` and `--with-launcher`; it is kept in ESSPI's own state folder (`launcher-install.json`) and never in a VS Code or Claude Code setting. The environment variable `ESSPI_LAUNCHER_CODE` can name the `code` executable to use (an empty value means "none"; it is meant for tests and unusual installs).
 
-**Session recovery settings.** There are no tuning knobs: resume and recovery are commands (`esspi ticket resume`, `esspi recover`) and are bounded by the rules described above. The VS Code launcher has one setting, `esspi.autoLaunch` (default on).
+**Session recovery settings.** There are no tuning knobs: resume and recovery are commands (`esspi ticket resume`, `esspi recover`) and are bounded by the rules described above. The VS Code launcher has two settings, `esspi.autoLaunch` (default on: open worker terminals) and, since launcher 0.4.0, `esspi.autoClose` (default on: close the terminals it opened once their ticket is finished; off leaves them open for you).
 
 **Platform requirements:** Node.js 22.18+, Git 2.38+, Claude Code; Linux or WSL2 for tickets (see the platform table in the [README](../README.md)).

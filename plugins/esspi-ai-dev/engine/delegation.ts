@@ -10,11 +10,11 @@
 import { createHash } from "node:crypto";
 
 export interface ProposalChild { key: string; title: string; summary?: string; ownership: string[]; readOnly?: string[]; dependsOn?: string[]; criteria: string[] }
-export interface Proposal { v: 1; ticketId: string; criteria: string[]; children: ProposalChild[]; integrationOrder: string[]; contracts?: string[] }
+export interface Proposal { v: 1; ticketId: string; criteria: string[]; children: ProposalChild[]; integrationOrder: string[]; contracts?: string[]; /** Why this many workers (Beta.17): complexity, independent areas, dependencies, file ownership, capacity. Required when a plan is submitted; part of the hashed proposal the developer approves. */ rationale?: string }
 
 /** First path segments no worker may ever own: git internals, ESSPI's runtime folder, Claude Code's folder (worktrees, settings), and Blueprint's bookkeeping, which only the parent edits. */
 export const FORBIDDEN_ROOTS = [".git", ".esspi", ".claude", "blueprint"] as const;
-export const LIMITS = { children: 8, patterns: 40, patternLen: 200, title: 120, summary: 1000, criteria: 50, errors: 40 } as const;
+export const LIMITS = { children: 8, patterns: 40, patternLen: 200, title: 120, summary: 1000, criteria: 50, errors: 40, rationale: 1500, rationaleMin: 30 } as const;
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const CRITERION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
@@ -117,8 +117,9 @@ export function validateProposal(raw: unknown, ctx: ValidateCtx): Validation {
   const err = (m: string): void => { if (errors.length < LIMITS.errors) errors.push(m); };
   if (!isObj(raw)) return { ok: false, errors: ["delegation.json must be a JSON object"] };
   const extra = (o: Record<string, unknown>, allowed: string[], where: string): void => { for (const k of Object.keys(o)) if (!allowed.includes(k)) err(`${where}: unknown field '${k.slice(0, 40)}' (refused rather than ignored)`); };
-  extra(raw, ["v", "ticketId", "criteria", "children", "integrationOrder", "contracts"], "delegation.json");
+  extra(raw, ["v", "ticketId", "criteria", "children", "integrationOrder", "contracts", "rationale"], "delegation.json");
   if (raw.v !== 1) err("v must be 1");
+  if (raw.rationale !== undefined && (typeof raw.rationale !== "string" || raw.rationale.length > LIMITS.rationale || CONTROL.test(raw.rationale.replace(/[\n\t]/g, " ")))) err(`rationale must be printable text up to ${LIMITS.rationale} characters`);
   if (typeof raw.ticketId !== "string" || !ID.test(raw.ticketId)) err("ticketId must be 1 to 64 letters, digits, '.', '_' or '-'");
   const criteria = raw.criteria;
   if (!strArr(criteria) || criteria.length < 1 || criteria.length > LIMITS.criteria) err(`criteria must be 1 to ${LIMITS.criteria} acceptance-criterion ids`);

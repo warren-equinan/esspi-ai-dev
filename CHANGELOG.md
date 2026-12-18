@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.1.0-beta.17: developer preview (adaptive parallel-first ticket delegation and completion cleanup)
+
+Makes Automatic Ticket Delegation split work in parallel by default, shows each role the view it needs, integrates and synchronizes workers by itself, and cleans up after a merged ticket: a final summary, READY FOR NEXT TASK, retired monitor views and, with launcher 0.4.0, closed worker terminals. Independent team development is unchanged. Implemented and approved phase by phase (six phases).
+
+**Release status: developer preview. Live validation is PENDING and has NOT been performed by the maintainers.** What was done instead:
+- The full offline regression passed **994 of 994** tests (run sequentially at concurrency 1; 0 failed, 0 skipped, 0 cancelled) before the version change. They use the real engine, real Git, fake Claude sessions, fake providers and a fake VS Code. After the version change the release, portability, launcher and rollback tests were run again, together with type checking, strict validation of the marketplace, plugin, skills and agents, and the launcher bundle and checksum checks. The full suite was not repeated, because no production code changed after it other than the version stamp.
+- A targeted **rollback compatibility test** runs the real Beta.16 engine (extracted from the Beta.16 release commit) against a repository whose ticket Beta.17 completed and cleaned up: it reads, reports and rewrites the state without losing a Beta.17 field, starts work in the freed slots, and Beta.17 still understands what it wrote.
+- **Not done:** no live model ran a parallel ticket, no status line was observed in a real terminal, no merge happened on GitHub or Bitbucket under Beta.17, and launcher 0.4.0 was never installed into a real VS Code (the offline tests install only into temporary folders). The manual checklist is `docs/BETA17-MANUAL-TESTING.md`.
+
+### Phase 1: role-specific monitor
+- The ticket lead's and a worker's status lines follow their own stages (the lead: plan, approval, workers, integration, re-verification, verification, preview, PR approval, PR, merge, summary; a worker: its slice only). Workers never show lead steps.
+
+### Phase 2: adaptive, parallel-first delegation
+- The orchestrator looks for independent work areas first and splits when the areas are really independent; one area still means one worker and no delegation. `ticket.maxTeams` is now **6 by default and configurable from 1 to 8** (a ceiling, never a target; `--max-teams` can only lower it).
+- New read-only command `esspi ticket capacity [T<n>]`: the limit, the slots occupied by independent teams and other tickets, and what a plan may use now. Activation reserves free slots atomically or changes nothing.
+
+### Phase 3: automatic integration, synchronization and re-verification
+- When a worker hands off, the engine integrates it itself (plan order, dependencies integrated) through the same checks as `esspi ticket integrate`. When the ticket branch moved, a handed-off worker is brought up to date (clean merge only; a conflict is never resolved automatically), its verification is invalidated and it is verified again before it is integrated; the monitor shows "re-verify after sync". `ticket.autoIntegrate: false` keeps manual integration.
+
+### Phase 4: completion cleanup
+- After a provider-confirmed merge the engine archives the ticket's final facts, shows a **completed-ticket summary** (`ticket.summarySeconds`, default 15 s, 5 to 300), then **READY FOR NEXT TASK** on the lead's view, and retires only that ticket's monitor views (`ticket.retireMonitor`). History, reports, metrics, branches and worktrees are kept. A new ticket in the same lead slot gets a fresh view. `esspi ticket cleanup [T<n>]` shows what happened. The cleanup is idempotent, bound to the ticket's lead, id and merge time, and an interrupted one is finished by the next pass.
+
+### Phase 5: worker terminal closing (protocol close1)
+- The engine asks the launcher to close the terminals it opened for the finished ticket's workers (`ticket.closeWorkerTerminals`, VS Code setting `esspi.autoClose`). The launcher-only commands `esspi ticket close-spec`, `close-check` and `close-report` are refused to Claude sessions. The lead's terminal, manual terminals and independent teams are never named. Anything unproven is left open with the reason (`MANUAL`, `LEFT_OPEN`); nothing waits for the launcher, and it cannot block completion, slot reuse or other teams.
+
+### Phase 6: final hardening, launcher 0.4.0, documentation
+- **Idleness needs positive proof.** A quiet conversation file alone is never accepted: the monitor's `Stop` hook records the end of each turn (and any sub-agent still running); the engine requires it and that nothing was written afterwards.
+- **Revalidation immediately before disposal** (`close-check`, state `CLOSING`), and **requesting is not closing**: `CLOSED` only after VS Code confirms the terminal ended; an unconfirmed dispose is left open.
+- **Bounded watcher:** unfinished closing work keeps the background watcher alive for at most about 21 minutes after the summary; there is no permanent watcher.
+- **Launcher 0.4.0** (SHA-256 `4ed1463c419e126cb9339ee197dc11cc0f34439b63d335b6bd9165963767c1a0`): packaged reproducibly, bundled in the plugin with its manifest and copied to `extensions/esspi-launcher/release/` with `SHA256SUMS`. `/esspi-ai-dev:setup` installs or updates it under the same Setup Approval (an installed 0.3.0 is offered the update, a newer one is never downgraded); Beta.16's VS Code Server fallback is unchanged. Launcher 0.3.0 keeps working: it opens workers, never reads a close request, and its terminals are recorded as yours to close.
+- **Documentation:** README (parallel-first delegation, worker limits 6 to 8, role-specific monitors, automatic integration, cleanup, launcher 0.4.0, commands, troubleshooting), architecture diagrams that distinguish independent teams from Automatic Ticket Delegation, advanced ticket, workflow, configuration and command references, the security model, the GitHub and Bitbucket guides, and `docs/BETA17-MANUAL-TESTING.md`.
+
+### Compatibility and rollback
+- The state schema number is unchanged; Beta.17 adds optional fields only (the ticket `cleanup` record, close-request and launch fields, `idle/` evidence, a ready marker in the monitor index). The real Beta.16 engine reads, reports and rewrites such a repository without losing them (targeted test). Rollback point: tag `v0.1.0-beta.16` (never moved). Beta.16 does not retire monitors or close terminals; a ticket completed under Beta.17 stays as it was left. Beta.14 state must still be migrated with `esspi ticket migrate-beta15` first, as before.
+- New `ticket` settings: `autoIntegrate`, `closeWorkerTerminals`, `retireMonitor`, `summarySeconds`; `maxTeams` default 6, maximum 8. See `docs/ADVANCED-CONFIGURATION.md`.
+
+### Known limitations
+- **Everything above is offline-tested only.** Live behaviour of a parallel ticket under a real model, real status-line rendering, a real merge, and launcher installation and terminal closing in a real VS Code (including after a window reload) are unverified.
+- The idle proof is best-effort: it depends on the monitor's hooks running, and input VS Code has not yet written to the conversation at the moment of the check cannot be seen (a window of seconds; the check is repeated immediately before closing). Code running as your OS user can forge any file-based guardrail.
+- Guardrails are application-level, not OS isolation. Use branch protection and required reviews on your Git host.
+
 ## 0.1.0-beta.16: developer preview (approvals proven after the hook; launcher install without a window connection)
 
 Fixes the two problems found in the first live test of Beta.15 in a real GitHub project: **a typed approval was refused** because ESSPI looked for it in the session transcript before Claude Code had written it, and **the automatic launcher installation failed** with `connect ENOENT` on a VS Code socket that no longer existed. Independent teams, ticket delegation, native messaging, Blueprint completion, GitHub and Bitbucket support and the guardrails are unchanged; no state migration is needed. Published as a **beta pre-release**. Notes and the manual checklist: `docs/BETA16-NOTES.md`.

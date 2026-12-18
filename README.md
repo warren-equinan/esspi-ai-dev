@@ -2,7 +2,7 @@
 
 **Plan, develop, test and review software with Claude Code and AI Blueprint.**
 
-`0.1.0-beta.16` · Developer preview · GitHub & Bitbucket Cloud
+`0.1.0-beta.17` · Developer preview · GitHub & Bitbucket Cloud
 
 ESSPI AI-Dev is a Claude Code plugin that turns tasks into approved plans, coordinates AI development teams, verifies changes and prepares pull requests (PRs).
 
@@ -16,7 +16,24 @@ You stay in control of the important decisions. ESSPI never automatically merges
 
 Both modes can run in the same repository.
 
-> **Beta status:** Beta.15 passed the offline regression (877 tests) and simulated end-to-end tests. It replaces the ESSPI mailbox with Claude Code's own messaging (`SendMessage` / `ListAgents`) and installs the VS Code launcher from `/esspi-ai-dev:setup`. **Still pending manual validation: real message delivery between Claude Code sessions, the automatic launcher installation in a real VS Code, and a live ticket run.** Start with a test project and use the [Beta.15 manual testing checklist](docs/BETA15-MANUAL-TESTING.md).
+```mermaid
+flowchart LR
+    subgraph IND["Independent Team Development: you choose the split"]
+        direction TB
+        U1["You: /esspi-ai-dev:team 1 'task A'"] --> TA[Team 1] --> PA[PR A]
+        U2["You: /esspi-ai-dev:team 2 'task B'"] --> TB[Team 2] --> PB[PR B]
+    end
+    subgraph ATD["Automatic Ticket Delegation (Beta.17): ESSPI proposes the split"]
+        direction TB
+        TK["You: /esspi-ai-dev:ticket file.md"] --> LD[Ticket lead] --> PL["ONE plan approval by you"]
+        PL --> WK["Workers: as many as the ticket can use in parallel (up to your limit)"]
+        WK --> IN["ESSPI integrates, syncs and re-verifies"] --> PF["ONE final PR"]
+    end
+```
+
+> **Beta status:** `0.1.0-beta.17` is a developer preview. Beta.15 replaced the ESSPI mailbox with Claude Code's own messaging (`SendMessage` / `ListAgents`) and installs the VS Code launcher from `/esspi-ai-dev:setup`; Beta.16 proves developer approvals after the hook; Beta.17 adds adaptive parallel-first ticket delegation and the completion cleanup described below. The 994 offline tests pass (real engine, real Git, fake Claude sessions, fake providers, a fake VS Code). **Live validation is still pending: real message delivery between Claude Code sessions, the launcher installation and terminal closing in a real VS Code, a live parallel ticket run, and real GitHub / Bitbucket merges.** Start with a test project and use the [Beta.17 manual testing checklist](docs/BETA17-MANUAL-TESTING.md).
+>
+> **New in Beta.17** (marked *Beta.17* below): adaptive, parallel-first Automatic Ticket Delegation, role-specific monitor views, automatic integration and re-verification, a final summary with automatic monitor and worker-terminal cleanup, and launcher `0.4.0`. Not validated live.
 
 ## Getting started
 
@@ -257,7 +274,7 @@ For a private marketplace, your own Git credentials must be able to read the rep
 claude plugin list
 ```
 
-Look for `esspi-ai-dev@esspi-marketplace`, enabled, at version `0.1.0-beta.16`. Restart Claude Code if it is already running.
+Look for `esspi-ai-dev@esspi-marketplace`, enabled, at version `0.1.0-beta.17`. Restart Claude Code if it is already running.
 
 Already installed? Go to [Updating ESSPI](#updating-esspi). Do not add both marketplace sources: they share the same marketplace name.
 
@@ -343,7 +360,9 @@ Inside the dedicated Claude Code session:
 /esspi-ai-dev:ticket ticket/search.md
 ```
 
-To limit the number of workers for this ticket (within the repository's configured limit):
+**How many workers? (Beta.17: parallel-first).** ESSPI looks for independent areas of work first, so a ticket with several separate pieces is split instead of being done one piece after another. The default ceiling is **six workers per ticket**, configurable from 1 up to **eight** (`ticket.maxTeams`, see [configuration](docs/ADVANCED-CONFIGURATION.md)). That number is a ceiling, never a target: the actual count depends on the ticket's complexity, on how many team slots are free right now (independent teams keep theirs) and on how many areas of work really are independent. A small ticket still gets one worker, with no delegation at all. Run `esspi ticket capacity` to see what is available.
+
+To limit the number of workers for one ticket (it can lower the repository's limit, never raise it):
 
 ```text
 /esspi-ai-dev:ticket ticket/search.md --max-teams 2
@@ -358,32 +377,45 @@ flowchart TD
     T[Ticket] --> L[Ticket lead]
     L --> A[Your plan approval]
     A --> W1[Worker 1]
-    A --> W2[Worker 2]
+    A --> W2[Worker 2 ... up to the limit]
     W1 <-->|SendMessage / ListAgents| W2
     L <-->|SendMessage / ListAgents| W1
     L <-->|SendMessage / ListAgents| W2
-    W1 --> I[Parent branch integration]
-    W2 --> I
-    I --> V[Verification and preview]
+    W1 -->|hand-off| I["Automatic integration (one at a time, in plan order)"]
+    W2 -->|hand-off| I
+    I -->|ticket branch moved| S["Automatic sync, then fresh verification"]
+    S --> I
+    I --> V[Verification of the whole ticket and preview]
     V --> H[Your PR approval]
     H --> C[One Blueprint completion]
     C --> P[One final PR]
+    P -->|you merge it| M[Merge detected]
+    M --> F["Final summary, then READY FOR NEXT TASK"]
+    M --> X["Worker monitors retired, worker terminals closed"]
 ```
 
 If a ticket does not benefit from a split, ESSPI uses the ordinary single-worker workflow. Collaborative workers do not create individual PRs. They hand their verified changes back to the parent ticket.
 
 Independent teams can keep working while a collaborative ticket runs. ESSPI does not reuse occupied team slots. The ticket lead has its own identity (`T1`, `T2`, etc.).
 
+**What ESSPI now does for you (Beta.17).** After you approve the plan:
+
+- **Integration and synchronization are automatic.** When a worker hands its verified change over, ESSPI integrates it into the ticket branch itself, in the plan's order and only when its dependencies are integrated, through exactly the same checks as the manual command. If the ticket branch moved in the meantime, ESSPI brings the worker's branch up to date (a clean merge only; it never resolves a conflict) and requires the worker to **verify again** before it is integrated; the monitor shows this as "re-verify after sync". A real conflict is never resolved automatically: you or the lead decide, as before. Set `ticket.autoIntegrate` to `false` to integrate by hand.
+- **Nothing finishes without you.** You still approve the plan and the pull request, and you merge it yourself.
+- **When you merge the PR**, ESSPI detects the confirmed merge and completes the ticket. Its lead's monitor shows a **final summary** (the ticket, its workers, the PR and the results) for a short time (15 seconds by default, `ticket.summarySeconds`), then **READY FOR NEXT TASK**. The finished ticket's monitor views are retired, its history, reports and metrics are kept, and the lead's slot can take the next ticket. The worker terminals the launcher opened are closed (see [VS Code launcher](#vs-code-launcher)); the lead's terminal and any terminal you opened yourself are never closed. `esspi ticket cleanup` shows what was done and what is left for you.
+
 ## VS Code launcher
 
-The ESSPI Launcher opens interactive worker terminals in the correct worktrees. Independent teams do not need it.
+The ESSPI Launcher opens interactive worker terminals in the correct worktrees. Independent teams do not need it. **Launcher 0.4.0 (Beta.17)** also closes those same terminals again once their ticket is finished.
 
-**Automatic (default).** `/esspi-ai-dev:setup` installs and later updates the launcher from the copy bundled in the plugin, under your Setup Approval (see [step 4](#4-set-up-your-project)). To update it after a plugin update, run `/esspi-ai-dev:setup` again: it proposes the new package, and you approve it. Reload the VS Code window afterwards. Setup never installs anything you did not approve and never downgrades.
+**Automatic (default).** `/esspi-ai-dev:setup` installs and later updates the launcher from the copy bundled in the plugin, under your Setup Approval (see [step 4](#4-set-up-your-project)). To update it after a plugin update, run `/esspi-ai-dev:setup` again: it proposes the new package (an installed 0.3.0 is offered the update to 0.4.0), and you approve it. Reload the VS Code window afterwards. Setup never installs anything you did not approve and never downgrades.
+
+**Closing finished workers' terminals (launcher 0.4.0).** After the PR is merged, the ticket is complete and its summary has been shown, ESSPI asks the launcher to close each worker terminal **it opened**. Before closing, the engine checks again that the ticket really is merged and complete, that the worker is integrated and its work is kept, that no newer session or other task uses the folder, that the session is not the lead's, and that the session **provably finished its last turn** (a quiet terminal alone is never treated as idle). Immediately before closing it checks all of that once more. The launcher closes only a terminal it opened for exactly that session, through VS Code's own terminal API (no process is killed, no key is sent), and reports success only after VS Code confirms the terminal ended. Anything uncertain is **left open** with the reason, never closed. Worktrees, branches, transcripts, reports and history are never touched. Turn it off with the VS Code setting `esspi.autoClose` or with `ticket.closeWorkerTerminals`. With an older launcher (0.3.0) or none, nothing is closed and `esspi ticket cleanup` lists the terminals for you to close yourself; nothing waits for the launcher, and the ticket, its slots and your other teams are never affected.
 
 **Manual fallback (only if automatic installation did not work, or you declined it).**
 
-1. Find the package in your plugin installation: `launcher/esspi-launcher-0.3.0.vsix`, with its `manifest.json` (it holds the SHA-256 checksum). A copy is also in `extensions/esspi-launcher/release/` of the plugin repository.
-2. Check the checksum of the file yourself (`sha256sum esspi-launcher-0.3.0.vsix`).
+1. Find the package in your plugin installation: `launcher/esspi-launcher-0.4.0.vsix`, with its `manifest.json` (it holds the SHA-256 checksum). A copy is also in `extensions/esspi-launcher/release/` of the plugin repository.
+2. Check the checksum of the file yourself (`sha256sum esspi-launcher-0.4.0.vsix`).
 3. In VS Code (connected to WSL if you use WSL), open the Command Palette (`Ctrl+Shift+P`), choose **Extensions: Install from VSIX...** and select the file. Then reload the window.
 4. Confirm **ESSPI Launcher** appears in Extensions.
 
@@ -445,21 +477,27 @@ Branch: feature/improve-homepage-search
 
 ### Collaborative ticket view
 
-Ticket mode adds a shared view of the parent ticket and its assigned workers. You can see which workers are developing, verifying or waiting for a dependency, which changes are ready to integrate, and which worker is waiting for you.
+Ticket mode has **two role-specific views** (Beta.17), because the ticket lead and a worker have different jobs:
+
+- **The ticket lead's view** follows the whole ticket: analysis and plan, your plan approval, each worker's progress, automatic integration and synchronization, re-verification after a sync, verification of the integrated ticket, preview, your PR approval, the PR, waiting for the merge, and finally the completed-ticket summary.
+- **A worker's view** follows only its own slice: its brief, development, verification, hand-off, waiting for integration, integrated. It never shows the lead's steps, and it never offers an approval it cannot give.
 
 ```text
-ESSPI AI-DEV | TEAM 2                         ● LIVE
-Ticket T1: Product search improvements
-Workers: 2 | Integrated: 0/2
+ESSPI AI-DEV | TICKET T1 (lead)               ● LIVE
+Ticket: Product search improvements
+Workers: 3 | Integrated: 1/3
 ───────────────────────────────────────────────────
-Team 1    Verifying
-Team 2    AWAITING DEV APPROVAL
+✓ Plan approved
+Team 2  api      ✓ Integrated
+Team 3  ui       ◐ Verifying
+Team 4  tests    ○ Re-verify after sync
 ───────────────────────────────────────────────────
-Activity: Updating search tests
-Branch: worker branch for Team 2
+Activity: Integrating Team 3 when verified
 ```
 
-*Illustrative ticket view, not a screenshot or exact output from a live session. Parent and child rendering still needs manual validation.*
+*Illustrative views, not screenshots or exact output from a live session. Role-specific rendering still needs manual validation.*
+
+**When the ticket is merged.** The lead's view shows a **completed-ticket summary** (ticket, workers and their results, the PR, test and verification results) for a few seconds, then the line **READY FOR NEXT TASK**. After that the lead's session can start the next ticket in the same slot and its monitor follows the new ticket; the finished ticket's worker views are gone, and a worker session does not show READY FOR NEXT TASK. Everything the views showed remains in the ticket's report and metrics (`esspi report T1`).
 
 ### Awaiting Developer Approval
 
@@ -521,6 +559,8 @@ Run these inside Claude Code unless marked otherwise.
 | `esspi pending` | List what is waiting for your approval and the exact command to type. |
 | `esspi report T1` | Inspect a collaborative ticket report through the engine. |
 | `esspi metrics T1` | Inspect ticket metrics through the engine. |
+| `esspi ticket capacity [T1]` | Show how many workers a ticket may use right now: the limit, occupied slots, and what that leaves (read-only; Beta.17). |
+| `esspi ticket cleanup [T1]` | Show a finished ticket's cleanup: summary, retired monitors, and each worker terminal (closed, left open and why; Beta.17). |
 | `esspi ticket messaging` | Show what ESSPI can tell about Claude Code's native messaging on this machine (read-only). |
 | `esspi setup-check` | Recheck setup and the VS Code launcher without changing anything. |
 | `esspi doctor` | Check the health of the active teams' worktrees. |
@@ -562,6 +602,10 @@ Keep existing task state when updating. Do not edit state files manually. Beta.1
 | `esspi` command not found | Use Claude Code with the plugin loaded; the engine is not normally on your shell PATH. |
 | Setup is not ready | Follow the reported setup checks. Merge an approved setup PR if required, then rerun setup. |
 | Worker terminals do not open | Run `esspi setup-check` and read its **ESSPI Launcher** section: it says whether the extension is installed and activated. Reload the VS Code window, open the project (or one of its worktrees) in it, and check the WSL connection and repository trust. Otherwise use the manual command from `esspi ticket launch T1 --manual`. |
+| A finished ticket's worker terminals are still open | Expected when the launcher is older than 0.4.0 or not running, `esspi.autoClose` / `ticket.closeWorkerTerminals` is off, a session could not be proven finished, or the terminal was not opened by the launcher. Run `esspi ticket cleanup T1`: each terminal has its reason. Close it yourself; its work is integrated and kept. Nothing else waits for it. |
+| The monitor still shows a finished ticket | Wait for the summary to end (15 seconds by default); run `esspi ticket cleanup T1`. If `ticket.retireMonitor` is off, the final view stays by design. Any `esspi` command finishes an interrupted cleanup. |
+| A worker says "re-verify after sync" | The ticket branch moved, so ESSPI brought that worker up to date and requires a fresh verification before integrating it. Nothing to do; if the update would conflict, ESSPI stops and tells the lead. |
+| `esspi ticket capacity` shows fewer workers than the limit | Free slots are what count: independent teams and other tickets' workers occupy theirs. Finish or cancel one, or lower the number of workers on the ticket. |
 | Setup says the launcher is not installed | `code` may not be on your PATH (in WSL, use VS Code with the WSL extension, not the Windows `code`), the bundled package may be invalid, or you declined it earlier (`esspi setup-check --with-launcher` asks again). Or use the [manual fallback](#vs-code-launcher). |
 | "NOTHING WAS RECORDED" after typing an approval | ESSPI could not confirm the message came from you. Update Claude Code, restart the session and type the approval again yourself. |
 | Workers do not answer each other | Run `esspi ticket messaging`. Native messaging needs Claude Code 2.1.224 or newer (2.1.234 on native Windows) and has not been validated live. A message never changes state: use `esspi ticket status T1` for the facts. |
@@ -594,6 +638,7 @@ The plugin's safeguards help enforce the workflow, but do not isolate arbitrary 
 
 | Guide | What it covers |
 | --- | --- |
+| [Beta.17 manual testing](docs/BETA17-MANUAL-TESTING.md) | Step-by-step live checklist for adaptive delegation, role-specific monitors, automatic integration, cleanup and launcher 0.4.0. |
 | [Beta.14 → Beta.15 migration](docs/MIGRATION-BETA15.md) | What changed, what was removed and how to move over. |
 | [Beta.15 manual testing](docs/BETA15-MANUAL-TESTING.md) | Step-by-step checklist to try the Beta.15 changes in a test project. |
 | [Beta.14 manual testing](docs/BETA14-MANUAL-TESTING.md) | Historical Beta.14 guide (mailbox-based; Beta.15 differs). |

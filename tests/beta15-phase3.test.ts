@@ -1,4 +1,4 @@
-// Beta.15 Phase 3: developer-approval security and status, the automatic launcher installation in setup, and the launcher extension 0.3.0 as the plugin ships it.
+// Beta.15 Phase 3: developer-approval security and status, the automatic launcher installation in setup, and the launcher extension 0.4.0 as the plugin ships it.
 // Everything is offline and deterministic: `code` is a fake (a function, or a small shell script for the end-to-end checks), no VS Code is touched, no Claude Code is started, no model runs, and
 // nothing is installed anywhere. What only a live run can show (a real `code --install-extension`, the window reload, a real message arriving) is listed in the Phase 3 report, not asserted here.
 import { settleClaims } from "../plugins/esspi-ai-dev/engine/claims.ts";
@@ -56,18 +56,18 @@ function fakeCode(initial: string | null, mode: Mode = "ok") {
 const repoOf = (): string => makeFixture().work;
 
 // ------------------------------------------------------------------------------------------------------------------ the bundled package
-test("the plugin carries the 0.3.0 launcher: manifest, file, checksum, a fresh build and the release copy all agree; the plugin is at the release version", () => {
+test("the plugin carries the 0.4.0 launcher: manifest, file, checksum, a fresh build and the release copy all agree; the plugin is at the release version", () => {
   const b = readBundle(); assert.ok(b.ok, b.ok ? "" : b.why); if (!b.ok) return;
   const pkg = JSON.parse(readFileSync(join(EXTDIR, "package.json"), "utf8")) as { name: string; publisher: string; version: string };
-  assert.equal(b.bundle.id, `${pkg.publisher}.${pkg.name}`); assert.equal(b.bundle.id, LAUNCHER_ID); assert.equal(b.bundle.version, "0.3.0"); assert.equal(b.bundle.version, pkg.version);
-  assert.equal(b.bundle.file, "esspi-launcher-0.3.0.vsix"); assert.ok(b.bundle.path.startsWith(join(PLUGIN, "launcher")), "inside the installed plugin: nothing to download or find");
+  assert.equal(b.bundle.id, `${pkg.publisher}.${pkg.name}`); assert.equal(b.bundle.id, LAUNCHER_ID); assert.equal(b.bundle.version, "0.4.0"); assert.equal(b.bundle.version, pkg.version);
+  assert.equal(b.bundle.file, "esspi-launcher-0.4.0.vsix"); assert.ok(b.bundle.path.startsWith(join(PLUGIN, "launcher")), "inside the installed plugin: nothing to download or find");
   const bytes = readFileSync(b.bundle.path); assert.equal(sha(bytes), b.bundle.sha256); assert.equal(bytes.length, b.bundle.size);
-  const rel = readFileSync(join(EXTDIR, "release", "esspi-launcher-0.3.0.vsix")); assert.ok(rel.equals(bytes), "the release copy is the bundled file");
-  assert.equal(readFileSync(join(EXTDIR, "release", "SHA256SUMS"), "utf8").trim(), `${b.bundle.sha256}  esspi-launcher-0.3.0.vsix`);
+  const rel = readFileSync(join(EXTDIR, "release", "esspi-launcher-0.4.0.vsix")); assert.ok(rel.equals(bytes), "the release copy is the bundled file");
+  assert.equal(readFileSync(join(EXTDIR, "release", "SHA256SUMS"), "utf8").trim(), `${b.bundle.sha256}  esspi-launcher-0.4.0.vsix`);
   const check = spawnSync(process.execPath, [join(EXTDIR, "scripts", "bundle-launcher.mjs"), "--check"], { encoding: "utf8" });
   assert.equal(check.status, 0, check.stdout + check.stderr);                                                    // the bundled copy equals a fresh, reproducible build of the sources
-  assert.equal((JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }).version, "0.1.0-beta.16", "the plugin is at the approved release version while the launcher stays 0.3.0");
-  assert.equal(launcherBinding(b.bundle), `${LAUNCHER_ID}@0.3.0#${b.bundle.sha256}`);
+  assert.equal((JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }).version, "0.1.0-beta.17", "the plugin is at the approved release version (launcher package 0.4.0)");
+  assert.equal(launcherBinding(b.bundle), `${LAUNCHER_ID}@0.4.0#${b.bundle.sha256}`);
 });
 
 test("a bundle that does not match its manifest is never used: a changed byte, a wrong name, a wrong id, a missing file, a missing manifest, a link or an oversized file", () => {
@@ -76,17 +76,17 @@ test("a bundle that does not match its manifest is never used: a changed byte, a
   const setManifest = (root: string, m: Record<string, unknown>): void => writeFileSync(join(root, "launcher", "manifest.json"), JSON.stringify(m));
   const bad = (root: string, why: RegExp): void => { const r = readBundle(root); assert.equal(r.ok, false); assert.match(r.ok ? "" : r.why, why); rmSync(root, { recursive: true, force: true }); };
   assert.equal(readBundle(mk()).ok, true);
-  let root = mk(); appendFileSync(join(root, "launcher", "esspi-launcher-0.3.0.vsix"), "x"); bad(root, /checksum/);
-  root = mk(); const bytes = readFileSync(join(root, "launcher", "esspi-launcher-0.3.0.vsix")); bytes[100] = bytes[100]! ^ 0xff; writeFileSync(join(root, "launcher", "esspi-launcher-0.3.0.vsix"), bytes); bad(root, /checksum/);
+  let root = mk(); appendFileSync(join(root, "launcher", "esspi-launcher-0.4.0.vsix"), "x"); bad(root, /checksum/);
+  root = mk(); const bytes = readFileSync(join(root, "launcher", "esspi-launcher-0.4.0.vsix")); bytes[100] = bytes[100]! ^ 0xff; writeFileSync(join(root, "launcher", "esspi-launcher-0.4.0.vsix"), bytes); bad(root, /checksum/);
   root = mk(); setManifest(root, { ...manifest(root), id: "evil.other" }); bad(root, /not the expected one/);
   root = mk(); setManifest(root, { ...manifest(root), file: "../../etc/passwd" }); bad(root, /unexpected file/);
   root = mk(); setManifest(root, { ...manifest(root), version: "latest" }); bad(root, /version/);
   root = mk(); setManifest(root, { ...manifest(root), sha256: "nothex" }); bad(root, /checksum/);
-  root = mk(); rmSync(join(root, "launcher", "esspi-launcher-0.3.0.vsix")); bad(root, /missing/);
+  root = mk(); rmSync(join(root, "launcher", "esspi-launcher-0.4.0.vsix")); bad(root, /missing/);
   root = mk(); rmSync(join(root, "launcher", "manifest.json")); bad(root, /no launcher package/);
   root = mk(); writeFileSync(join(root, "launcher", "manifest.json"), "{ not json"); bad(root, /no launcher package/);
   // an invalid bundle is "bundle-invalid": VS Code is not even asked, and nothing is installed
-  const fc = fakeCode(null); root = mk(); appendFileSync(join(root, "launcher", "esspi-launcher-0.3.0.vsix"), "x");
+  const fc = fakeCode(null); root = mk(); appendFileSync(join(root, "launcher", "esspi-launcher-0.4.0.vsix"), "x");
   const a = assessLauncher(repoOf(), fc.opts({ bundle: readBundle(root) })); assert.equal(a.action, "bundle-invalid"); assert.equal(fc.st.calls.length, 0, "VS Code was not asked");
   const out = installLauncher(a, { run: fc.run }); assert.equal(out.attempted, false); assert.equal(fc.installs().length, 0);
   rmSync(root, { recursive: true, force: true });
@@ -95,7 +95,7 @@ test("a bundle that does not match its manifest is never used: a changed byte, a
 // ------------------------------------------------------------------------------------------------------------------ detection, versions, no downgrade
 test("detection: not installed -> install; older -> update; same -> none; NEWER -> kept (never a downgrade); each decision asks VS Code only to LIST", () => {
   const r = repoOf();
-  for (const [have, want] of [[null, "install"], ["0.2.0", "update"], ["0.1.9", "update"], ["0.3.0", "none"], ["0.3.1", "keep-newer"], ["1.0.0", "keep-newer"], ["0.10.0", "keep-newer"]] as Array<[string | null, string]>) {
+  for (const [have, want] of [[null, "install"], ["0.2.0", "update"], ["0.1.9", "update"], ["0.3.0", "update"], ["0.4.0", "none"], ["0.4.1", "keep-newer"], ["1.0.0", "keep-newer"], ["0.10.0", "keep-newer"]] as Array<[string | null, string]>) {
     const fc = fakeCode(have); const a = assessLauncher(r, fc.opts());
     assert.equal(a.action, want, `installed ${have}`); assert.equal(a.installed, have); assert.equal(a.connection, "ok");
     assert.deepEqual(fc.st.calls, [["--list-extensions", "--show-versions"]], "assessment is read-only");
@@ -106,17 +106,17 @@ test("detection: not installed -> install; older -> update; same -> none; NEWER 
 test("install: exactly `code --install-extension <the bundled file>` (no --force, no other flag), verified by listing again; update works the same; a newer or equal version is not touched", () => {
   const r = repoOf(); const b = readBundle(); assert.ok(b.ok); if (!b.ok) return;
   let fc = fakeCode(null); let a = assessLauncher(r, fc.opts()); let out = installLauncher(a, { run: fc.run });
-  assert.equal(out.ok, true); assert.equal(out.installed, "0.3.0"); assert.equal(out.reloadNeeded, true); assert.match(out.text, /INSTALLED but not yet ACTIVATED[\s\S]*Reload Window/);
+  assert.equal(out.ok, true); assert.equal(out.installed, "0.4.0"); assert.equal(out.reloadNeeded, true); assert.match(out.text, /INSTALLED but not yet ACTIVATED[\s\S]*Reload Window/);
   assert.deepEqual(fc.installs(), [["--install-extension", b.bundle.path]], "nothing but the install of the bundled file");
   assert.deepEqual(fc.st.calls.map((c) => c[0]), ["--list-extensions", "--install-extension", "--list-extensions"], "listed, installed, then verified");
-  fc = fakeCode("0.2.0"); a = assessLauncher(r, fc.opts()); out = installLauncher(a, { run: fc.run }); assert.equal(a.action, "update"); assert.equal(out.ok, true); assert.equal(fc.st.installed, "0.3.0");
-  for (const have of ["0.3.0", "0.4.0"]) { fc = fakeCode(have); a = assessLauncher(r, fc.opts()); out = installLauncher(a, { run: fc.run }); assert.equal(fc.installs().length, 0, `${have} is left alone`); assert.equal(fc.st.installed, have); assert.equal(out.attempted, false); assert.equal(out.ok, true); }
+  fc = fakeCode("0.2.0"); a = assessLauncher(r, fc.opts()); out = installLauncher(a, { run: fc.run }); assert.equal(a.action, "update"); assert.equal(out.ok, true); assert.equal(fc.st.installed, "0.4.0");
+  for (const have of ["0.4.0", "0.5.0"]) { fc = fakeCode(have); a = assessLauncher(r, fc.opts()); out = installLauncher(a, { run: fc.run }); assert.equal(fc.installs().length, 0, `${have} is left alone`); assert.equal(fc.st.installed, have); assert.equal(out.attempted, false); assert.equal(out.ok, true); }
 });
 
 test("failures are reported, never thrown, and never block anything: VS Code unreachable, a refused install, an install that did not take, a runner that throws", () => {
   const r = repoOf();
   let fc = fakeCode(null, "list-fails"); let a = assessLauncher(r, fc.opts());
-  assert.equal(a.action, "manual"); assert.equal(a.connection, "unavailable"); assert.match(a.reason, /did not answer[\s\S]*terminal inside the VS Code window/); assert.ok(a.manual.some((m) => /code --install-extension .*esspi-launcher-0\.3\.0\.vsix/.test(m)), "the manual command is given");
+  assert.equal(a.action, "manual"); assert.equal(a.connection, "unavailable"); assert.match(a.reason, /did not answer[\s\S]*terminal inside the VS Code window/); assert.ok(a.manual.some((m) => /code --install-extension .*esspi-launcher-0\.4\.0\.vsix/.test(m)), "the manual command is given");
   assert.ok(a.manual.some((m) => /esspi ticket launch T<n> --manual/.test(m)), "and manual launching remains");
   assert.equal(fc.installs().length, 0); assert.equal(installLauncher(a, { run: fc.run }).attempted, false);
   fc = fakeCode(null, "install-fails"); a = assessLauncher(r, fc.opts()); let out = installLauncher(a, { run: fc.run });
@@ -148,7 +148,7 @@ test("the Setup Approval id covers the launcher package: version or checksum cha
   const scope = "cafe0123"; const id = approvalIdFor(scope, { bundle: b, declined: false });
   assert.match(id, /^[0-9a-f]{8}$/); assert.notEqual(id, scope); assert.equal(approvalIdFor(scope, { bundle: b, declined: false }), id, "stable");
   assert.notEqual(approvalIdFor("cafe0124", { bundle: b, declined: false }), id, "another repository scope, another id");
-  const v = { ok: true as const, bundle: { ...b.bundle, version: "0.3.1" } }; const c = { ok: true as const, bundle: { ...b.bundle, sha256: "0".repeat(64) } };
+  const v = { ok: true as const, bundle: { ...b.bundle, version: "0.4.1" } }; const c = { ok: true as const, bundle: { ...b.bundle, sha256: "0".repeat(64) } };
   assert.notEqual(approvalIdFor(scope, { bundle: v, declined: false }), id, "a new version needs a new approval"); assert.notEqual(approvalIdFor(scope, { bundle: c, declined: false }), id, "a different checksum needs a new approval");
   assert.equal(approvalIdFor(scope, { bundle: b, declined: true }), scope, "declined: the id is the repository's alone");
   assert.equal(approvalIdFor(scope, { bundle: { ok: false, why: "x" }, declined: false }), scope);
@@ -156,8 +156,8 @@ test("the Setup Approval id covers the launcher package: version or checksum cha
   const r = repoOf(); let fc = fakeCode(null);
   let ia = installApproved(r, scope, scope, fc.opts()); assert.equal(fc.installs().length, 0, "an approval of the repository scope alone is not an approval of the launcher"); assert.match(ia.text, /NOT installed[\s\S]*not the one your approval/);
   ia = installApproved(r, scope, approvalIdFor(scope, { bundle: v, declined: false }), fc.opts()); assert.equal(fc.installs().length, 0, "an approval of a different package installs nothing");
-  ia = installApproved(r, scope, id, fc.opts()); assert.equal(fc.installs().length, 1); assert.equal(ia.outcome.ok, true); assert.match(ia.text, /Installed ESSPI Launcher 0\.3\.0/);
-  fc = fakeCode("0.3.0"); ia = installApproved(r, scope, id, fc.opts()); assert.equal(fc.installs().length, 0); assert.match(ia.text, /0\.3\.0 is installed/);
+  ia = installApproved(r, scope, id, fc.opts()); assert.equal(fc.installs().length, 1); assert.equal(ia.outcome.ok, true); assert.match(ia.text, /Installed ESSPI Launcher 0\.4\.0/);
+  fc = fakeCode("0.4.0"); ia = installApproved(r, scope, id, fc.opts()); assert.equal(fc.installs().length, 0); assert.match(ia.text, /0\.4\.0 is installed/);
   // a change of the bundled package AFTER the proposal (the plugin was updated in between): the old id no longer matches, the new package is not installed under it
   const changed = fakeCode(null);
   const swapped = installApproved(r, scope, id, changed.opts({ bundle: v })); assert.equal(changed.installs().length, 0); assert.match(swapped.text, /Run \/esspi-ai-dev:setup again/);
@@ -184,8 +184,8 @@ test("one typed request is used, the one that names a package is preferred, a pl
   const r = f.work; let fc = fakeCode(null); const a = assessLauncher(r, fc.opts());
   let t = launcherApplyText(r, a, { id, repoId: "cafe0123" }, [], fc.opts()); assert.match(t, /NOT installed: it needs your approval naming this exact package[\s\S]*approve /); assert.equal(fc.installs().length, 0);
   t = launcherApplyText(r, a, { id, repoId: "cafe0123" }, [`hash:deadbeef`], fc.opts()); assert.equal(fc.installs().length, 0, "a request naming another proposal does not install this one");
-  t = launcherApplyText(r, a, { id, repoId: "cafe0123" }, [`hash:${id}`], fc.opts()); assert.equal(fc.installs().length, 1); assert.match(t, /Installed ESSPI Launcher 0\.3\.0/);
-  assert.equal(launcherApplyText(r, assessLauncher(r, fakeCode("0.3.0").opts()), { id, repoId: "cafe0123" }, [], fakeCode("0.3.0").opts()), "", "nothing to do, nothing said");
+  t = launcherApplyText(r, a, { id, repoId: "cafe0123" }, [`hash:${id}`], fc.opts()); assert.equal(fc.installs().length, 1); assert.match(t, /Installed ESSPI Launcher 0\.4\.0/);
+  assert.equal(launcherApplyText(r, assessLauncher(r, fakeCode("0.4.0").opts()), { id, repoId: "cafe0123" }, [], fakeCode("0.4.0").opts()), "", "nothing to do, nothing said");
   // an install is a local, per-user VS Code operation: no repository file, no setup record, no commit, no Claude Code or VS Code setting file
   fc = fakeCode(null); const before = sh(f.work, "status", "--porcelain"); const head = sh(f.work, "rev-parse", "HEAD");
   installApproved(f.work, "cafe0123", id, fc.opts()); assert.equal(sh(f.work, "status", "--porcelain"), before); assert.equal(sh(f.work, "rev-parse", "HEAD"), head);
@@ -194,19 +194,19 @@ test("one typed request is used, the one that names a package is preferred, a pl
 
 // ------------------------------------------------------------------------------------------------------------------ installed is not activated
 test("activation is judged from the extension's own heartbeat: fresh + this version + this repository is ACTIVATED; stale, older, another window and none are each said as what they are, never 'ready'", () => {
-  const r = repoOf(); const now = Date.now(); const hb = (o: Record<string, unknown>): string => JSON.stringify({ v: 1, extension: LAUNCHER_ID, version: "0.3.0", pid: 1, at: new Date(now - 5_000).toISOString(), workspaces: [r], ...o });
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({}) }).state, "active");
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ workspaces: [join(r, "..", "elsewhere")] }) }).state, "other-workspace");
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ workspaces: [] }) }).state, "other-workspace");
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ workspaces: undefined }) }).state, "other-workspace", "a 0.2.0-style heartbeat has no folders: it cannot show this repository");
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ version: "0.2.0" }) }).state, "older-version"); assert.match(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ version: "0.2.0" }) }).why, /Reload Window/);
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ at: new Date(now - HEARTBEAT_FRESH_MS - 1000).toISOString() }) }).state, "stale");
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ at: new Date(now + 10 * 60_000).toISOString() }) }).state, "stale", "a heartbeat from the future is not fresh");
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ at: "yesterday" }) }).state, "stale");
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: "{ not json" }).state, "not-running");
-  assert.equal(activationOf(r, "0.3.0", { nowMs: now, heartbeat: hb({ workspaces: [join(r, "wt")] }) }).state, "active", "a window with the repository's worktree open counts");
+  const r = repoOf(); const now = Date.now(); const hb = (o: Record<string, unknown>): string => JSON.stringify({ v: 1, extension: LAUNCHER_ID, version: "0.4.0", pid: 1, at: new Date(now - 5_000).toISOString(), workspaces: [r], ...o });
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({}) }).state, "active");
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ workspaces: [join(r, "..", "elsewhere")] }) }).state, "other-workspace");
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ workspaces: [] }) }).state, "other-workspace");
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ workspaces: undefined }) }).state, "other-workspace", "a 0.2.0-style heartbeat has no folders: it cannot show this repository");
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ version: "0.3.0" }) }).state, "older-version"); assert.match(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ version: "0.3.0" }) }).why, /Reload Window/);
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ at: new Date(now - HEARTBEAT_FRESH_MS - 1000).toISOString() }) }).state, "stale");
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ at: new Date(now + 10 * 60_000).toISOString() }) }).state, "stale", "a heartbeat from the future is not fresh");
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ at: "yesterday" }) }).state, "stale");
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: "{ not json" }).state, "not-running");
+  assert.equal(activationOf(r, "0.4.0", { nowMs: now, heartbeat: hb({ workspaces: [join(r, "wt")] }) }).state, "active", "a window with the repository's worktree open counts");
   // the words: installed alone is never READY
-  const fc = fakeCode("0.3.0"); const inst = assessLauncher(r, fc.opts({ nowMs: now, heartbeat: hb({ at: new Date(now - 600_000).toISOString() }) }));
+  const fc = fakeCode("0.4.0"); const inst = assessLauncher(r, fc.opts({ nowMs: now, heartbeat: hb({ at: new Date(now - 600_000).toISOString() }) }));
   const stale = formatLauncher(inst, "abcd1234").join("\n"); assert.match(stale, /INSTALLED, NOT ACTIVATED/); assert.doesNotMatch(stale, /: READY/);
   const ok = formatLauncher(assessLauncher(r, fc.opts({ nowMs: now, heartbeat: hb({}) })), "abcd1234").join("\n"); assert.match(ok, /: READY/); assert.match(ok, /Activation: ACTIVATED/);
 });
@@ -231,10 +231,10 @@ test("esspi setup-check shows the launcher (read-only), --without-launcher is re
   const f = makeFixture(); const fc = fakeCodeScript();
   const run = (...a: string[]) => spawnSync(process.execPath, [BIN, "setup-check", "--no-blueprint-cli", "--no-network", ...a], { cwd: f.work, encoding: "utf8", env: { ...process.env, ESSPI_STATE_HOME: f.stateHome, ESSPI_LAUNCHER_CODE: fc.script, FAKE_CODE_STATE: fc.state } });
   let r = run(); assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /ESSPI Launcher \(opens worker terminals in VS Code\): Awaiting Developer Approval/); assert.match(r.stdout, /bundled 0\.3\.0 \(sha256 [0-9a-f]{12}…\); installed: no/);
+  assert.match(r.stdout, /ESSPI Launcher \(opens worker terminals in VS Code\): Awaiting Developer Approval/); assert.match(r.stdout, /bundled 0\.4\.0 \(sha256 [0-9a-f]{12}…\); installed: no/);
   assert.deepEqual(fc.calls(), ["--list-extensions --show-versions"], "setup-check only lists"); assert.equal(existsSync(fc.state), false, "nothing installed");
   const j = JSON.parse(run("--json").stdout) as { launcher: { action: string; bundled: { version: string; sha256: string }; installed: string | null; host: { kind: string }; manual: string[] }; setup: { id: string } };
-  assert.equal(j.launcher.action, "install"); assert.equal(j.launcher.bundled.version, "0.3.0"); assert.equal(j.launcher.installed, null); assert.equal(j.launcher.host.kind, "local"); assert.ok(j.launcher.manual.length > 0); assert.match(j.setup.id, /^[0-9a-f]{8}$/);
+  assert.equal(j.launcher.action, "install"); assert.equal(j.launcher.bundled.version, "0.4.0"); assert.equal(j.launcher.installed, null); assert.equal(j.launcher.host.kind, "local"); assert.ok(j.launcher.manual.length > 0); assert.match(j.setup.id, /^[0-9a-f]{8}$/);
   r = run("--without-launcher"); assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /DECLINED \(manual launching\)/); assert.equal(JSON.parse(readFileSync(join(f.stateHome, "launcher-install.json"), "utf8")).declined, true);
   assert.equal(JSON.parse(run("--json").stdout).launcher.action, "declined", "remembered by the next run"); assert.equal(existsSync(fc.state), false);
   r = run("--with-launcher"); assert.match(r.stdout, /Awaiting Developer Approval/); assert.equal(JSON.parse(readFileSync(join(f.stateHome, "launcher-install.json"), "utf8")).declined, false);
@@ -285,8 +285,8 @@ test("setup-prepare: the typed id names the repository change AND the launcher p
   assert.throws(() => prepareSetup(store), (e: Error & { code?: string }) => e.code === "NEEDS_YOUR_REQUEST" && e.message.includes(`approve ${plan.built.id}`), "an approval that does not name the launcher package does not authorize this proposal");
   assert.equal(existsSync(fc.state), false, "nothing was installed");
   typed(f, plan.built.id);
-  const p = prepareSetup(store); assert.equal(p.resumed, false); assert.match(p.launcher ?? "", /Installed ESSPI Launcher 0\.3\.0/);
-  assert.equal(readFileSync(fc.state, "utf8").trim(), "0.3.0"); const installs = fc.calls().filter((c) => c.startsWith("--install-extension"));
+  const p = prepareSetup(store); assert.equal(p.resumed, false); assert.match(p.launcher ?? "", /Installed ESSPI Launcher 0\.4\.0/);
+  assert.equal(readFileSync(fc.state, "utf8").trim(), "0.4.0"); const installs = fc.calls().filter((c) => c.startsWith("--install-extension"));
   assert.equal(installs.length, 1); const b = readBundle(); assert.ok(b.ok); if (b.ok) assert.equal(installs[0], `--install-extension ${b.bundle.path}`, "no --force, no other flag");
   assert.equal(store.read().setup?.approvedId, plan.built.repoId, "the setup record keeps the repository-only id, so a later decline or plugin update never invalidates a prepared setup");
   const again = prepareSetup(store); assert.equal(again.resumed, true); assert.equal(again.launcher, undefined); assert.equal(fc.calls().filter((c) => c.startsWith("--install-extension")).length, 1, "a resumed setup installs nothing again");

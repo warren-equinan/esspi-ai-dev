@@ -13,12 +13,21 @@ const whole = (v: unknown, def: number, min: number, max: number): number => {
   return Math.min(max, Math.max(min, Math.floor(n)));
 };
 
-export const TICKET_LIMITS = { maxTeams: [1, 8] } as const;
+export const TICKET_LIMITS = { maxTeams: [1, 8], summarySeconds: [5, 300] } as const;
+
+/** A switch is a real boolean; anything else (a string, a number, null) is not a decision, so the default stands. */
+const flag = (v: unknown, def: boolean): boolean => (typeof v === "boolean" ? v : def);
 
 export function normalizeTicket(raw: unknown): TicketConfig {
-  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const r = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
   const d = DEFAULT_CONFIG.ticket;
-  return { maxTeams: whole(r.maxTeams, d.maxTeams, ...TICKET_LIMITS.maxTeams) };
+  return {
+    maxTeams: whole(r.maxTeams, d.maxTeams, ...TICKET_LIMITS.maxTeams),
+    autoIntegrate: flag(r.autoIntegrate, d.autoIntegrate),
+    closeWorkerTerminals: flag(r.closeWorkerTerminals, d.closeWorkerTerminals),
+    retireMonitor: flag(r.retireMonitor, d.retireMonitor),
+    summarySeconds: whole(r.summarySeconds, d.summarySeconds, ...TICKET_LIMITS.summarySeconds),
+  };
 }
 
 /** Beta.14 settings that Beta.15 ignores, found in a parsed config.json (an empty list when there are none). */

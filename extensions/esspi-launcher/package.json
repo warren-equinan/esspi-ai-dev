@@ -1,8 +1,8 @@
 {
   "name": "esspi-launcher",
   "displayName": "ESSPI Launcher",
-  "description": "Opens the interactive Claude Code terminals of an ESSPI collaborative ticket's workers. A thin launcher: every decision is made by the ESSPI engine.",
-  "version": "0.3.0",
+  "description": "Opens the interactive Claude Code terminals of an ESSPI collaborative ticket's workers and, once the ticket is finished, closes exactly those terminals again. A thin launcher: every decision is made by the ESSPI engine.",
+  "version": "0.4.0",
   "publisher": "esspi-local",
   "private": true,
   "license": "UNLICENSED",
@@ -39,6 +39,11 @@
           "type": "boolean",
           "default": true,
           "description": "Open a worker's Claude Code terminal automatically when ESSPI asks for one. Off: nothing opens by itself (use 'esspi ticket launch T<n> --manual' and run the printed command yourself)."
+        },
+        "esspi.autoClose": {
+          "type": "boolean",
+          "default": true,
+          "description": "Close the worker terminals this launcher opened once their ticket is finished (its pull request merged and everything integrated). Only terminals this extension opened for that exact session are ever closed. Off: they stay open for you to close."
         }
       }
     }

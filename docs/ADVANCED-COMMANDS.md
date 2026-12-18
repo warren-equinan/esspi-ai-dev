@@ -33,13 +33,17 @@ Normally run by the ticket lead or a worker session as the skills instruct; you 
 | `esspi ticket messaging` | anyone | Read-only: what ESSPI can tell about Claude Code's native messaging here (version, settings). Never a delivery test |
 | `esspi ticket messaging-record [--note TEXT]` | developer only | Records **your** note that you saw a message arrive between two sessions. A note, not a test: it grants nothing |
 | `esspi ticket migrate-beta15` | developer only (every Beta.14 session closed) | Move unfinished Beta.14 ticket data to schema 3 with a byte-exact backup; un-pauses workers Beta.14 had paused for its messaging policy |
-| `esspi ticket integrate T1 team2` | the ticket's own lead | Fast-forward a handed-off worker into the ticket branch |
-| `esspi ticket handoff team2` / `esspi ticket sync-child team2` | that worker's own session | Internal hand-off to the lead (**not** Blueprint's `/complete`); bring the worker's branch up to date |
+| `esspi ticket integrate T1 team2` | the ticket's own lead | Fast-forward a handed-off worker into the ticket branch. Since Beta.17 the engine does this itself when a worker hands off (`ticket.autoIntegrate`); the manual command stays available and runs the same checks |
+| `esspi ticket capacity [T1] [--json]` | anyone (read-only) | Beta.17. The worker limit (`ticket.maxTeams`, default 6, up to 8), the slots occupied by independent teams and other tickets, and how many workers a plan may use now |
+| `esspi ticket cleanup [T1] [--json]` | anyone (it runs one cleanup pass, the same deterministic pass the monitor runs) | Beta.17. A finished ticket's cleanup in words: final summary, retired views, and each worker terminal (`CLOSED`, `GONE`, `MANUAL`, `KEPT`, `LEFT_OPEN`, `NOT_OURS`) with its reason. Also finishes an interrupted cleanup |
+| `esspi ticket handoff team2` / `esspi ticket sync-child team2` | that worker's own session | Internal hand-off to the lead (**not** Blueprint's `/complete`); bring the worker's branch up to date (done by the engine after a hand-off since Beta.17; a worker that is still working runs it itself) |
 | `esspi ticket status [T1]` | anyone | Ticket, workers, delegations, launches, messaging availability |
 | `esspi report T1 [--worker team2] [--json]`, `esspi metrics T1` | anyone | Ticket and worker reports and metrics |
 | `esspi cancel T1` (also `stop`, `resume`) | the ticket lead's own session | Cancel the ticket and its workers (work is kept). A plain terminal without a Claude session of the ticket is refused for ticket operations |
 
 **Removed in Beta.15:** `esspi mail send|inbox|ack|status` (the command now only explains that the mailbox was removed and points to `ListAgents` / `SendMessage`), `esspi ticket lead-launch`, and the VS Code command *ESSPI: Restart ticket lead*. See the [migration guide](MIGRATION-BETA15.md).
+
+**Launcher-only commands (Beta.17, protocol close1).** `esspi ticket close-spec --request <id>`, `esspi ticket close-check --request <id>` and `esspi ticket close-report --request <id> --result closed|not-found|left-open [--reason <code>]` (next to Beta.15's `launch-spec` / `launch-report`) are run **only by the VS Code launcher extension**, a program outside every task's worktree. A Claude Code session, bound or not, is refused by the engine and by the shell guard, and a request is single-use, expiring and bound to a nonce only the engine and the launcher's inbox hold. You never type them.
 
 ### Setup and launcher commands
 

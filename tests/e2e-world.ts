@@ -27,6 +27,7 @@ export const THREE = {
     { key: "ui", title: "UI form", ownership: ["src/ui/**", "tests/ui/**"], dependsOn: ["api", "data"], criteria: ["C3"] },
   ],
   integrationOrder: ["api", "data", "ui"],
+  rationale: "Three workers: the API and the data layer are independent areas with disjoint files that run in parallel; the UI depends on both, so it starts after them.",
 };
 export const TWO = proposal();
 export const FILES: Record<string, Record<string, string>> = {

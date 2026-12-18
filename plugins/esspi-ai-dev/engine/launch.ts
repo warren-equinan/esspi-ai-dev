@@ -52,11 +52,27 @@ export function launcherAcceptsSettings(): boolean {
   try { const h = JSON.parse(readFileSync(heartbeatFile(), "utf8")) as { version?: unknown }; return typeof h.version === "string" && /^\d+\.\d+\.\d+$/.test(h.version) && cmpVersion(h.version, LAUNCHER_SETTINGS_MIN_VERSION) >= 0; } catch { return false; }
 }
 
+/** The first extension version that can close the worker terminals it opened (Beta.17 launcher 0.4.0). Nothing older can, and none is assumed to. */
+export const LAUNCHER_CLOSE_MIN_VERSION = "0.4.0";
+/** How old the launcher's heartbeat may be (it beats every 30 s). An older one means the launcher is not running. */
+export const HEARTBEAT_FRESH_MS = 120_000;
+/**
+ * Can the installed launcher close the terminals it opened? By its OWN heartbeat: a version of 0.4.0 or later, the close1 capability, and a heartbeat that is fresh. Unknown, older or stale means
+ * no: the developer closes them (the cleanup says which). Fails closed; a forged heartbeat can only make a close request that nobody answers (it expires and the terminal is left open).
+ */
+export function launcherCanClose(nowMs = Date.now()): boolean {
+  try {
+    const h = JSON.parse(readFileSync(heartbeatFile(), "utf8")) as { version?: unknown; capabilities?: unknown; at?: unknown };
+    const fresh = typeof h.at === "string" && nowMs - Date.parse(h.at) < HEARTBEAT_FRESH_MS && Date.parse(h.at) - nowMs < 60_000;
+    return fresh && typeof h.version === "string" && /^\d+\.\d+\.\d+$/.test(h.version) && cmpVersion(h.version, LAUNCHER_CLOSE_MIN_VERSION) >= 0 && Array.isArray(h.capabilities) && h.capabilities.includes("close1");
+  } catch { return false; }
+}
+
 export { findClaude };
 
 export const LAUNCHER_PROTOCOL = 1;
 /** What this engine can do for the launcher; the extension refuses to run a command the engine does not list. Beta.15 no longer restarts a lead (there is no policy to apply). */
-export const LAUNCHER_CAPABILITIES: readonly string[] = ["launch1"];
+export const LAUNCHER_CAPABILITIES: readonly string[] = ["launch1", "close1"];
 
 /** Tell the launcher where the `esspi` command of the installed plugin is. Same-user data; the launcher re-checks what it reads (see the extension). */
 export function writeLauncherInfo(): void {

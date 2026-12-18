@@ -15,6 +15,7 @@ export const git = (cwd: string, ...a: string[]): string => execFileSync("git", 
 export const PLAN_FILES = ["src/**", "tests/**", "docs/**"];
 export const proposal = (extra: Partial<{ dependsOn: string[] }> = {}): any => ({
   v: 1, ticketId: "ABC-123", criteria: ["C1", "C2"], contracts: ["src/shared/types.ts"],
+  rationale: "Two workers: the API endpoint and the UI form are independent areas with disjoint files and one shared types contract, so they can be built in parallel.",
   children: [
     { key: "api", title: "API endpoint", ownership: ["src/api/**"], readOnly: ["src/shared/**"], dependsOn: [], criteria: ["C1"] },
     { key: "ui", title: "UI form", ownership: ["src/ui/**", "tests/ui/**"], dependsOn: extra.dependsOn ?? [], criteria: ["C2"] },

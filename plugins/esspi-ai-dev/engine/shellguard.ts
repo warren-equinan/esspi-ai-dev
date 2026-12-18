@@ -411,12 +411,12 @@ function credentialEnvVerdict(words: string[], dynamic: boolean): string | null 
  */
 function ticketVerdict(words: string[], c: ShellCtx, bound: Task | null): string | null {
   const sub = words[0] ?? "";
-  if (sub === "status" || sub === "messaging") return null;                           // read-only views: what ESSPI can tell about native messaging never depends on, or sends, a message
+  if (sub === "status" || sub === "messaging" || sub === "capacity" || sub === "cleanup") return null;  // cleanup: gate-bound, idempotent and only ever retires the finished ticket's own monitor views;  // capacity: read-only count of free worker slots; it changes and reserves nothing                         // read-only views: what ESSPI can tell about native messaging never depends on, or sends, a message
   // "I saw a message arrive" is the DEVELOPER's observation: a Claude session writing it would only record its own claim.
   if (sub === "messaging-record") return `'esspi ticket messaging-record' is run by the developer in a terminal of their own, after they saw a message arrive between two sessions. Never from a Claude Code session.`;
   // The launcher's two fixed commands are run by the VS Code extension (a program, not a Claude session). No session, bound or not, has a reason to run them, and a forged request must
   // never be completed from inside one.
-  if (sub === "launch-spec" || sub === "launch-report") return `'esspi ticket ${sub}' is run only by ESSPI's VS Code launcher, never from a Claude Code session.`;
+  if (sub === "launch-spec" || sub === "launch-report" || sub === "close-spec" || sub === "close-check" || sub === "close-report") return `'esspi ticket ${sub}' is run only by ESSPI's VS Code launcher, never from a Claude Code session.`;
   // Moving an unfinished Beta.14 ticket to Beta.15 is the DEVELOPER's decision (it needs every Beta.14 session closed first, and it changes the state layout for good): run in a terminal of their own, never by a Claude session.
   if (sub === "migrate-beta15") return `'esspi ticket migrate-beta15' is run by the developer in a terminal of their own, after closing every Claude session that runs Beta.14, never from a Claude Code session. Tell the developer.`;
   if (sub === "launch" || sub === "resume") {
@@ -424,7 +424,7 @@ function ticketVerdict(words: string[], c: ShellCtx, bound: Task | null): string
     if (bound && !isLeadId(bound.team)) return `'esspi ticket ${sub}' belongs to the ticket lead or to the developer; this session is ${isChild(bound) ? "a ticket worker" : `team ${bound.team}`}. A worker never starts sessions.`;
     return bound ? teamRefProblem(`ticket ${sub}`, words.slice(1, 2), { team: bound.team, id: bound.id }) : null;
   }
-  if (!["start", "activate", "handoff", "integrate", "sync-child"].includes(sub)) return `'esspi ticket ${sub}' is not a ticket command (start, activate, handoff, integrate, sync-child, launch, resume, status, messaging).`;
+  if (!["start", "activate", "handoff", "integrate", "sync-child"].includes(sub)) return `'esspi ticket ${sub}' is not a ticket command (start, activate, handoff, integrate, sync-child, launch, resume, status, capacity, cleanup, messaging; the launcher's own launch-spec, launch-report, close-spec, close-check and close-report are never run from a session).`;
   if (c.role !== null) return `'esspi ticket ${sub}' is not available to ${c.role}. Ticket operations are run by the orchestrator session only.`;
   const lead = bound !== null && isLeadId(bound.team), worker = bound !== null && isChild(bound);
   if (sub === "start") return bound ? "A ticket is started from the developer's main checkout, not from inside a team's or a ticket's worktree." : null;

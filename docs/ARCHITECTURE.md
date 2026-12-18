@@ -13,7 +13,9 @@ ESSPI is a hybrid:
 
 **Beta.14 extends Beta.13; it does not replace it.** Everything from Beta.13 (independent parallel teams, completion precheck and repair, dependency preparation, Live Monitor, GitHub and Bitbucket support) works exactly as before and needs none of the new parts. Collaborative tickets are an additional mode that you opt into per ticket with `/esspi-ai-dev:ticket`.
 
-> **Beta.16 (developer preview).** This document describes Beta.16 (`0.1.0-beta.16`): Beta.15 plus approvals proven after the hook (`engine/claims.ts`) and a launcher install that does not need VS Code's window connection; see [BETA16-NOTES.md](BETA16-NOTES.md).
+> **Beta.17 (developer preview; offline-tested, not live-validated).** Adds adaptive parallel-first ticket delegation, role-specific monitor views, automatic integration, synchronization and re-verification, and a completion cleanup that retires the ticket's monitor and asks launcher 0.4.0 to close the worker terminals. The Beta.17 additions are summarised in the section "Beta.17: adaptive delegation and completion cleanup" at the end of this document, with diagrams.
+>
+> **Beta.16.** Beta.16 (`0.1.0-beta.16`) is Beta.15 plus approvals proven after the hook (`engine/claims.ts`) and a launcher install that does not need VS Code's window connection; see [BETA16-NOTES.md](BETA16-NOTES.md).
 >
 > **Beta.15.** Beta.15 removes the ESSPI mailbox and wake-up mechanism in favour of Claude Code's native messaging, and installs the VS Code launcher from `/esspi-ai-dev:setup`. See [MIGRATION-BETA15.md](MIGRATION-BETA15.md). **Native message delivery between real sessions and the automatic extension installation have not been validated live.**
 >
@@ -32,7 +34,7 @@ ESSPI is a hybrid:
 | **Verification Agent** | AI | Independently test and review; never fixes code |
 | **Advanced Review Agent** (optional) | AI | Deeper review when risk justifies it |
 | **AI Blueprint** | External | Specification, build plan and the `/complete` lifecycle that ESSPI drives and validates; ESSPI never edits Blueprint's own files |
-| **VS Code launcher extension** (optional, installed by setup) | JavaScript, one file, bundled in the plugin | Opens the interactive terminals of a ticket's workers. It decides nothing, restarts nothing and touches no setting |
+| **VS Code launcher extension** (optional, installed by setup) | JavaScript, one file, bundled in the plugin (0.4.0) | Opens the interactive terminals of a ticket's workers and, since 0.4.0, closes exactly those terminals once the ticket is finished. It decides nothing, restarts nothing, kills nothing and touches no setting |
 | **Claude Code native messaging** | Claude Code (`SendMessage`, `ListAgents`) | Conversation between a ticket's lead and workers. ESSPI does not restrict, route, store or wake on it; a message is a note, never an approval |
 | **Hosting providers** | Adapters | GitHub (through `gh`) and Bitbucket Cloud (REST API, your API token) |
 
@@ -364,7 +366,7 @@ Full design and phase-by-phase implementation record: `docs/BETA14-ATD-PROPOSAL.
 | Slots and dependency scheduling | `ticket.ts` | Free numbered slots only (never an occupied one; optional `maxActiveTeams`); dependents start when a dependency is integrated |
 | Integration | `ticket.ts` | `integrate`: per-ticket lock, fast-forward only, `NEEDS_SYNC`/`sync-child`, crash-safe and repeatable |
 | Sessions and launching | `platform.ts`, `sessions.ts`, `launch.ts`, `liveness.ts` | Linux/WSL `/proc` process identity (executable verified); registry; duplicate prevention; the pull-model launch protocol (fixed command, single-use nonce) used by the VS Code launcher and by `--manual` |
-| VS Code launcher | `extensions/esspi-launcher/` (0.3.0) | One dependency-free file that runs the fixed `esspi ticket launch-spec` command and opens terminals; decides nothing. Heartbeat file reports the open workspaces; capability `launch1` |
+| VS Code launcher | `extensions/esspi-launcher/` (0.4.0) | One dependency-free file that runs the fixed `esspi ticket launch-spec` command and opens terminals; decides nothing. Heartbeat file reports the open workspaces; capability `launch1` |
 | Launcher installation | `launchersetup.ts`, `plugins/esspi-ai-dev/launcher/` (VSIX + `manifest.json`), `scripts/bundle-launcher.mjs` | Under the Setup Approval: re-verify the bundled package's SHA-256, locate `code` (a Windows-host `/mnt/...` path is refused; WSL uses the remote `code`), list installed extensions, install or update with `code --install-extension <file>` only (no `--force`, no setting touched, never a downgrade), verify by listing again; **installed** and **activated** are reported separately. The developer's decline is kept in ESSPI's own `launcher-install.json` |
 | Native messaging | `native.ts` | Per-ticket member names, the brief that lists teammates by exact name and folder, `isolatePeerMachines` for launched sessions (launcher 0.3.0 or `--manual`), the availability report (`esspi ticket messaging`), and the lead's relays of engine events. It reads and writes no message |
 | Awaiting Developer Approval | `awaiting.ts`, `livemon.ts`, `statusline/esspi-statusline.mjs` | A read-only projection of an existing approval wait (label, reason, exact command) for the monitor, `esspi status`, `esspi pending`, session start and setup. Adds no state and no gate |
@@ -385,3 +387,76 @@ Plan and per-phase record: [BETA15-PLAN.md](BETA15-PLAN.md). Migration: [MIGRATI
 - **Launcher in Setup.** The VSIX and its manifest are bundled in the plugin and re-verified by checksum. The approval id the developer types names the package (`id@version#sha256`), so approving setup approves exactly that package. A launcher-only change is applied by `esspi setup-check --apply` with no PR, branch or commit. `--without-launcher` / `--with-launcher` are developer-only.
 - **Awaiting Developer Approval** is a display of existing approval waits; it adds no state.
 - **Schema 3.** Beta.14 ticket data moves with `esspi ticket migrate-beta15` (byte-exact backup kept). Beta.13 and Beta.14 cannot read schema 3; there is no downgrade.
+
+## Beta.17: adaptive delegation and completion cleanup
+
+### Independent teams versus Automatic Ticket Delegation
+
+```mermaid
+flowchart TB
+    subgraph IND["Independent Team Development (unchanged)"]
+        direction LR
+        D1[Developer assigns task A] --> T1x[Team slot 1: own branch, worktree, plan] --> PR1[Own PR 1]
+        D2[Developer assigns task B] --> T2x[Team slot 2: own branch, worktree, plan] --> PR2[Own PR 2]
+    end
+    subgraph ATD["Automatic Ticket Delegation (Beta.17)"]
+        direction LR
+        TKT[Ticket file] --> LEAD["Lead T-n: analysis, ONE plan, ONE approval"]
+        LEAD --> CAP["Capacity: free slots, ticket.maxTeams (default 6, max 8)"]
+        CAP --> WRK["Workers: only independent areas, each in its own branch and worktree"]
+        WRK --> AUTO["Engine: automatic integration in plan order, sync, re-verification"]
+        AUTO --> FINAL["Integrated verification, preview, your PR approval"] --> ONEPR["ONE PR"]
+    end
+    IND --- SLOTS[(Numbered team slots shared by both modes; a lead identity T-n is separate)]
+    ATD --- SLOTS
+```
+
+Independent teams never wait for, or are touched by, a ticket: slots, worktrees, approvals and PRs are separate, and cleanup only ever names the finished ticket's own lead and workers.
+
+### Adaptive worker count (`ticketcapacity.ts`, `delegation.ts`)
+
+`esspi ticket capacity` is a read-only count: the configured ceiling (`ticket.maxTeams`, 1 to 8, default 6), minus the slots occupied by independent teams and other tickets' workers (and the optional `maxActiveTeams`), with the free slots listed. The Planning Agent proposes a split into independent work areas (parallel-first); the engine validates ownership, contracts, dependencies, criteria and the limit, and activation reserves free slots atomically or changes nothing. The number of workers is therefore bounded by the ticket's complexity, the capacity at that moment and the number of independent areas; it is never a target.
+
+### Automatic integration and re-verification (`ticketauto.ts`)
+
+A bounded engine pass (run by the monitor and by every `esspi` command) integrates each handed-off worker in plan order through the same function as `esspi ticket integrate`; when the ticket branch moved it syncs a handed-off worker (clean merge only; a conflict stops and is reported), which invalidates that worker's verification, so the worker is re-verified and handed off again. Everything that makes a worker not integrable stays in the engine's checks (delegation, scope, dependencies, parent lock); `ticket.autoIntegrate: false` restores manual integration.
+
+### Role-specific views (`ticketview.ts`, `livemon.ts`, `statusline/esspi-statusline.mjs`)
+
+`deriveStages` yields different stage lists for the lead and for a worker. The renderer is a pure read of view files (no Git, no model): it finds a session's view through the worktree index; the lead's view shows the final summary and READY FOR NEXT TASK, a worker's never does.
+
+### Completion cleanup (`ticketcleanup.ts`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> COMPLETED: provider-confirmed merge (monitor)
+    COMPLETED --> SUMMARY: gate ok: archive ticket-final.json + run folder checkpoint
+    SUMMARY --> RETIRING: summary window (15 s) over
+    RETIRING --> RETIRED: lead and worker views retired (index entry kept as READY for the lead)
+    SUMMARY --> KEPT: ticket.retireMonitor false
+```
+
+The cleanup is one idempotent state machine under a per-lead lock; every step re-reads the state, a crash is finished by the next pass, and the record is bound to the lead's id, ticket id and merge time (`cleanupIdOf`) so a delayed pass can never act on a newer ticket that took the same slot. It deletes only the finished ticket's own view folders; history, reports, metrics, branches, worktrees and transcripts are kept.
+
+### Terminal closure, protocol close1 (`launchclose.ts`, launcher 0.4.0)
+
+```mermaid
+sequenceDiagram
+    participant E as Engine
+    participant I as Launch inbox (C-id.json)
+    participant L as Launcher (VS Code)
+    participant H as Stop-hook evidence (idle.ts)
+    E->>I: request (id, repo, ticket, nonce) after the summary window
+    L->>E: close-spec --request id
+    E->>E: re-check merge, cleanup, worker, ids, worktree, newer sessions, lead, idle proof
+    H-->>E: end of last turn, no running sub-agent, nothing written since
+    E-->>L: exact terminals (single-use)
+    L->>L: prove ownership of each terminal (object identity, or process id + name + session)
+    L->>E: close-check --request id
+    E->>E: re-check everything again, state CLOSING
+    E-->>L: go-ahead (same terminals)
+    L->>L: terminal.dispose(), wait for VS Code to confirm
+    L->>E: close-report closed (or left-open with a reason)
+```
+
+Safeguards: a quiet transcript is **not** proof of idleness (the Stop hook's end-of-turn record for that session is required, with no running sub-agent and no conversation entry written after it); the check is repeated immediately before disposal; requesting a closure (state `CLOSING`) is distinct from confirming it (`CLOSED` is accepted only from `CLOSING`, after VS Code confirms); every unproven case ends as `LEFT_OPEN` / `MANUAL` with the reason; a request is single-use, expires after 10 minutes and a go-ahead after 2 minutes; the launcher disposes only terminals it opened (the lead's and the developer's are never named); a missing, old (0.3.0) or stopped launcher means `MANUAL` with no waiting. The cleanup never holds a slot (slots are released when a worker is INTEGRATED) and never blocks completion. The background watcher counts unfinished terminal work only within a bound (`CLOSE_WATCH_MS`, about 21 minutes after the summary), so retries and expiry never need a permanent process; after the bound the next `esspi` command ends what is left.

@@ -23,6 +23,7 @@ const proposal = (): any => ({
     { key: "ui", title: "UI form", ownership: ["src/ui/**", "tests/ui/**"], dependsOn: ["api"], criteria: ["C3"] },
   ],
   integrationOrder: ["api", "ui"],
+  rationale: "Two workers: the API and the UI own disjoint files; the UI waits for the API, so only the first wave runs alone.",
 });
 const sha256 = (s: string): string => createHash("sha256").update(s).digest("hex");
 const refused = (fn: () => unknown, re: RegExp, code?: string): void => assert.throws(fn, (e: any) => (code ? e.code === code : true) && re.test(String(e.message)), `expected a refusal matching ${re}`);

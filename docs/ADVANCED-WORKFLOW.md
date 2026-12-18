@@ -146,3 +146,20 @@ If a setup proposal is required, approve the ID shown in the report:
 ESSPI prepares one setup PR in an isolated worktree. Review and merge it on your Git host (GitHub or Bitbucket). The coordinator validates readiness and safely removes the temporary setup resources after confirming the merge.
 
 Existing project instructions and checks are reused. Setup asks only for necessary missing information; no roadmap is required. Missing CI is a warning, while a missing verification command requires configuration or a documented exception. Setup can be repeated safely. Team mode requires a ready committed baseline. The native live monitor is configured through setup authorization by default, subject to developer preferences and managed policies. Local settings are not committed in the setup PR.
+
+## Independent teams and Automatic Ticket Delegation side by side (Beta.17)
+
+```mermaid
+flowchart LR
+    subgraph A["Independent teams: YOU split the work"]
+        direction TB
+        a1["/esspi-ai-dev:team 1 task A"] --> a2["Team 1: branch, worktree, plan, approvals"] --> a3["PR A (your merge)"]
+        b1["/esspi-ai-dev:team 2 task B"] --> b2["Team 2: branch, worktree, plan, approvals"] --> b3["PR B (your merge)"]
+    end
+    subgraph B["Automatic Ticket Delegation: ESSPI proposes the split"]
+        direction TB
+        t1["/esspi-ai-dev:ticket file.md"] --> t2["Lead: ONE plan, ONE approval"] --> t3["Workers in parallel (default max 6, up to 8)"] --> t4["Automatic integration, sync, re-verification"] --> t5["ONE PR (your merge)"] --> t6["Summary, READY FOR NEXT TASK, cleanup"]
+    end
+```
+
+Both kinds share the numbered team slots (an independent team's slot is never given to a ticket worker) and nothing else. A finished ticket's cleanup (summary, monitor retirement, worker terminal closing) only ever names that ticket's own lead and workers: an independent team's monitor, terminal, branch, worktree and PR are never touched, and a manually opened terminal is never closed.

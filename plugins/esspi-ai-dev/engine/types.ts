@@ -371,9 +371,48 @@ export interface TicketInfo {
   pending?: boolean;
   /** Child (and the parent, for the split it activated): the ticket-branch commit the children were cut from. Child: the ticket-branch head last merged into it, and the head that was verified. */
   forkSha?: string; syncedHead?: string; verifiedHead?: string;
+  /** Child (Beta.17): how many times ESSPI brought this worker up to date by itself after a hand-off (bounded, so a ticket branch that keeps moving ends in a person's decision, not a loop). */
+  autoSyncs?: number;
+  /** Parent (Beta.17): why automatic integration is waiting on one worker right now (the engine's own refusal, by code). Shown by the monitor and `esspi ticket status`; cleared as soon as nothing is blocked. Not an approval and not a fact the engine relies on. */
+  autoNote?: { team: string; code: string; text: string; at: string };
+  /** Parent (Beta.17): the deterministic cleanup of a COMPLETED ticket (ticketcleanup.ts). Absent until the provider-confirmed merge and every gate are in. History is archived BEFORE any view is retired. */
+  cleanup?: TicketCleanup;
   /** Parent: the lead's own Claude Code session as last observed (its id, and the process that carried it): how a still-running lead is recognised. */
   leadSession?: { sessionId?: string; pid?: number; startTime?: string; at: string };
   // Beta.14 also recorded `messaging`, `policyPaused` and `policy` here (the messaging deny policy). Beta.15 never reads or writes them; they stay in an old state file as history.
+}
+
+/**
+ * Beta.17: the cleanup of one COMPLETED ticket. SUMMARY (the final summary is on screen until `summaryUntil`) -> RETIRING (the views are being removed; a crash here is finished by the next
+ * pass) -> RETIRED. KEPT = archived, but `ticket.retireMonitor` is off, so the final views stay. Everything in it is an identity or a fact; nothing here approves, deletes a branch, a worktree or
+ * a project file. Each worker's terminal is bound to the immutable ids it was launched with (task, launch request, session) - never to a team number or a name.
+ */
+export type CleanupStatus = "SUMMARY" | "RETIRING" | "RETIRED" | "KEPT";
+/** PENDING: a launcher that can close it may (Phase 5); MANUAL: the developer closes it (the installed launcher cannot); KEPT: `closeWorkerTerminals` is off; NOT_OURS: no terminal of ESSPI's launcher is known for it; CLOSED / LEFT_OPEN: the launcher's report. */
+export type CleanupTerminal = "PENDING" | "REQUESTED" | "MANUAL" | "KEPT" | "NOT_OURS" | "CLOSING" | "CLOSED" | "GONE" | "LEFT_OPEN";
+/**
+ * One worker's terminals. `launches` and `worktree` are the immutable identities recorded when the cleanup started; a close request is checked against them (and against the launch records) before
+ * anything is closed. REQUESTED: a close request is waiting for the launcher; CLOSING (Phase 6): the engine re-checked everything immediately before disposal and the launcher was told to dispose the
+ * terminal, but has not yet CONFIRMED that it ended (a request is not a closure); CLOSED / GONE / LEFT_OPEN: the launcher's report (or its absence), with `note` saying what the developer may still do.
+ */
+export interface CleanupWorker {
+  taskId: string; team: string; key: string; worktree: string; launches: Array<{ requestId: string; sessionId: string; generation: number }>; terminal: CleanupTerminal; note?: string;
+  close?: { requestId: string; nonceHash: string; requestedAt: string; expiresAt: string; specAt?: string; checkedAt?: string; reportedAt?: string };
+  /** How many times the session was found busy, and when the next request may be made. */
+  attempts?: number; retryAfter?: string;
+}
+export interface TicketCleanup {
+  v: 1;
+  /** sha-256 over the lead task id, ticket id and the provider's merge time: one id per completed ticket, so a record of an old ticket can never be applied to another. */
+  id: string;
+  ticketId: string; leadTaskId: string;
+  status: CleanupStatus;
+  mergedAt: string; prNumber?: number;
+  startedAt: string; summaryUntil: string; archivedAt: string; retiredAt?: string;
+  /** The task ids whose Live Monitor view was retired (the lead and its workers; never anything else). */
+  retired: string[];
+  workers: CleanupWorker[];
+  note?: string;
 }
 
 /**
@@ -503,8 +542,16 @@ export interface Config {
 }
 
 export interface TicketConfig {
-  /** Implementation workers per ticket (the ticket lead is not counted). Default 3, range 1 to 8. */
+  /** The most implementation workers one ticket may use (the ticket lead is not counted). A CEILING, never a target: the orchestrator sizes each split to the work. Default 6, range 1 to 8. */
   maxTeams: number;
+  /** Beta.17: integrate a verified worker into the ticket branch as soon as it is safe, by the engine, without waking the lead. Default true. */
+  autoIntegrate: boolean;
+  /** Beta.17: after the ticket is COMPLETED (provider-confirmed merge), close the worker terminals ESSPI's launcher opened. Default true. */
+  closeWorkerTerminals: boolean;
+  /** Beta.17: after the ticket is COMPLETED, retire only that ticket's Live Monitor (history is kept). Default true. */
+  retireMonitor: boolean;
+  /** Beta.17: how long the final summary stays on screen before the monitor is retired. Default 15, range 5 to 300. */
+  summarySeconds: number;
 }
 
 export interface ConflictConfig {
@@ -542,7 +589,7 @@ export const DEFAULT_CONFIG: Config = {
   minorChange: { maxFiles: 5, maxLines: 150, totalFiles: 10, totalLines: 300, excludePatterns: [] },
   history: { enabled: true, maxRecords: 6, maxChars: 4000, maxCandidates: 24 },
   conflicts: { detect: true, dispatch: "queue", autoMinor: false, syncOpenPrs: "conflicts", comment: true, headless: { maxBudgetUsd: 2, timeoutMinutes: 20, quietSeconds: 120, allowedTools: ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash"] } },
-  ticket: { maxTeams: 3 },
+  ticket: { maxTeams: 6, autoIntegrate: true, closeWorkerTerminals: true, retireMonitor: true, summarySeconds: 15 },
 };
 
 export const teamKey = (n: string | number): string => String(n).replace(/^team/i, "");

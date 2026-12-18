@@ -26,7 +26,7 @@ test("B. a ticket that needs no split is an ordinary team's work: no delegation,
   try {
     const sc = scene("github"); const { store, f } = sc; const lead = sc.lead;
     setPlatformOverride(sessionIn(f.work, [], { argv: ["claude"] }));                                          // the developer's own session, never restarted with any messaging option
-    writeFileSync(join(lead().runDir, "plan.md"), "# Plan\nThe whole ticket is one slice: add the checkout form under src/checkout/. Acceptance: C1 and C2.\n");
+    writeFileSync(join(lead().runDir, "plan.md"), "# Plan\nThe whole ticket is one slice: add the checkout form under src/checkout/. Acceptance: C1 and C2.\nSingle worker: one cohesive form under src/checkout whose fields, validation and submit share state, so the areas are not independent.\n");
     planSubmit(store, "T1", join(lead().runDir, "plan.md"), ["src/**", "tests/**"]);                          // no delegation.json: an ordinary Beta.13 plan
     assert.equal(lead().ticket!.proposalHash, undefined); humanApprove(sc, "T1", "plan"); assert.equal(lead().state, "DEVELOPING");
     refused(() => activateTicket(store, "T1"), "NO_PROPOSAL");
@@ -110,6 +110,7 @@ test("the real `esspi` command line, run as separate processes against the same 
   try {
     const sc = scene("github", { proposal: TWO }); startWork(sc); startSessions(sc); const lead = sc.lead; const api = sc.child("api"), ui = sc.child("ui");
     const run = async (cwd: string, ...args: string[]): Promise<string> => { const r = await esspiCliAs(cwd, cwd, args); assert.equal(r.code, 0, `esspi ${args.join(" ")}: ${r.err}${r.out}`); return r.out; };
+    mkdirSync(sc.store.ctx.stateDir, { recursive: true }); writeFileSync(sc.store.configFile, JSON.stringify({ ticket: { autoIntegrate: false } }));      // Beta.17 integrates by itself by default; this scenario is the manual flow, which stays available when it is switched off
     assert.match(await run(lead().worktree, "ticket", "status", "T1"), /Ticket ABC-123[\s\S]*api[\s\S]*ui/);
     const gone = await esspiCliAs(api.worktree, api.worktree, ["mail", "send", `team${ui.team}`, "--kind", "contract", "--body", "x"]);
     assert.notEqual(gone.code, 0, "there is no mailbox command any more"); assert.match(gone.err + gone.out, /mailbox was removed[\s\S]*SendMessage/);

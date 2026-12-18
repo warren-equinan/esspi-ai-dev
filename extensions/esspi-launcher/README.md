@@ -1,6 +1,6 @@
 # ESSPI Launcher (VS Code)
 
-A deliberately small extension (one file, no dependencies, no network) that opens the interactive Claude Code terminals of an ESSPI collaborative ticket's workers. **It decides nothing.** Authorization, validation and orchestration are done by the ESSPI engine (`esspi ticket ...`).
+A deliberately small extension (one file, no dependencies, no network) that opens the interactive Claude Code terminals of an ESSPI collaborative ticket's workers and, **since 0.4.0**, closes exactly those terminals again once the ticket is finished. **It decides nothing.** Authorization, validation and orchestration are done by the ESSPI engine (`esspi ticket ...`).
 
 Since ESSPI Beta.15 the extension is **installed for you by `/esspi-ai-dev:setup`**: the plugin carries the verified package (`launcher/` inside the plugin folder), setup shows the version and checksum in its proposal, and installs it after you approve that proposal. Decline with `--without-launcher`. You never need to download or locate the `.vsix`; the manual commands below are the fallback.
 
@@ -18,17 +18,28 @@ The extension is optional. Independent teams (`/esspi-ai-dev:team`) never need i
 
 The session starts in its own worktree, in **your** permission mode (no permission flag and no `--plugin-dir` is ever passed), with the installed ESSPI plugin. Claude Code's own repository trust applies exactly as if you had started the session by hand; the launcher never edits any Claude file or setting. A worker's brief reaches its session through ESSPI's `SessionStart` hook. Workers and the lead talk through Claude Code's own `SendMessage` / `ListAgents`; this extension has no part in that.
 
+## Closing finished workers' terminals (0.4.0, protocol `close1`)
+
+When a ticket's pull request is **merged** (confirmed by the provider), every worker is integrated and the short final summary has been shown, the engine may ask this extension to close the worker terminals it opened. The extension:
+
+1. Runs the fixed command `esspi ticket close-spec --request <id>`; the engine re-checks the ticket, the worker, its immutable task / launch / session ids and its worktree, that no newer session exists, that it is not the lead's session, and that the worker **provably finished its last turn** (a quiet conversation file alone is never proof). It answers with the exact terminals that may be closed.
+2. Proves **on its own side** that each terminal is the one it opened for exactly that launch (the VS Code terminal object; after a restart, the recorded process id, name and session). One unproven terminal means none is touched.
+3. Runs `esspi ticket close-check --request <id>`: **immediately before disposal** the engine repeats every check, so a session that became active in the meantime is never closed. Only its go-ahead (the same terminals) lets the extension continue.
+4. Closes with VS Code's own `terminal.dispose()` (no process is killed, no key is sent), then **waits for VS Code to confirm** that the terminal ended, and only then runs `esspi ticket close-report --request <id> --result closed`. A dispose that is not confirmed is reported as *left open*.
+
+The lead's terminal, terminals you opened yourself, independent teams' terminals and anything this extension cannot prove stay open, and the reason is recorded (`esspi ticket cleanup`). Worktrees, branches, transcripts, reports and history are never touched. Switch it off with the setting `esspi.autoClose`; an older launcher (0.3.0) or a stopped one simply leaves the terminals for you to close, and nothing waits for it.
+
 **Removed in 0.3.0:** the command *ESSPI: Restart ticket lead* and the messaging deny policy. The lead is your own Claude Code session.
 
 ## What it never does
 
 - Run a command, path or text taken from a request file (only the request id and the repository folder are read, and both are validated).
-- Send keystrokes or text to a terminal (`sendText` is never called).
+- Send keystrokes or text to a terminal (`sendText` is never called), kill a process, or close a terminal it did not open for that exact launch.
 - Start a second session (the engine refuses; a request can be used once, also across restarts of the extension).
 - Do anything in an untrusted workspace (`capabilities.untrustedWorkspaces.supported = false`).
 - Contact the network, run a shell string, or read a settings or permission file.
 
-Turn automatic launching off with the setting `esspi.autoLaunch`.
+Turn automatic launching off with the setting `esspi.autoLaunch`, and automatic closing off with `esspi.autoClose`.
 
 ## Requirements
 
@@ -99,6 +110,7 @@ Run each printed command in a terminal of your own (one terminal per worker, sta
 | No terminal opens when a ticket is activated | The request belongs to a repository folder that is **not open in this window**; or the engine refused (`esspi ticket status T1` names the reason, e.g. `LAUNCH_PENDING` for a terminal opened a moment ago, or a live session already running); use the manual fallback above |
 | A second click does nothing | Intended: the engine refuses a second session for the same worker (duplicate-launch prevention) |
 | The terminal opens but `claude` asks to trust the folder | Claude Code's own repository-trust dialog; answer it yourself. The extension never edits Claude's files or settings |
+| A finished ticket's worker terminals stay open | By design when the launcher is older than 0.4.0 or not running, `esspi.autoClose` is off, the worker could not be proven idle, or the terminal was not opened by this launcher: `esspi ticket cleanup` lists each terminal with its reason. Close it yourself; its work is integrated and kept |
 | After an update the old behaviour remains | Same version number? Reinstall with `--force`, then *Developer: Reload Window* |
 | "launcher.json does not name an 'esspi' command" or the engine cannot be started | The extension runs the absolute `esspi` path that the engine records in `launcher.json` (in ESSPI's state folder, written with the first launch request, owner-only). After moving or reinstalling the plugin, the next `esspi ticket activate` rewrites it; until then use the manual fallback |
 

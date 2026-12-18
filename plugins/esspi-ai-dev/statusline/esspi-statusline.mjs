@@ -68,6 +68,7 @@ function stageTime(st, now) {
  * @returns string[]
  */
 export function layout(view, opts) {
+  if (view.ready) return readyLayout(view.ready, opts);
   const { stages: sf0, activity: act0, tokens, input } = view;
   // Everything read from a file is cleaned again here: the renderer is the last thing before the terminal, so it does not trust the files.
   const sf = { ...sf0, stages: sf0.stages.map((s) => ({ ...s, label: clean(s.label, 40), detail: s.detail === undefined ? undefined : clean(s.detail, 30) })),
@@ -82,7 +83,7 @@ export function layout(view, opts) {
   const wide = inner >= 64;
 
   // --- pieces
-  const live = over ? (sf.final.ok ? `${P.green}✓ COMPLETED${P.r}` : `${P.red}✗ ${sf.state === "CANCELLED" ? "CANCELLED" : "FAILED"}${P.r}`) : `${P.green}● LIVE${P.r}`;
+  const live = over ? (sf.final.ok ? `${P.green}✓ ${sf.state === "INTEGRATED" ? "INTEGRATED" : "COMPLETED"}${P.r}` : `${P.red}✗ ${sf.state === "CANCELLED" ? "CANCELLED" : "FAILED"}${P.r}`) : `${P.green}● LIVE${P.r}`;
   const liveW = vlen(live);
   // Collaborative ticket (Beta.14): an additive block read from ticket.json. Without it (every independent team) nothing below changes.
   const tk = view.ticket && view.ticket.v === 1 && Array.isArray(view.ticket.workers) ? view.ticket : null;
@@ -140,7 +141,7 @@ export function layout(view, opts) {
 
   // --- ticket pieces (counts and states only; message text never reaches this file)
   const num = (x) => (Number.isFinite(x) ? Math.max(0, Math.floor(x)) : 0);
-  const STATUS = { waiting: "waiting for dependencies", "worktree-pending": "setting up", ready: "ready", running: "running", interrupted: "INTERRUPTED", "session-unknown": "session unknown", "launch-requested": "launching", "launch-failed": "launch failed", "not-launched": "no session yet", paused: "paused", "handed-off": "handed off", integrated: "integrated", ended: "ended" };
+  const STATUS = { waiting: "waiting for dependencies", "worktree-pending": "setting up", ready: "ready", running: "running", interrupted: "INTERRUPTED", "session-unknown": "session unknown", "launch-requested": "launching", "launch-failed": "launch failed", "not-launched": "no session yet", paused: "paused", "handed-off": "handed off", integrated: "integrated", ended: "ended", reverify: "re-verify after sync" };
   const wIcon = (w) => (w.status === "integrated" ? `${P.green}✓${P.r}` : w.status === "handed-off" ? `${P.yellow}✓${P.r}` : w.status === "running" ? `${P.blue}${SPIN[Math.floor(now / 2000) % 4]}${P.r}` : w.status === "interrupted" || w.status === "launch-failed" ? `${P.red}!${P.r}` : w.status === "waiting" || w.status === "ended" ? `${P.grey}○${P.r}` : `${P.yellow}●${P.r}`);
   const ticketSummary = () => {
     if (!tk) return "";
@@ -171,6 +172,7 @@ export function layout(view, opts) {
   const activityLine = () => {
     if (over) return `${sf.final.ok ? P.green : P.red}${fit(sf.final.text, inner)}${P.r}`;
     if (pending) return approvalLine();
+    if (sf.next) return `${P.yellow}${fit(`Next: ${sf.next}`, inner)}${P.r}`;                    // Beta.17: a worker ESSPI brought up to date must verify again; this is the exact next step
     const stale = activity?.at && now - Date.parse(activity.at) > 10 * 60_000;
     const text = activity?.text && !stale ? activity.text : "Idle";
     return `${P.blue}${fit(`Activity: ${text}`, inner)}${P.r}`;
@@ -201,7 +203,7 @@ export function layout(view, opts) {
 
   // --- compact views
   const current = sf.stages.find((s) => ["running", "awaiting", "interrupted", "failed"].includes(s.status)) ?? sf.stages.find((s) => s.status === "pending") ?? sf.stages[sf.stages.length - 1];
-  const SHORT = { setup: "Setup", scout: "Scout", plan: "Plan", planApproval: "Approve", dev: "Dev", verify: "Verify", advanced: "Review", preview: "Preview", prApproval: "PR-OK", blueprint: "Complete", prCreate: "PR", merge: "Merge", complete: "Done" };
+  const SHORT = { setup: "Setup", scout: "Scout", plan: "Plan", planApproval: "Approve", dev: "Dev", verify: "Verify", advanced: "Review", preview: "Preview", prApproval: "PR-OK", blueprint: "Complete", prCreate: "PR", merge: "Merge", complete: "Done", wDelegation: "Delegated", handoff: "Handoff", integration: "Integrate", delegate: "Delegate", parallel: "Parallel", integrate: "Integrate" };
   const ribbon = () => {
     const parts = sf.stages.map((s) => {
       const t = s.timed && s.status === "running" ? ` ${fmtDur(stageTime(s, now))}` : "";
@@ -284,6 +286,24 @@ export function layout(view, opts) {
   return compact(Math.min(rows, 3));
 }
 
+/**
+ * READY FOR NEXT TASK (Beta.17): what a ticket lead's session shows once its ticket's monitor was retired (or its final summary window has passed). Nothing is running and nothing is waiting:
+ * the next ticket's monitor appears here by itself as soon as that ticket begins.
+ */
+function readyLayout(r, opts) {
+  const P = palette(opts.color !== false);
+  const width = Math.max(20, Math.min(opts.width || 100, 200));
+  const inner = Math.max(16, Math.min(width - 4, 100));
+  const rows = Math.max(1, Math.floor(((opts.height || 40) - 8) / 2) - 1);
+  const head = `ESSPI AI-DEV | TICKET ${clean(r.team, 8)}`;
+  const state = `${P.green}● READY FOR NEXT TASK${P.r}`;
+  if (opts.mode === "compact" || rows < 3) return [`${P.b}${P.lav}${fit(`ESSPI ${clean(r.team, 8)} ● READY FOR NEXT TASK`, inner)}${P.r}`];
+  const lines = [`${P.b}${P.lav}${fit(head, Math.max(4, inner - 24))}${P.r}  ${state}`];
+  if (r.title) lines.push(`${P.grey}${fit(`Previous task completed: ${clean(r.title, 100)}`, inner)}${P.r}`);
+  if (rows >= 3 && r.title) lines.push(`${P.grey}${fit("History, reports and metrics are kept. Start the next ticket here; its monitor appears by itself.", inner)}${P.r}`);
+  return lines.slice(0, Math.max(1, rows));
+}
+
 // ---- lookup (files only) -------------------------------------------------------------------------------------------------------------------------------
 function findView(cwd, home) {
   const idx = readJson(join(home, "monitor-index.json"), null);
@@ -294,18 +314,40 @@ function findView(cwd, home) {
     let w = wt; try { w = realpathSync(wt); } catch { /* the worktree may be gone */ }
     if ((real === w || real.startsWith(w.endsWith(sep) ? w : w + sep)) && (!best || w.length > best.w.length)) best = { w, v };
   }
-  return best ? best.v : null;
+  return best ? { ...best.v, worktree: best.w } : null;
 }
 
-export function readView(input, env = process.env) {
+/** The lead session's NEXT ticket: the newest entry of the same repository state and the same lead slot that began after the previous ticket ended (Beta.17). Index and view files only. */
+function successorOf(hit, home, after) {
+  const idx = readJson(join(home, "monitor-index.json"), null); if (!idx) return null;
+  let best = null;
+  for (const v of Object.values(idx)) {
+    if (!v || v.ready || v.stateDir !== hit.stateDir || !v.team || v.team !== hit.team || v.taskId === hit.taskId) continue;
+    if (!(Date.parse(v.at) > after)) continue;
+    if (!best || Date.parse(v.at) > Date.parse(best.at)) best = v;
+  }
+  return best;
+}
+
+export function readView(input, env = process.env, now = Date.now()) {
   const home = stateHome(env);
   const cwd = input?.workspace?.current_dir ?? input?.cwd;
   if (!cwd) return null;
-  const hit = findView(cwd, home);
+  let hit = findView(cwd, home);
   if (!hit) return null;
-  const dir = join(hit.stateDir, "monitor", hit.taskId);
-  const stages = readJson(join(dir, "stages.json"), null);
-  if (!stages || !Array.isArray(stages.stages)) return null;
+  let stages = null; let dir;
+  const load = (h) => { dir = join(h.stateDir, "monitor", h.taskId); const st = readJson(join(dir, "stages.json"), null); return st && Array.isArray(st.stages) ? st : null; };
+  // A retired view, or a final summary whose window has passed: this session is READY FOR NEXT TASK - unless its next ticket has already begun, whose monitor is then shown.
+  const lapsed = (st) => !!(st?.final?.until && now >= Date.parse(st.final.until));
+  if (hit.ready) stages = null; else stages = load(hit);
+  if (hit.ready || lapsed(stages)) {
+    if (!/^T\d+$/.test(String(hit.team ?? stages?.team ?? ""))) return null;                  // only a ticket lead's session has a "next task"; a retired worker's session shows nothing (and is never pointed at a later task of the same team number)
+    const after = hit.ready ? Date.parse(hit.ready.endedAt) : Date.parse(stages.endedAt ?? stages.createdAt);
+    const next = hit.team ? successorOf(hit, home, after) : null;
+    if (next) { const st = load(next); if (st) { hit = next; stages = st; } else return { ready: { team: clean(hit.team ?? "", 8), title: clean(hit.ready?.title ?? stages?.title ?? "", 120) }, input, home }; }
+    else return { ready: { team: clean(hit.team ?? stages?.team ?? "", 8), title: clean(hit.ready?.title ?? stages?.title ?? "", 120) }, input, home };
+  }
+  if (!stages) return null;
   return { stages, activity: readJson(join(dir, "activity.json"), null), tokens: readJson(join(dir, "tokens.json"), null), ticket: readJson(join(dir, "ticket.json"), null), input, home };
 }
 
@@ -322,7 +364,7 @@ export function render(raw, env = process.env, now = Date.now()) {
   let block = "";
   try {
     if (install?.enabled !== false) {
-      const view = readView(input, env);
+      const view = readView(input, env, now);
       if (view) {
         const mode = install?.mode === "compact" ? "compact" : "detailed";
         const width = Number(env.COLUMNS) || 100, height = Number(env.LINES) || 40;

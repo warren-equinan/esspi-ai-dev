@@ -43,11 +43,11 @@ export function need(verb: string, args: string[]): { need: Need; target?: strin
   if (verb === "ticket") {
     const sub = words[0] ?? "status";
     switch (sub) {
-      case "status": return { need: "none" };
+      case "status": case "capacity": case "cleanup": return { need: "none" };                           // capacity is a read-only count of free worker slots
       case "start": return { need: "developer" };
       case "migrate-beta15": return { need: "developer" };                               // moving a Beta.14 ticket to Beta.15 is the developer's decision: never a task-bound session
       case "messaging-record": return { need: "developer" };                             // "I saw a message arrive" is the developer's own observation: a session cannot make it for them
-      case "launch-spec": case "launch-report": return { need: "launcher" };
+      case "launch-spec": case "launch-report": case "close-spec": case "close-check": case "close-report": return { need: "launcher" };
       case "activate": case "integrate": case "launch": case "resume": return { need: "lead-or-developer", target: words[1] };
       case "handoff": case "sync-child": return { need: "worker-self", target: words[1] };
       default: return { need: "none" };

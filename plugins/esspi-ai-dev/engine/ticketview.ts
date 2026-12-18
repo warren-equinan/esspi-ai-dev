@@ -8,7 +8,7 @@ import { hasTicketSchema, type EndClass, type State, type Task } from "./types.t
 
 export interface WorkerRow {
   team: string; key: string; title: string; stage: string;
-  /** waiting (for dependencies) | worktree-pending | ready | running | interrupted | session-unknown | launch-requested | launch-failed | not-launched | paused | handed-off | integrated | ended */
+  /** waiting (for dependencies) | worktree-pending | ready | running | interrupted | session-unknown | launch-requested | launch-failed | not-launched | paused | handed-off | integrated | ended | reverify (ESSPI brought it up to date; it verifies again) */
   status: string; session: EndClass | "none";
   deps: Array<{ key: string; state: string }>; integrated: boolean; note?: string;
 }
@@ -21,6 +21,8 @@ export interface TicketView {
 // eslint-disable-next-line no-control-regex
 const cl = (t: unknown, max: number): string => String(t ?? "").replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩﻿]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 const TERMINAL = ["COMPLETED", "CANCELLED", "FAILED"];
+/** A worker that was handed off, that ESSPI then brought up to date with the ticket branch (Beta.17), and that has to verify again before it can hand off (shown by the monitor, with the next step). */
+export const needsReverify = (c: Task): boolean => c.state === "VERIFYING" && (c.history ?? []).some((e) => e.state === "DONE_CHILD" || e.state === "INTEGRATED") && (c.ticket?.autoSyncs ?? 0) > 0 && !c.ticket?.verifiedHead;
 
 export function buildTicketView(_store: Store, s: State, task: Task): TicketView | null {
   const tk = task.ticket; if (!tk || !hasTicketSchema(s)) return null;
@@ -39,6 +41,7 @@ export function buildTicketView(_store: Store, s: State, task: Task): TicketView
     else if (TERMINAL.includes(t.state)) status = "ended";
     else if (t.ticket?.pending) status = "worktree-pending";
     else if (t.state === "INITIALIZING") status = waiting ? "waiting" : "ready";
+    else if (needsReverify(t) && (live === "running" || live === undefined)) status = "reverify";
     else if (live === "running") status = "running";
     else if (live === "recoverable" || live === "unexpected") status = "interrupted";
     else if (live === "unknown") status = "session-unknown";

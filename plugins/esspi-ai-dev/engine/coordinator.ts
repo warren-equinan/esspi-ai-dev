@@ -1,5 +1,6 @@
 // The Main Coordinator: deterministic operations on teams and tasks. No model calls anywhere in here.
-import { validateProposal } from "./delegation.ts";
+import { LIMITS, validateProposal } from "./delegation.ts";
+import { capacityOf } from "./ticketcapacity.ts";
 import { delegationBlock, stripDelegationBlock, verifyDelegation } from "./delegate.ts";
 import { ticketCeiling } from "./ticketconfig.ts";
 import { isChild, isParent, refuseChild } from "./role.ts";
@@ -317,14 +318,28 @@ function archive(store: Store, task: Task, name: string, content: string): strin
   return file;
 }
 
-function ticketSplitBlock(store: Store, task: Task, files: string[]): string {
+/** A ticket plan with no split must say, in its own text, why one worker is enough (Beta.17): "Single worker: <reason>". The orchestrator weighs parallel work first; this keeps that decision visible to the person approving. */
+export const SINGLE_WORKER_LINE = /^[ \t]*(?:[-*][ \t]+)?\**Single worker\**:\**[ \t]*\S[^\n]{14,}$/im;
+
+function ticketSplitBlock(store: Store, s: State, task: Task, files: string[], submitted: string): string {
   const file = join(task.runDir, "delegation.json");
-  if (!existsSync(file)) return "";                                                                    // the lead is not proposing a split: an ordinary plan, and nothing can be delegated from it
+  if (!existsSync(file)) {
+    // No split: an ordinary plan, and nothing can be delegated from it. The reason a split was not chosen is part of what the person approves.
+    if (!SINGLE_WORKER_LINE.test(submitted)) throw new EsspiError("SINGLE_WORKER_UNEXPLAINED", `The plan was NOT submitted: this ticket plan names no split (no delegation.json), so it must say why ONE worker is enough. Add a line "Single worker: <the reason, for example 'one cohesive change in src/billing; the areas are not independent'>" to the plan. Parallel workers are the default when independent areas exist: run 'esspi ticket capacity ${task.team}' and consider whether the work divides.`);
+    return "";
+  }
   let raw: unknown; try { raw = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw new EsspiError("BAD_PROPOSAL", `${file} is not valid JSON, so the plan was NOT submitted: ${(e as Error).message}`); }
-  const v = validateProposal(raw, { maxTeams: ticketCeiling(store.config().ticket, task), planFiles: files });
+  const ceiling = ticketCeiling(store.config().ticket, task);
+  const v = validateProposal(raw, { maxTeams: ceiling, planFiles: files });
   if (!v.ok) throw new EsspiError("DELEGATION_INVALID", `delegation.json is not valid, so the plan was NOT submitted:\n- ${v.errors.join("\n- ")}`);
   if (v.proposal.ticketId !== task.ticket!.ticketId) throw new EsspiError("DELEGATION_INVALID", `delegation.json is for ticket ${v.proposal.ticketId}, but this lead's ticket is ${task.ticket!.ticketId}. The plan was NOT submitted.`);
-  return delegationBlock(v.proposal, v.hash);
+  if ((v.proposal.rationale ?? "").trim().length < LIMITS.rationaleMin) throw new EsspiError("RATIONALE_MISSING", `The plan was NOT submitted: delegation.json needs a "rationale" (at least ${LIMITS.rationaleMin} characters) saying why ${v.proposal.children.length} workers: the independent areas, their dependencies and file ownership, and why not fewer or more. The person approves that reasoning together with the split.`);
+  // Slots are checked BEFORE the person is asked to approve, so they never approve a split that cannot start. The check is repeated, atomically, at activation: slots can still be taken in between, in which case the approved split waits and is never altered.
+  if (!(task.ticket!.children ?? []).length) {
+    const cap = capacityOf(s, store.config(), task); const room = Math.min(cap.freeCount, cap.headroom ?? Infinity);
+    if (v.proposal.children.length > room) throw new EsspiError("NO_FREE_SLOTS", `The plan was NOT submitted: it names ${v.proposal.children.length} workers, and only ${room} numbered team slot${room === 1 ? " is" : "s are"} free now${cap.limitedBy === "maxActiveTeams" ? " under the repository ceiling" : ""} (independent teams and other tickets keep theirs). Revise delegation.json to at most ${room} worker${room === 1 ? "" : "s"} (one worker is no split: say "Single worker: <reason>" in the plan instead), or free slots first. See: esspi ticket capacity ${task.team}`);
+  }
+  return delegationBlock(v.proposal, v.hash, ceiling);
 }
 
 // ---- planning gate ------------------------------------------------------------------------------------
@@ -355,7 +370,7 @@ export function planSubmit(store: Store, teamArg: string, file: string, files: s
     // Dependencies (Beta.13): ESSPI describes what an install would be (or that it installs nothing); a project with no manifest and no other stack gets no block, so such plans are unchanged.
     const deps = planDeps(task, opts.depsScripts);
     // A ticket lead's plan also carries the split it proposes, written by the engine from delegation.json (so the person approves exactly that file's content).
-    const split = isParent(task) ? ticketSplitBlock(store, task, files) : "";
+    const split = isParent(task) ? ticketSplitBlock(store, s, task, files, submitted) : "";
     const stripped = stripRegistrationBlock(stripDelegationBlock(submitted).replace(new RegExp(`${PREVIEW_BEGIN}[\\s\\S]*?${PREVIEW_END}\\s*`, "g"), "").replace(new RegExp(`${DEPS_BEGIN}[\\s\\S]*?${DEPS_END}\\s*`, "g"), "").trimEnd());
     const text = `${stripped}\n\n${registrationBlock(proposed.reg, task.targetRef)}\n\n${previewBlock(preview, store.config().autoPreview, store.config().previewRetries)}\n${deps ? `\n${depsBlock(deps)}\n` : ""}${split ? `\n${split}\n` : ""}`;
     if (isInside(realish(file), task.runDir)) atomicWrite(realish(file), text);                 // the developer reads this file: show the block there too

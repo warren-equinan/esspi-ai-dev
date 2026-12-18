@@ -57,9 +57,14 @@ export const activeDevTeams = (s: State): number => Object.values(s.tasks).filte
 export function pickChildSlots(s: State, count: number, ceiling?: number): string[] | null {
   if (!Number.isInteger(count) || count < 1) return null;
   if (ceiling !== undefined && activeDevTeams(s) + count > ceiling) return null;
-  const out: string[] = [];
-  for (let n = 1; out.length < count && n <= 64; n++) if (!occupies(s, String(n))) out.push(String(n));
+  const out = freeSlotList(s, count);
   return out.length === count ? out : null;
+}
+/** The lowest numbered slots nothing occupies (at most `limit`, default all 64). Read-only: this is what `esspi ticket capacity` reports and what activation takes from. */
+export function freeSlotList(s: State, limit = 64): string[] {
+  const out: string[] = [];
+  for (let n = 1; out.length < limit && n <= 64; n++) if (!occupies(s, String(n))) out.push(String(n));
+  return out;
 }
 /** Bind a free slot to a child task, inside the caller's state write. Throws SLOT_OCCUPIED rather than ever displacing anything. */
 export function claimChildSlot(s: State, team: string, taskId: string): void {
@@ -80,10 +85,25 @@ export const stripDelegationBlock = (t: string): string => t.replace(new RegExp(
  * What the person reads and approves: every worker, what it may change, what it may only read, what it waits for, and the exact hash of the proposal. The ENGINE writes this
  * block at plan-submit from delegation.json; the planning agent never has to (and cannot) state a hash, and the approved text always names the file's current content.
  */
-export function delegationBlock(p: Proposal, hash: string): string {
-  const lines = [DELEG_BEGIN, "## Delegation (computed by ESSPI from delegation.json)", `Ticket ${p.ticketId}: ${p.children.length} worker(s), integrated in this order: ${p.integrationOrder.join(" -> ")}.`];
-  if (p.contracts?.length) lines.push(`Read-only for every worker (contract files): ${p.contracts.join(", ")}`);
-  for (const c of p.children) lines.push(`- [${c.key}] ${c.title}: may change ${c.ownership.join(", ")}${c.readOnly?.length ? `; read-only ${c.readOnly.join(", ")}` : ""}${c.dependsOn?.length ? `; starts after ${c.dependsOn.join(", ")}` : ""}; criteria ${c.criteria.join(", ")}`);
+/** Waves of workers that can run at the same time: wave 1 has no dependency, wave n waits for something in an earlier wave. Pure; the proposal is already known to be acyclic. */
+export function waves(p: Proposal): string[][] {
+  const level = new Map<string, number>(); const byKey = new Map(p.children.map((c) => [c.key, c]));
+  const lv = (k: string, seen: string[] = []): number => {
+    if (level.has(k)) return level.get(k)!; if (seen.includes(k)) return 1;
+    const l = 1 + Math.max(0, ...(byKey.get(k)?.dependsOn ?? []).map((d) => lv(d, [...seen, k]))); level.set(k, l); return l;
+  };
+  const out: string[][] = [];
+  for (const c of p.children) { const l = lv(c.key); (out[l - 1] ??= []).push(c.key); }
+  return out.map((w) => w ?? []);
+}
+export function delegationBlock(p: Proposal, hash: string, ceiling?: number): string {
+  const w = waves(p);
+  const lines = [DELEG_BEGIN, "## Delegation (computed by ESSPI from delegation.json)",
+    `Recommended workers: ${p.children.length}${ceiling !== undefined ? ` (ceiling ${ceiling}: a ceiling, not a target)` : ""}. Ticket ${p.ticketId}, integrated in this order: ${p.integrationOrder.join(" -> ")}.`];
+  if (p.rationale?.trim()) lines.push(`Why this many: ${p.rationale.trim().replace(/\s*\n\s*/g, " ")}`);
+  lines.push(`Parallel work: ${w.map((ks, i) => i === 0 ? `${ks.join(", ")} start together` : `${ks.join(", ")} start after their dependencies are integrated`).join("; then ")}.`);
+  if (p.contracts?.length) lines.push(`Shared interfaces (read-only for every worker; the lead owns them): ${p.contracts.join(", ")}`);
+  for (const c of p.children) lines.push(`- [${c.key}] ${c.title}${c.summary ? ` — ${c.summary.trim().replace(/\s*\n\s*/g, " ")}` : ""}: may change ${c.ownership.join(", ")}${c.readOnly?.length ? `; read-only ${c.readOnly.join(", ")}` : ""}${c.dependsOn?.length ? `; depends on ${c.dependsOn.join(", ")} (starts after it is integrated)` : "; no dependencies"}; criteria ${c.criteria.join(", ")}`);
   lines.push("Workers never run Blueprint's /complete, never touch the build plan or the specification, and never open a pull request: the ticket lead does that once.", proposalLine(hash), DELEG_END);
   return lines.join("\n");
 }

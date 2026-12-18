@@ -152,7 +152,7 @@ test("0.3.0 has no ticket-lead restart: a lead spec is refused outright (the lea
   assert.match(String(EXT.specProblem(iso({ role: "lead", name: "ESSPI ABC-123 lead T1" }), ID, "/repo", id)), /no longer exist/);
   assert.match(String(EXT.specProblem(good({ role: "lead" }), ID, "/repo", id)), /no longer exist/);
   const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "..", "extensions", "esspi-launcher", "package.json"), "utf8"));
-  assert.equal(pkg.version, "0.3.0");
+  assert.equal(pkg.version, "0.4.0");
   assert.ok(!(pkg.contributes.commands as Array<{ command: string }>).some((c) => /restartLead/.test(c.command)));
   const src = readFileSync(join(import.meta.dirname, "..", "extensions", "esspi-launcher", "extension.js"), "utf8");
   const code = src.split("\n").filter((l) => !l.trimStart().startsWith("//")).join("\n");

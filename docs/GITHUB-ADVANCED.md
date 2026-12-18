@@ -9,7 +9,7 @@
 - **Reads** (through `gh`): your login (`gh auth status --hostname <host>`), the repository and your permission (`gh repo view --json nameWithOwner,defaultBranchRef,viewerPermission`), pull requests and their status checks (`gh pr view`, `gh pr list --head <branch>`), PR comments (only to avoid posting the same comment twice).
 - **Writes**, only after **PR Creation Approval** and only through `esspi publish`: pushes the task branch with **your own Git credentials**, runs `gh pr create` **once** for it, and may post **one** conflict-update comment (`gh pr comment`).
 - **Never:** merges, closes, edits, reviews or marks a pull request ready; force-pushes; pushes to a protected branch; deletes repositories or runs releases and workflows. ESSPI's agent shell guard also refuses these `gh` and `git` commands for agent sessions. **A human merges on GitHub.**
-- Collaborative ticket mode (Beta.14) changes none of this: the ticket produces **one** branch and **one** pull request for the whole ticket; workers' branches are never published.
+- Collaborative ticket mode (Beta.14) changes none of this: the ticket produces **one** branch and **one** pull request for the whole ticket; workers' branches are never published. Since Beta.17 the merge you perform on GitHub (confirmed through `gh`) is also what starts the ticket's final summary, monitor retirement and worker-terminal closing; ESSPI never merges, deletes a branch or force-pushes for it.
 
 ## CI status, branch protection and organizations
 

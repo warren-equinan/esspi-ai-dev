@@ -14,7 +14,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { releaseSlot } from "./approval.ts";
 import { assertTicketOperable, beta14TicketProblem, upgradeForTickets } from "./compat.ts";
-import { enforceSpecContract, startLeadTask } from "./coordinator.ts";
+import { enforceSpecContract, reusableVerification, startLeadTask } from "./coordinator.ts";
 import { validateProposal } from "./delegation.ts";
 import { claimChildSlot, issueIn, pickChildSlots, verifyDelegation, type ChildSpec } from "./delegate.ts";
 import { atomicWrite, ensureDir, withLock } from "./fsx.ts";
@@ -30,8 +30,9 @@ import { excludeLocally } from "./git.ts";
 import { checkWorkerScope } from "./workerscope.ts";
 import { refreshLiveness, requestReadyLaunches, type LaunchOutcome } from "./launch.ts";
 import { legacyNotice } from "./legacy.ts";
-import { nativeLine, nativeReport, ticketTag, workerSessionName } from "./native.ts";
+import { leadSessionName, nativeLine, nativeReport, ticketTag, workerSessionName } from "./native.ts";
 import { ticketCeiling } from "./ticketconfig.ts";
+import { capacityOf, clearSlotWait, readSlotWait, writeSlotWait, type CapacityReport } from "./ticketcapacity.ts";
 import { transition } from "./workflow.ts";
 import { lockedAreas, parentLockViolations } from "./parentlock.ts";
 import { hasTicketSchema, teamKey, type State, type Task } from "./types.ts";
@@ -41,7 +42,7 @@ import { isChild, isParent } from "./role.ts";
 const TICKET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_TICKET_BYTES = 1_000_000, MAX_PROPOSAL_BYTES = 256_000;
 const ENDED = ["COMPLETED", "CANCELLED", "FAILED", "INTEGRATED"];
-const PLUGIN_VERSION = "0.1.0-beta.16";
+const PLUGIN_VERSION = "0.1.0-beta.17";
 const ticketLock = (store: Store, parentId: string): string => store.lockPath(`ticket-${parentId}`);
 
 const parentOf = (s: State, child: Task): Task => {
@@ -122,8 +123,8 @@ export function activateTicket(store: Store, leadArg: string): ActivateResult {
   readProposal(first);                                                              // no split means nothing to activate (NO_PROPOSAL)
   return withLock(ticketLock(store, first.id), () => {
     const raw = readProposal(first);
-    let reissued = false; let proposalHash = "";
-    store.mutate((s) => {
+    let reissued = false; let proposalHash = ""; let short = null as { needed: number; free: number } | null;
+    try { store.mutate((s) => {
       if (!hasTicketSchema(s)) throw new EsspiError("SCHEMA_NOT_ACTIVE", "Ticket mode is not active for this repository (start the ticket with 'esspi ticket start').");
       const parent = s.tasks[first.id]!;
       if (parent.state !== "DEVELOPING") throw new EsspiError("NOT_APPROVED", `The ticket lead is ${parent.state}. Workers start only after the person approved the lead's plan (state DEVELOPING).`);
@@ -139,7 +140,11 @@ export function activateTicket(store: Store, leadArg: string): ActivateResult {
       const specs: ChildSpec[] = []; const at = now();
       if (!existing.length) {
         const slots = pickChildSlots(s, v.proposal.children.length, store.config().maxActiveTeams);
-        if (!slots) throw new EsspiError("NO_FREE_SLOTS", `The split needs ${v.proposal.children.length} free numbered team slots, and fewer are free (independent teams keep theirs; the repository ceiling is ${store.config().maxActiveTeams ?? "not set"}). Free a slot or reduce the split.`);
+        if (!slots) {
+          // The slots are rechecked HERE, in the same state write that would take them, so two tickets can never be promised the same slot. Nothing has been created or reserved.
+          const cap = capacityOf(s, store.config(), parent); short = { needed: v.proposal.children.length, free: Math.min(cap.freeCount, cap.headroom ?? Infinity) };
+          throw new EsspiError("NO_FREE_SLOTS", `The approved split needs ${short.needed} free numbered team slots, and ${short.free} ${short.free === 1 ? "is" : "are"} free now (independent teams and other tickets keep theirs; the repository ceiling is ${store.config().maxActiveTeams ?? "not set"}). Nothing was created or changed, and the approved plan is untouched. ESSPI starts this split by itself when ${short.needed} slots are free (or retry: esspi ticket activate ${parent.team}). To use fewer workers, the lead must submit a revised plan, which needs a new Plan Approval.`);
+        }
         const ticketSlug = slugify(parent.ticket!.ticketId);
         v.proposal.children.forEach((c, i) => {
           let id = newId("T"); while (s.tasks[id]) id = newId("T");
@@ -161,7 +166,8 @@ export function activateTicket(store: Store, leadArg: string): ActivateResult {
       if (specs.length) issueIn(store, s, { parentTaskId: parent.id, proposal: raw, ticketSha256: parent.ticket!.ticketSha256!, children: specs, pluginVersion: PLUGIN_VERSION });
       parent.ticket!.proposalHash = v.hash; parent.ticket!.forkSha = parent.ticket!.forkSha ?? headNow; parent.ticket!.activatedAt = parent.ticket!.activatedAt ?? at;
       store.event("ticket-activated", { task: parent.id, children: specs.length, proposal: v.hash.slice(0, 12), reissued });
-    });
+    }); } catch (e) { if (short && e instanceof EsspiError && e.code === "NO_FREE_SLOTS") writeSlotWait(store.ctx.stateDir, first.id, short); throw e; }
+    clearSlotWait(store.ctx.stateDir, first.id);
     materialize(store, first.id);
     resumeAfterReissue(store, first.id);
     startReadyChildren(store, first.id);
@@ -169,6 +175,28 @@ export function activateTicket(store: Store, leadArg: string): ActivateResult {
     const s = store.read();
     return { lead: first.team, proposalHash, reissued, launches, children: (s.tasks[first.id]!.ticket!.children ?? []).map((id) => s.tasks[id]!).map((t) => ({ key: t.ticket!.key!, team: t.team, branch: t.branch, worktree: t.worktree, state: t.state })) };
   });
+}
+
+/**
+ * A split that was approved but found too few slots waits; it is never changed. When enough slots are free again this activates the SAME approved split (every check of
+ * activateTicket runs again, including the atomic slot recheck), so nothing the developer approved is altered. Deterministic, no model; failures are recorded and retried later.
+ */
+export function retryWaitingActivations(store: Store): string[] {
+  const started: string[] = [];
+  const s0 = store.read(); if (!hasTicketSchema(s0)) return started;
+  for (const t of Object.values(s0.tasks)) {
+    if (!isParent(t) || t.state !== "DEVELOPING" || (t.ticket?.children ?? []).length) continue;
+    const wait = readSlotWait(store.ctx.stateDir, t.id); if (!wait) continue;
+    const cap = capacityOf(s0, store.config(), t); if (Math.min(cap.freeCount, cap.headroom ?? Infinity) < wait.needed) continue;
+    try { activateTicket(store, t.team); started.push(t.team); } catch (e) { store.event("ticket-activate-retry-failed", { task: t.id, code: (e as { code?: string }).code ?? "ERROR" }); }
+  }
+  return started;
+}
+
+/** `esspi ticket capacity [T<n>]`: read-only. */
+export function ticketCapacity(store: Store, leadArg?: string): CapacityReport {
+  const s = store.read();
+  return capacityOf(s, store.config(), leadArg ? leadTask(store, s, leadArg) : undefined);
 }
 
 /** Create the workers' worktrees (idempotent, crash-resumable). A worker whose worktree exists but is on the wrong branch, or not a descendant of its fork commit, is refused rather than adopted. */
@@ -282,6 +310,46 @@ function syncChildInner(store: Store, teamArg: string): { team: string; merged: 
   });
 }
 
+/** Most automatic synchronizations of one worker. A worker that needs more has a ticket branch that keeps moving under it: a person decides (esspi ticket sync-child, or the lead), not a loop. */
+export const AUTO_SYNC_LIMIT = 4;
+export interface AutoSyncResult { team: string; merged: boolean; head: string; /** The worker must verify (and hand off) again. False when the old verification may stay (only recognized bookkeeping arrived). */ reverify: boolean }
+
+/**
+ * Beta.17: bring a HANDED-OFF worker (DONE_CHILD) up to date with the ticket branch so it can be integrated. Safe by construction:
+ *   - only a worker that stopped (handed off) is touched: its commits are verified, its worktree is clean and its head is exactly the head it handed off;
+ *     one that is still developing or verifying is never merged into (it brings itself up to date at its own hand-off);
+ *   - everything syncChild checks is checked again here (delegation valid, clean worktree, clean merge, scope after the merge, conflicts abort and are never resolved);
+ *   - the worker's old verification survives ONLY when the existing rule allows it (reusableVerification: recognized bookkeeping only); otherwise it is cleared and the
+ *     worker goes back to VERIFYING, so fresh verification is required before it can be integrated;
+ *   - bounded: at most AUTO_SYNC_LIMIT automatic synchronizations per worker.
+ */
+export function autoSyncChild(store: Store, taskId: string): AutoSyncResult {
+  const s0 = store.read(); const t0 = s0.tasks[taskId]; if (!t0?.ticket || t0.ticket.role !== "child") throw new EsspiError("NOT_A_WORKER", `${taskId} is not a ticket worker.`);
+  const parent0 = parentOf(s0, t0);
+  return withLock(ticketLock(store, parent0.id), () => {
+    const s = store.read(); const t = s.tasks[t0.id]!; const parent = s.tasks[parent0.id]!;
+    if (parent.state !== "DEVELOPING") throw new EsspiError("WRONG_STATE", `The lead is ${parent.state}; workers are synchronized while it is DEVELOPING.`);
+    if (t.state !== "DONE_CHILD") throw new EsspiError("NOT_HANDED_OFF", `Team ${t.team} is ${t.state}; only a handed-off worker is synchronized automatically.`);
+    if (!verifyDelegation(store, s, t.id).ok) throw new EsspiError("DELEGATION_INVALID", `Team ${t.team} has no valid delegation.`);
+    if ((t.ticket!.autoSyncs ?? 0) >= AUTO_SYNC_LIMIT) throw new EsspiError("SYNC_LIMIT", `Team ${t.team} was brought up to date automatically ${AUTO_SYNC_LIMIT} times and the ticket branch moved again. Run esspi ticket sync-child team${t.team} (or ask the lead) once the ticket branch settles.`);
+    if (gitBranch(t.worktree) !== t.branch) throw new EsspiError("WORKTREE_MISMATCH", `Team ${t.team}'s worktree is not on ${t.branch}.`);
+    const before = headSha(t.worktree);
+    if (before !== t.ticket!.verifiedHead) throw new EsspiError("MOVED", `Team ${t.team}'s branch moved after hand-off (${shortHash(t.ticket!.verifiedHead ?? "")} -> ${shortHash(before)}); it is not synchronized automatically.`);
+    const r = syncWorker(store, t, parent);                                                    // DIRTY (also an unfinished merge), SYNC_CONFLICT (aborted, nothing merged), OUT_OF_SCOPE (undone)
+    const parentHead = headSha(parent.worktree);
+    const reuse = r.merged && t.verification ? reusableVerification(store, t, before, r.head) : { ok: false as const, why: "" };
+    store.mutate((x) => {
+      const c = x.tasks[t.id]!; c.ticket!.syncedHead = parentHead;
+      if (!r.merged) return;
+      c.ticket!.autoSyncs = (c.ticket!.autoSyncs ?? 0) + 1;
+      if (reuse.ok) { c.verification = reuse.entry; c.ticket!.verifiedHead = r.head; store.event("verification-kept", { task: c.id, via: "auto-sync", files: reuse.files, n: reuse.n }); }
+      else { c.ticket!.verifiedHead = undefined; transition(x, c, "VERIFYING", { store }); c.verification = undefined; }
+      store.event("sync-child", { task: c.id, merged: true, auto: true, reverify: !reuse.ok });
+    });
+    return { team: t.team, merged: r.merged, head: r.head, reverify: r.merged && !reuse.ok };
+  });
+}
+
 // ------------------------------------------------------------------------------------------------------------------ integrate
 export interface IntegrateResult { team: string; childHead: string; parentBefore: string; parentAfter: string; already: boolean; started: string[]; launches: LaunchOutcome[]; /** Teams whose workers were waiting for this one (the lead may tell them; their own checks do not depend on it). */ waiting: string[] }
 
@@ -355,6 +423,8 @@ function noting<T>(store: Store, kind: string, data: Record<string, unknown>, fn
       store.event(kind, { ...data, ...(task ? { task: task.id, ticket: task.ticket?.ticketId } : {}), code });
     } catch { /* an event must never change the outcome */ } } throw e; }
 }
+/** The integration itself, without leaving a "refused" event: the automatic path tries workers that may not be ready yet, and a refusal there is not a retry by a person. */
+export const integrateQuiet = integrateChildInner;
 export const handoffChild = (store: Store, teamArg: string): HandoffResult => noting(store, "handoff-refused", { team: teamKey(teamArg) }, () => handoffChildInner(store, teamArg));
 export const syncChild = (store: Store, teamArg: string): { team: string; merged: boolean; head: string } => noting(store, "sync-refused", { team: teamKey(teamArg) }, () => syncChildInner(store, teamArg));
 export const integrateChild = (store: Store, leadArg: string, childArg: string): IntegrateResult => noting(store, "integration-refused", { lead: teamKey(leadArg), team: teamKey(childArg) }, () => integrateChildInner(store, leadArg, childArg));
@@ -369,6 +439,20 @@ function relayTo(store: Store, s: State, lead: Task, teams: string[], what: stri
   const who = teams.map((team) => { const w = (lead.ticket?.children ?? []).map((id) => s.tasks[id]).find((c) => c?.team === team); return w ? `team ${team} ("${workerSessionName(tid, tag, team)}", working in ${w.worktree})` : ""; }).filter(Boolean);
   if (!who.length) return "";
   return `Tell ${who.join("; ")} ${what} (SendMessage; that is a courtesy). ESSPI's state already holds the fact and each worker re-checks it at its own checkpoints; a message that does not arrive changes nothing they are allowed to do. No reply is needed.`;
+}
+/** The same advice, by lead id (used by the automatic path, which has no `integrate` call to hang it on). Empty when nobody is named. */
+export function relayText(store: Store, leadId: string, teams: string[], what: string): string {
+  const s = store.read(); const lead = s.tasks[leadId]; return lead ? relayTo(store, s, lead, teams, what) : "";
+}
+/** Advice for the one who ran a command: tell the ticket lead (by exact session name and folder) something it would otherwise only learn by checking. Courtesy only; `esspi ticket status` is the record. */
+export function leadRelayText(store: Store, leadId: string, what: string): string {
+  const s = store.read(); const lead = s.tasks[leadId]; if (!lead?.ticket) return "";
+  const name = leadSessionName(lead.ticket.ticketId, ticketTag(store.ctx.repoRoot, lead.id), lead.team);
+  return `Tell the ticket lead ("${name}", working in ${lead.worktree}) ${what} (SendMessage; that is a courtesy). ESSPI's state already holds the fact and \`esspi ticket status ${lead.team}\` shows it; a message that does not arrive changes nothing the lead is allowed to do.`;
+}
+/** The integration order the approved split names (empty when the proposal cannot be read: the engine's own integrate then refuses with the reason). */
+export function integrationOrderOf(store: Store, parent: Task): string[] {
+  try { const v = validateProposal(readProposal(parent), { maxTeams: ticketCeiling(store.config().ticket, parent), planFiles: parent.plan!.files }); return v.ok && v.hash === parent.ticket!.proposalHash ? v.proposal.integrationOrder : []; } catch { return []; }
 }
 /** After `integrate`: the workers that were waiting for this one. */
 export function integrateRelay(store: Store, leadArg: string, teams: string[]): string {
@@ -416,6 +500,9 @@ export function ticketStatusText(store: Store, leadArg?: string, opts: { refresh
       const L = s.launches?.[id]?.current;
       const session = L ? `session ${L.liveness?.class ?? L.status}${L.liveness?.class === "recoverable" ? " (resume: esspi ticket resume " + p.team + " team" + c.team + ")" : ""}${L.status === "failed" ? ` (${L.reason ?? "failed"})` : ""}` : "no session yet";
       out.push(`  team ${c.team} [${c.ticket?.key}] ${c.state}${c.ticket?.pending ? " (worktree pending)" : ""} — authority: ${d ? d.status : "none"} — ${session}${c.blockedReason ? ` — ${c.blockedReason}` : ""}`);
+      if (p.ticket!.autoNote?.team === c.team) out.push(`    automatic integration is waiting (${p.ticket!.autoNote.code}): ${p.ticket!.autoNote.text}`);
+      else if (c.state === "VERIFYING" && (c.ticket?.autoSyncs ?? 0) > 0 && !c.ticket?.verifiedHead) out.push(`    brought up to date with the ticket branch by ESSPI: verify again (esspi verify-record), then hand off again (esspi ticket handoff team${c.team})`);
+      else if (c.state === "DONE_CHILD") out.push(`    handed off; ${store.config().ticket.autoIntegrate ? "integrated automatically when it is its turn" : "the lead integrates it: esspi ticket integrate " + p.team + " team" + c.team}`);
     }
     { const areas = lockedAreas(s, p); if (areas.length) { const v = parentLockViolations(s, p); out.push(`  lead edit lock: ${areas.length} worker area(s) frozen until integrated${v.length ? ` | VIOLATION${v.length === 1 ? "" : "S"}: ${v.slice(0, 3).join("; ")}` : " | no violation in Git"}`); } }
     if (!(p.ticket!.children ?? []).length) out.push("  no workers yet (a person approves the lead's plan, then: esspi ticket activate " + p.team + ")");

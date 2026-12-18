@@ -16,6 +16,7 @@ import type { Store } from "./state.ts";
 import { intervals, tick } from "./monitor.ts";
 import { dispatchHeadless } from "./conflictrun.ts";
 import { isTerminal } from "./workflow.ts";
+import { cleanupPending } from "./ticketcleanup.ts";
 import { now } from "./util.ts";
 import { nounFor } from "./provider.ts";
 
@@ -94,7 +95,7 @@ export function runWatcher(store: Store): number {
     try { for (const line of dispatchHeadless(store)) store.event("watcher-dispatch", { line: line.slice(0, 200) }); } catch (e) { store.event("watcher-error", { err: String((e as Error).message).slice(0, 200) }); }
     const w = store.read().monitor.watcher;
     if (!w || w.pid !== process.pid || w.stoppedAt) break;                                    // replaced or asked to stop
-    idle = activeTasks(store).length ? 0 : idle + 1;
+    idle = activeTasks(store).length || cleanupPending(store.read()) ? 0 : idle + 1;      // a due cleanup is work only for a short, bounded time (ticketcleanup.ts): it never keeps the watcher alive
     if (idle >= 2 || Date.now() - t0 > maxMs || !existsSync(store.stateFile)) break;
     store.mutate((s) => { if (s.monitor.watcher?.pid === process.pid) s.monitor.watcher.heartbeatAt = now(); });
     const next = Math.max(cycleStart + every, Date.now() + 1000);                            // never sooner than 1 s after a cycle that overran

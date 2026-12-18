@@ -80,6 +80,8 @@ test("one worker is the ordinary path: no delegation file means no children, no 
   try {
     const w = ticket(); const plan = join(w.lead.runDir, "plan.single.md"); writeFileSync(plan, "# Ticket plan\nOne piece of work: the whole checkout form.\nAcceptance: C1 and C2.\n");
     assert.equal(existsSync(join(w.lead.runDir, "delegation.json")), false, "the lead decided on one worker, so wrote no proposal");
+    refused(() => planSubmit(w.store, w.lead.team, plan, PLAN_FILES), "SINGLE_WORKER_UNEXPLAINED");                                         // Beta.17: a single worker must be explained to the person approving
+    writeFileSync(plan, "# Ticket plan\nOne piece of work: the whole checkout form.\nSingle worker: one cohesive form in src/checkout; its fields, validation and submit share state, so the areas are not independent.\nAcceptance: C1 and C2.\n");
     planSubmit(w.store, w.lead.team, plan, PLAN_FILES); w.approve();
     refused(() => activateTicket(w.store, "T1"), "NO_PROPOSAL");
     const s = w.store.read(); assert.deepEqual(s.tasks[w.lead.id]!.ticket!.children ?? [], [], "no child"); assert.deepEqual(Object.keys(s.launches ?? {}), [], "no worker session was asked for");

@@ -10,6 +10,8 @@
 // PR stamp, the target moved, or the settled interval passed, which is how a pipeline rerun on the same commit is noticed), and every request is counted in a shared hourly budget
 // (rateBudgetPerHour, default 800). At 80% of it the scheduled PR reads slow down smoothly and the monitor says so; at 100% they pause. git fetch and local conflict detection are never slowed.
 import { refreshLiveness } from "./launch.ts";
+import { retryWaitingActivations } from "./ticket.ts";
+import { autoPass } from "./ticketauto.ts";
 import { beta14TicketProblem } from "./compat.ts";
 import { isChild } from "./role.ts";
 import { existsSync } from "node:fs";
@@ -20,6 +22,7 @@ import { describeIdentity, driftMessage, hostingMatches, noteDrift, taskTarget }
 import { assessMerge, conflictClass, conflictText, ensureJob, postPendingComments, reapJobs } from "./conflictjob.ts";
 import { notify } from "./notify.ts";
 import { releaseSlot } from "./approval.ts";
+import { cleanupPass } from "./ticketcleanup.ts";
 import type { Store } from "./state.ts";
 import type { Config, MergeCheck, PrRecord, State, Task } from "./types.ts";
 import { markState, transition, isTerminal } from "./workflow.ts";
@@ -83,6 +86,9 @@ function maintainTickets(store: Store): void {
     lastTicketCheck = Date.now();
     const s = store.read(); if (s.schema !== 3 || beta14TicketProblem(s)) return;
     for (const p of Object.values(s.tasks)) if (p.ticket?.role === "parent" && !isTerminal(p.state)) refreshLiveness(store, p.id);
+    autoPass(store);                                                   // handed-off workers whose turn has come (a lead that was dirty and is clean now, an integration a crash interrupted); off with ticket.autoIntegrate: false
+    retryWaitingActivations(store);                                 // an approved split that found too few slots starts, unchanged, when enough are free (no model)
+    cleanupPass(store);                                             // a COMPLETED ticket: archive, show the final summary for ticket.summarySeconds, then retire ITS monitor views (ticketcleanup.ts)
   } catch { /* the monitor must never affect the workflow */ }
 }
 

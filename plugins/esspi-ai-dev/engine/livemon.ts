@@ -17,12 +17,15 @@ import { atomicWrite, ensureDir, readJson, tryLock, withLock } from "./fsx.ts";
 import { isInside, stateHome } from "./paths.ts";
 import { setCommitHook } from "./state.ts";
 import type { Store } from "./state.ts";
-import type { State, Task, TaskState } from "./types.ts";
+import type { Delegation, State, Task, TaskState } from "./types.ts";
+import { recordIdle } from "./idle.ts";
 import { sha256 } from "./util.ts";
 import { writeOutcome } from "./outcome.ts";
-import { buildTicketView } from "./ticketview.ts";
+import { buildTicketView, needsReverify } from "./ticketview.ts";
 import { AWAITING_DETAILED, awaitingApproval } from "./awaiting.ts";
 import { claimNotice } from "./claims.ts";
+import { readSlotWait } from "./ticketcapacity.ts";
+import { normalizeTicket } from "./ticketconfig.ts";
 
 // ---- locations ---------------------------------------------------------------------------------------------------------------------------------------
 export const indexFile = (): string => join(stateHome(), "monitor-index.json");
@@ -53,7 +56,9 @@ export interface StagesFile {
   v: 1; taskId: string; team: string; title: string; branch: string; state: TaskState;
   createdAt: string; endedAt?: string; stages: StageView[];
   pending?: { label: string; cmd: string; reason?: string; kind?: string; /** Beta.16: a typed message is being verified / the last one could not be (it does not change what is awaited). */ verifying?: boolean; problem?: string };      // the developer approval this task is waiting for (see awaiting.ts); absent when it is not waiting on the developer
-  final?: { ok: boolean; text: string };         // set once the task is over
+  /** Beta.17: a worker the engine brought up to date and that must verify again: what to do next, in words the renderer shows in place of the activity line. */
+  next?: string;
+  final?: { ok: boolean; text: string; /** Beta.17: when the final summary gives way to READY FOR NEXT TASK (the cleanup's summary window); absent = it stays. */ until?: string };         // set once the task is over
   sig: string;
 }
 export interface AgentRec { id: string; type: string; role: string; session?: string; startedAt?: string; endedAt?: string; status: "running" | "done" | "interrupted"; transcript?: string }
@@ -105,8 +110,36 @@ function agentTime(agents: AgentRec[], role: string): { ms: number; since?: stri
   return { ms: total, since, running: mine.some((a) => a.status === "running"), interrupted: last.status === "interrupted" && !mine.some((a) => a.status === "running"), count: mine.length };
 }
 
+/** What a ticket member's stage list needs from the rest of the repository's state (read once by writeStages; absent for an independent team, whose list is therefore never touched). */
+export interface TicketCtx {
+  role: "lead" | "worker";
+  /** The ticket lead's task (a worker's parent; the lead itself for a lead). */
+  parent?: Task;
+  /** The ticket's workers. */
+  children: Task[];
+  /** Every delegation issued for this ticket (a worker uses its own, the latest one). */
+  delegations: Delegation[];
+  /** Lead only: delegation.json exists in the run folder, that is, the plan proposes a split. */
+  hasProposal?: boolean;
+  /** Lead: the approved split is waiting for free numbered slots (nothing was created). */
+  slotWait?: { needed: number; free: number };
+  /** ticket.autoIntegrate as configured (false: the lead integrates by hand). */
+  autoIntegrate?: boolean;
+}
+
+/**
+ * The stages a task shows. An independent team gets the full team list (Beta.13, unchanged). A ticket member gets the list of its ROLE (Beta.17): a worker only the stages it can actually
+ * perform, the lead the whole collaborative workflow. Every status comes from recorded facts (state history, delegations, verification and integration records); nothing is shown as
+ * done on the strength of a state name alone.
+ */
+export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Record<string, number>, nowIso: string, prPace?: string, ctx?: TicketCtx): StageView[] {
+  if (ctx?.role === "worker") return deriveWorkerStages(task, agents, tokensByRole, ctx);
+  const base = deriveBaseStages(task, agents, tokensByRole, nowIso, prPace);
+  return ctx?.role === "lead" ? deriveLeadStages(base, task, ctx) : base;
+}
+
 /** `prPace` (Beta.12): when the provider request budget has slowed PR reads, a short note such as "PR reads every 45s" shown on the Awaiting Merge stage. */
-export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Record<string, number>, nowIso: string, prPace?: string): StageView[] {
+function deriveBaseStages(task: Task, agents: AgentRec[], tokensByRole: Record<string, number>, nowIso: string, prPace?: string): StageView[] {
   const state = task.state;
   const hist = task.history ?? [];
   const stoppedNow = STOPPED.includes(state);
@@ -249,6 +282,136 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
   return out;
 }
 
+// ---- ticket roles (Beta.17) ----------------------------------------------------------------------------------------------------------------------------
+const WORKER_RANK: Partial<Record<TaskState, number>> = { INITIALIZING: 0, DEVELOPING: 1, REVISING: 1, PROPOSING_REVISIONS: 1, WAITING_REVISION_APPROVAL: 1, VERIFYING: 2, DONE_CHILD: 3, INTEGRATED: 4 };
+const keyOf = (t: Task): string => t.ticket?.key ?? "";
+const handedOff = (c: Task): boolean => (c.state === "DONE_CHILD" || c.state === "INTEGRATED") && !!(c.ticket?.verifiedHead);
+const wasHandedOff = (c: Task): boolean => (c.history ?? []).some((e) => e.state === "DONE_CHILD" || e.state === "INTEGRATED");
+const integratedBy = (parent: Task | undefined, c: Task): boolean => c.state === "INTEGRATED" && !!parent?.ticket?.integrations?.some((i) => i.child === c.id);
+const short = (h: string | undefined): string => (h ? h.slice(0, 7) : "");
+
+/** The stages of a ticket WORKER: delegation, development, verification, hand-off, integration. Plan Approval, preview, PR and completion belong to the lead and are never listed here. */
+function deriveWorkerStages(task: Task, agents: AgentRec[], tokensByRole: Record<string, number>, ctx: TicketCtx): StageView[] {
+  const state = task.state; const hist = task.history ?? [];
+  const stoppedNow = STOPPED.includes(state); const failedNow = state === "FAILED" || state === "CANCELLED";
+  const live: TaskState = ((): TaskState => {
+    if (!stoppedNow && !failedNow) return state;
+    if (stoppedNow && task.resumeTo) return task.resumeTo;
+    for (let i = hist.length - 1; i >= 0; i--) { const x = hist[i]!.state; if (!STOPPED.includes(x) && x !== "FAILED" && x !== "CANCELLED") return x; }
+    return "INITIALIZING";
+  })();
+  const cur = WORKER_RANK[live] ?? 0;
+  const d = ctx.delegations.filter((x) => x.childTaskId === task.id).pop();
+  const sibling = (k: string): Task | undefined => ctx.children.find((c) => keyOf(c) === k);
+  const waitingOn = (d?.dependsOn ?? []).filter((k) => sibling(k)?.state !== "INTEGRATED");
+  const verified = !!task.verification?.passed;
+  const integrated = integratedBy(ctx.parent, task);
+  const handoff = handedOff(task) || integrated;
+  const lastVerificationFailed = task.verificationLog?.length ? !task.verificationLog[task.verificationLog.length - 1]!.passed : false;
+  const out: StageView[] = [];
+  const add = (v: StageView): StageView => { out.push(v); return v; };
+  const active = (v: StageView, o: { interrupted?: boolean } = {}): void => {
+    if (failedNow) { v.status = "failed"; v.detail = state === "CANCELLED" ? "Cancelled" : "Failed"; return; }
+    if (stoppedNow) { v.status = "interrupted"; v.detail = state === "BLOCKED" ? "Blocked" : "Paused"; return; }
+    if (o.interrupted) { v.status = "interrupted"; v.detail = "Interrupted"; return; }
+    v.status = "running";
+  };
+  const timeOf = (v: StageView, role: string, states: TaskState[]): void => {
+    const a = agentTime(agents, role); const h = spent(task, states, "");
+    const t = a ?? h; v.ms = t.ms; v.since = v.status === "running" || v.status === "interrupted" ? t.since ?? (a ? undefined : h.since) : undefined; v.timed = true;
+    if (tokensByRole[role]) v.tokens = tokensByRole[role];
+  };
+
+  // Task Delegation: the engine-signed authority issued from the lead's approved plan. A record is the evidence.
+  {
+    const v = add({ id: "wDelegation", label: "Task Delegation", status: "pending", detail: "Pending" });
+    if (d) {
+      if (d.status === "active" || cur >= 3) { v.status = "done"; v.detail = task.ticket?.pending ? "Preparing worktree" : "Delegated"; }
+      else if (!failedNow) { v.status = "interrupted"; v.detail = "Authority ended"; }
+    }
+  }
+  // Development Agent
+  {
+    const v = add({ id: "dev", label: "Development Agent", status: "pending", detail: "Pending" });
+    const a = agentTime(agents, "development");
+    if (cur === 0) { if (stoppedNow || failedNow) active(v); else v.detail = waitingOn.length ? `Waiting for ${waitingOn.slice(0, 3).join(", ")}` : task.ticket?.pending ? "Preparing worktree" : "Ready to start"; }
+    else if (cur === 1) { active(v, { interrupted: a?.interrupted }); timeOf(v, "development", ["DEVELOPING", "REVISING", "PROPOSING_REVISIONS"]); if (live === "REVISING" && v.status === "running") v.label = "Development Agent (revision)"; }
+    else if (hist.some((e) => e.state === "DEVELOPING")) { v.status = "done"; timeOf(v, "development", ["DEVELOPING", "REVISING", "PROPOSING_REVISIONS"]); }
+  }
+  // Verification Agent
+  {
+    const v = add({ id: "verify", label: "Verification Agent", status: "pending", detail: "Pending" });
+    const a = agentTime(agents, "verification");
+    if (live === "VERIFYING") { active(v, { interrupted: a?.interrupted }); timeOf(v, "verification", ["VERIFYING"]); if (v.status === "running" && wasHandedOff(task)) v.detail = needsReverify(task) ? "Re-verify after auto-sync" : "Re-verify after sync"; }
+    else if (cur === 1 && hist.some((e) => e.state === "VERIFYING")) { if (lastVerificationFailed) { v.status = "failed"; v.detail = "Needs revision"; } else v.detail = "Re-verify"; }
+    else if (cur >= 3) { if (verified || handoff) { v.status = "done"; timeOf(v, "verification", ["VERIFYING"]); } else v.detail = "No verification record"; }
+  }
+  // Worker Handoff: the engine's check (clean tree, verified exactly this code, inside the owned paths) recorded the verified head.
+  {
+    const v = add({ id: "handoff", label: "Worker Handoff", status: "pending", detail: "Pending" });
+    if (handoff && cur >= 3) { v.status = "done"; v.detail = task.ticket?.verifiedHead ? `Head ${short(task.ticket.verifiedHead)}` : "Recorded"; }
+    else if (live === "VERIFYING" && verified && !stoppedNow && !failedNow) { v.status = "running"; v.detail = "Verified, handing off"; }
+  }
+  // Parent Integration: the lead's branch took the worker's commits (a record in the lead's ticket state).
+  {
+    const v = add({ id: "integration", label: "Parent Integration", status: "pending", detail: "Pending" });
+    if (integrated) { v.status = "done"; const r = ctx.parent?.ticket?.integrations?.find((i) => i.child === task.id); v.detail = r ? `Head ${short(r.parentAfter)}` : "Integrated"; }
+    else if (state === "INTEGRATED") v.detail = "No integration record";
+    else if (live === "DONE_CHILD" && !stoppedNow && !failedNow) {
+      const an = ctx.parent?.ticket?.autoNote;
+      v.status = "awaiting";
+      v.detail = an && an.team === task.team ? `Auto-integration waiting: ${an.code}` : waitingOn.length ? `Waiting for ${waitingOn.slice(0, 3).join(", ")}` : ctx.autoIntegrate === false ? "Ready: the lead integrates it" : "Integrating automatically";
+    }
+  }
+  for (const v of out) if ((v.status === "done" || v.status === "running") && v.detail === "Pending") delete v.detail;
+  return out;
+}
+
+/** The ticket LEAD: the independent workflow, with its development step replaced by what a split really involves (delegation, parallel development, hand-off and integration). */
+function deriveLeadStages(base: StageView[], task: Task, ctx: TicketCtx): StageView[] {
+  const kids = ctx.children; const n = kids.length; const parent = task;
+  const stoppedNow = STOPPED.includes(task.state); const failedNow = task.state === "FAILED" || task.state === "CANCELLED";
+  const cur = RANK[task.state] ?? RANK[task.resumeTo ?? "INITIALIZING"] ?? 0;
+  const split = n > 0 || !!ctx.hasProposal;
+  const out: StageView[] = [];
+  const overlay = (v: StageView): StageView => { if (v.status === "running" && failedNow) { v.status = "failed"; v.detail = task.state === "CANCELLED" ? "Cancelled" : "Failed"; } else if (v.status === "running" && stoppedNow) { v.status = "interrupted"; v.detail = task.state === "BLOCKED" ? "Blocked" : "Paused"; } return v; };
+  for (const b of base) {
+    if (b.id === "plan") { out.push({ ...b, label: "Requirements & Planning" }); continue; }
+    if (b.id === "verify") { out.push({ ...b, label: "Final Verification" }); continue; }
+    if (b.id !== "dev") { out.push(b); continue; }
+    if (!split) {
+      // One worker (the lead itself): there is nothing to delegate. Skipped only once the plan exists without a proposed split.
+      out.push(cur >= 3 ? { id: "delegate", label: "Worker Delegation", status: "skipped", detail: "Single worker" } : { id: "delegate", label: "Worker Delegation", status: "pending", detail: "Pending" }, b);
+      continue;
+    }
+    // Worker Delegation
+    const delegated = new Set(ctx.delegations.filter((x) => x.parentTaskId === parent.id).map((x) => x.childTaskId));
+    const allDelegated = n > 0 && kids.every((k) => delegated.has(k.id) && !k.ticket?.pending);
+    const dv: StageView = { id: "delegate", label: "Worker Delegation", status: "pending", detail: "Pending" };
+    if (allDelegated) { dv.status = "done"; dv.detail = `${n} worker${n === 1 ? "" : "s"}`; }
+    else if (task.state === "DEVELOPING" || n > 0) { dv.status = "running"; dv.detail = n > 0 ? `${kids.filter((k) => delegated.has(k.id)).length}/${n} ready` : ctx.slotWait ? `Waiting for slots (${ctx.slotWait.free}/${ctx.slotWait.needed} free)` : "Activating"; overlay(dv); }
+    out.push(dv);
+    // Parallel Development: every worker has handed off its verified work.
+    const handed = kids.filter((k) => wasHandedOff(k)).length;
+    const bad = kids.filter((k) => k.state === "CANCELLED" || k.state === "FAILED").length;
+    const started = kids.filter((k) => k.state !== "INITIALIZING" || (k.history ?? []).length > 1).length;
+    const pv: StageView = { id: "parallel", label: "Parallel Development", status: "pending", detail: "Pending" };
+    if (n > 0 && handed === n) { pv.status = "done"; pv.detail = `${n}/${n} handed off`; }
+    else if (bad) { pv.status = "failed"; pv.detail = `${bad} worker${bad === 1 ? "" : "s"} ended`; }
+    else if (started > 0) { pv.status = "running"; pv.detail = `${handed}/${n} handed off`; overlay(pv); }
+    out.push(pv);
+    // Worker Handoff and Integration: each worker's commits are in the ticket branch (a record per worker).
+    const integ = kids.filter((k) => integratedBy(parent, k)).length;
+    const reverifying = kids.filter(needsReverify);
+    const iv: StageView = { id: "integrate", label: "Worker Handoff & Integration", status: "pending", detail: "Pending" };
+    if (n > 0 && integ === n) { iv.status = "done"; iv.detail = `${n}/${n} integrated`; }
+    else if (handed > 0 || integ > 0) { iv.status = bad ? "failed" : "running"; iv.detail = bad ? `${bad} worker${bad === 1 ? "" : "s"} ended` : `${integ}/${n} integrated${parent.ticket?.autoNote ? ` · waiting on team ${parent.ticket.autoNote.team} (${parent.ticket.autoNote.code})` : reverifying.length ? ` · team ${reverifying.slice(0, 2).map((k) => k.team).join(", ")} re-verifying` : ""}`; overlay(iv); }
+    out.push(iv);
+  }
+  for (const v of out) if ((v.status === "done" || v.status === "running") && v.detail === "Pending") delete v.detail;
+  return out;
+}
+
 /** The approval the developer owes, with the exact way to give it. */
 function pendingOf(task: Task, notice?: { verifying: boolean; problem?: string }): StagesFile["pending"] {
   const a = awaitingApproval(task);
@@ -269,6 +432,20 @@ function tokensByRole(agents: AgentsFile, tokens: TokensFile): Record<string, nu
   return out;
 }
 
+/** What a ticket member's stages need from the state (undefined for an independent team: its list is the unchanged team list). Works from the lock-free copy of the state; never throws. */
+function ticketCtx(st: Partial<State>, task: Task, stateDir: string): TicketCtx | undefined {
+  try {
+    const tk = task.ticket; if (!tk || !st.tasks) return undefined;
+    const lead = tk.role === "parent" ? task : st.tasks[tk.parent ?? ""];
+    if (!lead?.ticket) return undefined;
+    const children = (lead.ticket.children ?? []).map((id) => (id === task.id ? task : st.tasks![id])).filter((t): t is Task => !!t);
+    const delegations = (st.delegations ?? []).filter((d) => d.parentTaskId === lead.id);
+    const hasProposal = tk.role === "parent" ? existsSync(join(task.runDir, "delegation.json")) : undefined;
+    const slotWait = tk.role === "parent" && !children.length ? readSlotWait(stateDir, task.id) : null;       // an approved split waiting for free slots (an advisory note beside the task's records)
+    return { role: tk.role === "parent" ? "lead" : "worker", parent: lead, children, delegations, ...(hasProposal !== undefined ? { hasProposal } : {}), ...(slotWait ? { slotWait: { needed: slotWait.needed, free: slotWait.free } } : {}), autoIntegrate: normalizeTicket(readJson<{ ticket?: unknown }>(join(stateDir, "config.json"), {}).ticket).autoIntegrate };
+  } catch { return undefined; }
+}
+
 /** Rebuild stages.json for one task. Writes only when something visible changed. Never throws. */
 export function writeStages(stateDir: string, task: Task): void {
   try {
@@ -280,12 +457,13 @@ export function writeStages(stateDir: string, task: Task): void {
     const pc = st0.monitor?.pace;
     const notice = st0.claims?.length && awaitingApproval(task) ? claimNotice(st0 as State, task.id) : undefined;
     const prPace = pc && pc.state !== "normal" ? (pc.state === "paused" ? "PR reads paused: request budget used" : `PR reads every ${pc.intervalSeconds}s`) : undefined;
-    const stages = deriveStages(task, Object.values(agents.agents), tokensByRole(agents, tokens), nowIso, prPace);
-    const over = ["COMPLETED", "CANCELLED", "FAILED"].includes(task.state);
+    const stages = deriveStages(task, Object.values(agents.agents), tokensByRole(agents, tokens), nowIso, prPace, ticketCtx(st0, task, stateDir));
+    const over = ["COMPLETED", "CANCELLED", "FAILED", "INTEGRATED"].includes(task.state);
     const body: Omit<StagesFile, "sig"> = {
       v: 1, taskId: task.id, team: task.team, title: clean(task.title, 120), branch: clean(task.branch, 120), state: task.state, createdAt: task.createdAt,
       endedAt: over ? task.updatedAt : undefined, stages, pending: pendingOf(task, notice),
-      final: over ? { ok: task.state === "COMPLETED", text: task.state === "COMPLETED" ? "Task completed: the PR was merged." : task.state === "CANCELLED" ? "Task cancelled." : "Task failed." } : undefined,
+      final: over ? { ok: task.state === "COMPLETED" || task.state === "INTEGRATED", text: task.state === "COMPLETED" ? "Task completed: the PR was merged." : task.state === "INTEGRATED" ? "Worker integrated into the ticket branch." : task.state === "CANCELLED" ? "Task cancelled." : "Task failed.", ...(summaryEnd(st0, task) ? { until: summaryEnd(st0, task) } : {}) } : undefined,
+      ...(!over && needsReverify(task) ? { next: `ESSPI brought this branch up to date: verify it again, then run: esspi ticket handoff team${task.team}` } : {}),
     };
     const sig = sha256(JSON.stringify(body)).slice(0, 16);
     const file = join(dir, "stages.json");
@@ -296,7 +474,14 @@ export function writeStages(stateDir: string, task: Task): void {
 }
 
 // ---- index: worktree -> view (so the renderer needs no Git and no state scan) ------------------------------------------------------------------------
-type Index = Record<string, { stateDir: string; taskId: string; at: string }>;
+/** `team` lets a lead session find the next ticket of its own slot; `ready` marks a retired view: that session shows READY FOR NEXT TASK and has no task (Beta.17). */
+type Index = Record<string, { stateDir: string; taskId: string; at: string; team?: string; ready?: { retiredAt: string; endedAt: string; title: string } }>;
+/** When the final summary of this task's ticket gives way to READY FOR NEXT TASK: the cleanup's own summary window (ticketcleanup.ts), nothing else. */
+function summaryEnd(st: Partial<State>, task: Task): string | undefined {
+  const lead = task.ticket?.role === "parent" ? task : task.ticket?.parent ? st.tasks?.[task.ticket.parent] : undefined;
+  const c = lead?.ticket?.cleanup;
+  return c && c.status !== "KEPT" ? c.summaryUntil : undefined;
+}
 function registerWorktree(stateDir: string, task: Task): void {
   if (!task.worktree) return;
   if (["CANCELLED"].includes(task.state) && !existsSync(task.worktree)) { unregisterWorktree(task.worktree); return; }
@@ -305,7 +490,7 @@ function registerWorktree(stateDir: string, task: Task): void {
   const e = cur[task.worktree];
   if (e && e.stateDir === stateDir && e.taskId === task.id) return;
   try {
-    withLock(`${file}.lock`, () => { const idx = readJson<Index>(file, {}); idx[task.worktree] = { stateDir, taskId: task.id, at: new Date().toISOString() }; ensureDir(dirname(file)); atomicWrite(file, JSON.stringify(idx)); }, { timeoutMs: 1500 });
+    withLock(`${file}.lock`, () => { const idx = readJson<Index>(file, {}); idx[task.worktree] = { stateDir, taskId: task.id, at: new Date().toISOString(), team: task.team }; ensureDir(dirname(file)); atomicWrite(file, JSON.stringify(idx)); }, { timeoutMs: 1500 });
   } catch { /* try again at the next change */ }
 }
 export function unregisterWorktree(worktree: string): void {
@@ -313,11 +498,17 @@ export function unregisterWorktree(worktree: string): void {
     withLock(`${indexFile()}.lock`, () => { const idx = readJson<Index>(indexFile(), {}); if (idx[worktree]) { delete idx[worktree]; atomicWrite(indexFile(), JSON.stringify(idx)); } }, { timeoutMs: 1500 });
   } catch { /* ignore */ }
 }
-/** Which task's view belongs to this directory (longest worktree prefix). Pure file reads. */
+/** Remove this worktree's entry ONLY while it still names this task (a delayed cleanup of an old ticket must never remove the entry of a newer task that took the same folder). */
+export function unregisterIf(worktree: string, taskId: string): void {
+  try {
+    withLock(`${indexFile()}.lock`, () => { const idx = readJson<Index>(indexFile(), {}); if (idx[worktree]?.taskId === taskId) { delete idx[worktree]; atomicWrite(indexFile(), JSON.stringify(idx)); } }, { timeoutMs: 1500 });
+  } catch { /* ignore */ }
+}
+/** Which task's view belongs to this directory (longest worktree prefix). Pure file reads. A retired view (READY FOR NEXT TASK) names no task. */
 export function taskForCwd(cwd: string): { stateDir: string; taskId: string } | null {
   const idx = readJson<Index>(indexFile(), {});
   let best: { k: string; v: Index[string] } | null = null;
-  for (const [k, v] of Object.entries(idx)) if (isInside(cwd, k) && (!best || k.length > best.k.length)) best = { k, v };
+  for (const [k, v] of Object.entries(idx)) if (!v.ready && isInside(cwd, k) && (!best || k.length > best.k.length)) best = { k, v };
   return best ? { stateDir: best.v.stateDir, taskId: best.v.taskId } : null;
 }
 export function removeView(stateDir: string, task: Task): void {
@@ -325,10 +516,38 @@ export function removeView(stateDir: string, task: Task): void {
   try { unregisterWorktree(task.worktree); rmSync(viewDirOf(stateDir, task.id), { recursive: true, force: true }); } catch { /* ignore */ }
 }
 
+/**
+ * Retire ONE task's view: its facts are saved first (writeOutcome), the index entry goes only if it still names this task, and only this task's own view folder is deleted. Nothing else
+ * is touched: no worktree, no branch, no file of the project. The ticket lead's session keeps a READY FOR NEXT TASK marker in the index instead of an entry that names a task.
+ */
+export function retireView(stateDir: string, task: Task, opts: { ready?: boolean; now?: string } = {}): void {
+  writeOutcome(stateDir, task);
+  try {
+    const at = opts.now ?? new Date().toISOString();
+    if (opts.ready && task.worktree) {
+      withLock(`${indexFile()}.lock`, () => {
+        const idx = readJson<Index>(indexFile(), {}); const e = idx[task.worktree];
+        if (e && e.taskId !== task.id) return;                                       // the folder belongs to a newer task now: leave its entry alone
+        idx[task.worktree] = { stateDir, taskId: task.id, at: e?.at ?? at, team: task.team, ready: { retiredAt: at, endedAt: task.updatedAt, title: clean(task.title, 120) } };
+        ensureDir(dirname(indexFile())); atomicWrite(indexFile(), JSON.stringify(idx));
+      }, { timeoutMs: 1500 });
+    } else if (task.worktree) unregisterIf(task.worktree, task.id);
+    rmSync(viewDirOf(stateDir, task.id), { recursive: true, force: true });
+  } catch { /* retried by the next pass */ }
+}
+/** Ids of the tasks whose ticket is being or has been retired: their views are no longer projected (a retired view must not come back with the next state change). */
+function retiredIds(s: State): Set<string> {
+  const out = new Set<string>();
+  for (const t of Object.values(s.tasks)) { const c = t.ticket?.role === "parent" ? t.ticket.cleanup : undefined; if (c && (c.status === "RETIRING" || c.status === "RETIRED")) { out.add(t.id); for (const k of t.ticket!.children ?? []) out.add(k); } }
+  return out;
+}
+
 // ---- projection hook: runs after every committed coordinator mutation -------------------------------------------------------------------------------
 function onCommit(store: Store, s: State): void {
+  const retired = retiredIds(s);
   for (const task of Object.values(s.tasks)) {
     if (!task.worktree) continue;
+    if (retired.has(task.id)) continue;                                              // retired with its ticket (Beta.17): history is kept, the view is not rebuilt
     if (!existsSync(task.worktree)) { if (existsSync(viewDirOf(store.ctx.stateDir, task.id))) removeView(store.ctx.stateDir, task); continue; }   // cleaned up or not created yet: nothing to show
     if (["COMPLETED", "CANCELLED", "FAILED"].includes(task.state) && Date.now() - Date.parse(task.updatedAt) > 7 * 24 * 3600_000) continue;      // old history is not projected
     writeStages(store.ctx.stateDir, task);
@@ -414,6 +633,7 @@ export function handleHook(event: string, input: HookInput): void {
       const tk = readTokens(dir);
       if (!tk.updatedAt || Date.now() - Date.parse(tk.updatedAt) > 8000) refreshTokens(dir, hit.stateDir, hit.taskId);
     } else if (event === "Stop") {
+      recordIdle(hit.stateDir, hit.taskId, input.session_id, Object.values(readAgents(dir).agents).filter((a) => a.status === "running" && !a.endedAt).length, nowIso);   // positive end-of-turn evidence (idle.ts)
       atomicWrite(join(dir, "activity.json"), JSON.stringify({ v: 1, text: "Idle", at: nowIso } satisfies ActivityFile));
       refreshTokens(dir, hit.stateDir, hit.taskId);
     } else if (event === "SessionStart") {

@@ -161,17 +161,17 @@ test("a state schema nobody knows is still refused", () => {
 test("config: the ticket worker limit has a safe default, is configurable and clamps; every Beta.13 setting is read as before", () => {
   const f = makeFixture(); const store = openStore(f.work);
   const c0 = store.config();
-  assert.deepEqual(c0.ticket, { maxTeams: 3 }); assert.equal(c0.maxActiveTeams, undefined, "no repository-wide ceiling by default (Beta.13 behaviour)");
+  assert.deepEqual(c0.ticket, { maxTeams: 6, ...{ autoIntegrate: true, closeWorkerTerminals: true, retireMonitor: true, summarySeconds: 15 } }, "Beta.17 defaults: up to six workers (a ceiling, not a target), automatic integration, terminal and monitor cleanup, a 15 s summary"); assert.equal(c0.maxActiveTeams, undefined, "no repository-wide ceiling by default (Beta.13 behaviour)");
   assert.equal((c0 as unknown as Record<string, unknown>).mailbox, undefined, "there is no mailbox setting any more");
   mkdirSync(store.ctx.stateDir, { recursive: true });
   const write = (o: unknown) => writeFileSync(store.configFile, JSON.stringify(o));
   write({ ticket: { maxTeams: 5 }, maxActiveTeams: 6 });
-  const c1 = store.config(); assert.deepEqual(c1.ticket, { maxTeams: 5 }); assert.equal(c1.maxActiveTeams, 6);
+  const c1 = store.config(); assert.deepEqual(c1.ticket, { maxTeams: 5, ...{ autoIntegrate: true, closeWorkerTerminals: true, retireMonitor: true, summarySeconds: 15 } }); assert.equal(c1.maxActiveTeams, 6);
   write({ ticket: { maxTeams: 99 } }); assert.equal(store.config().ticket.maxTeams, TICKET_LIMITS.maxTeams[1]);
   write({ ticket: { maxTeams: 0 } }); assert.equal(store.config().ticket.maxTeams, 1, "below the range clamps up: a ticket always has at least one worker");
-  write({ ticket: "x", maxActiveTeams: "many" }); let c = store.config(); assert.equal(c.ticket.maxTeams, 3); assert.equal(c.maxActiveTeams, undefined, "a bad ceiling means no ceiling");
-  write({ ticket: { maxTeams: "abc" } }); assert.equal(store.config().ticket.maxTeams, 3);
-  write({ ticket: null, maxActiveTeams: false }); c = store.config(); assert.equal(c.ticket.maxTeams, 3); assert.equal(c.maxActiveTeams, undefined);
+  write({ ticket: "x", maxActiveTeams: "many" }); let c = store.config(); assert.equal(c.ticket.maxTeams, 6); assert.equal(c.maxActiveTeams, undefined, "a bad ceiling means no ceiling");
+  write({ ticket: { maxTeams: "abc" } }); assert.equal(store.config().ticket.maxTeams, 6);
+  write({ ticket: null, maxActiveTeams: false }); c = store.config(); assert.equal(c.ticket.maxTeams, 6); assert.equal(c.maxActiveTeams, undefined);
   write({ maxActiveTeams: 0 }); assert.equal(store.config().maxActiveTeams, 1, "a ceiling is at least 1");
   write({ pollIntervalSeconds: 30, protectedBranches: ["main"] }); assert.equal(store.config().pollIntervalSeconds, 30);
 });
@@ -180,7 +180,7 @@ test("config: Beta.14 mailbox settings and ticket.requireMessagingDeny are ignor
   const f = makeFixture(); const store = openStore(f.work); mkdirSync(store.ctx.stateDir, { recursive: true });
   const write = (o: unknown) => writeFileSync(store.configFile, JSON.stringify(o));
   write({ ticket: { requireMessagingDeny: false, maxTeams: 2 }, mailbox: { wakeIntervalSeconds: 120, maxWakesPerSession: 2 } });
-  assert.deepEqual(store.config().ticket, { maxTeams: 2 }, "the old opt-out does not survive");
+  assert.deepEqual(store.config().ticket, { maxTeams: 2, ...{ autoIntegrate: true, closeWorkerTerminals: true, retireMonitor: true, summarySeconds: 15 } }, "the old opt-out does not survive");
   assert.deepEqual(store.obsoleteConfigKeys().sort(), ["mailbox", "ticket.requireMessagingDeny"]);
   write({ ticket: { maxTeams: 2 } }); assert.deepEqual(store.obsoleteConfigKeys(), []);
 });
