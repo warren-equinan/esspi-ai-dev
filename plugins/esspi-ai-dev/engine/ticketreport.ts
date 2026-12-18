@@ -1,18 +1,19 @@
 // Reports of a collaborative ticket (Beta.14, Phase 6): the existing reporting system extended, no separate report writer and no model.
 //
 //   esspi report T<n>                       the ticket-level report
-//   esspi report T<n> --worker team<N>|key  one worker's report (stages, scope, verification, sessions, mail)
+//   esspi report T<n> --worker team<N>|key  one worker's report (stages, scope, verification, sessions)
 //   esspi report T<n> --json                the same facts, machine readable
 // and the lead's FINAL report (`esspi report-prepare`, the document the developer approves) gains the compact "Collaborative ticket" section built here.
 //
 // Every fact comes from the engine's state or from Git, read now: heads and scope are re-checked against Git when the report is written, never copied from what a worker said.
-// Text taken from messages, from the ticket or from findings is shown only as counts, titles the engine already holds, or redacted excerpts; the mail bodies are not reproduced.
+// Text taken from the ticket or from findings is shown only as counts, titles the engine already holds, or redacted excerpts. Messages between sessions are not a source of anything
+// here: Claude Code's native messaging is not recorded by ESSPI, and Beta.14's old mailbox is only counted.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isApproved } from "./approvalcore.ts";
 import { validateProposal } from "./delegation.ts";
 import { headSha, revParse } from "./git.ts";
-import { messagingRestriction } from "./messaging.ts";
+import { legacyMessageCount } from "./legacy.ts";
 import { lockedAreas, parentLockViolations } from "./parentlock.ts";
 import { computeTicketMetrics, ticketLeads } from "./ticketmetrics.ts";
 import { ticketCeiling } from "./ticketconfig.ts";
@@ -34,8 +35,6 @@ export interface WorkerFacts {
   scope: ScopeFact;
   integration: { at: string; parentBefore: string; parentAfter: string } | null;
   sessions: Array<{ generation: number; mode: string; status: string; liveness?: string; note?: string }>;
-  messaging: { level: string; at?: string } | null;
-  mail: { sent: number; received: number; unread: number };
 }
 export interface TicketReport {
   asOf: string; ticketId: string; title: string; lead: { team: string; taskId: string; state: string; branch: string; target: string; head?: string };
@@ -43,7 +42,8 @@ export interface TicketReport {
   workers: WorkerFacts[];
   integrated: { verification: { recorded: boolean; passed?: boolean; requiredChecks?: number; findings?: number; stale?: boolean } ; lockViolations: string[]; lockedAreas: number; specDrift: string | null };
   approvals: Array<{ type: string; decision: string; at: string; current: boolean }>;
-  communication: { repositoryLevel: string; requireMessagingDeny: boolean; lead: string; unrestrictedWorkers: string[] };
+  /** Beta.14 mailbox messages kept as history in the state file (a count; nothing reads them). */
+  legacyMailboxMessages: number;
   completion: { blueprint: string; reportPrepared: boolean; prState: string; pr?: { number?: number; url?: string; state?: string; ci?: string } };
   warnings: string[];
 }
@@ -76,12 +76,11 @@ export function collectTicketReport(store: Store, lead: Task, nowIso = new Date(
   const kids = (tk.children ?? []).map((id) => s.tasks[id]).filter((t): t is Task => !!t);
   const prop = readProposal(store, lead, warnings);
   const parentHead = existsSync(lead.worktree) ? headSha(lead.worktree) : undefined;
-  const msgs = s.mailbox?.messages ?? []; const cfg = store.config(); const handoffs = handoffEvents(store);
+  const handoffs = handoffEvents(store);
   const workers: WorkerFacts[] = kids.map((k) => {
     const d = (s.delegations ?? []).filter((x) => x.childTaskId === k.id).pop(); const L = s.launches?.[k.id]; const h = k.history ?? [];
     const integ = (tk.integrations ?? []).find((i) => i.child === k.id);
     const ev = handoffs.filter((e) => e.task === k.id).pop();
-    const unread = msgs.filter((m) => m.to.taskId === k.id && (m.status === "queued" || m.status === "delivered")).length;
     return {
       key: k.ticket?.key ?? "?", team: k.team, taskId: k.id, title: prop.byKey.get(k.ticket?.key ?? "")?.title ?? k.title, state: k.state, branch: k.branch, head: existsSync(k.worktree) ? headSha(k.worktree) : undefined, authority: d ? d.status : "none",
       ownership: d?.ownership ?? [], readOnly: d?.readOnly ?? [], dependsOn: d?.dependsOn ?? [], dependencies: (d?.dependsOn ?? []).map((key) => ({ key, state: kids.find((x) => x.ticket?.key === key)?.state ?? "unknown" })), criteria: prop.byKey.get(k.ticket?.key ?? "")?.criteria ?? [],
@@ -90,13 +89,10 @@ export function collectTicketReport(store: Store, lead: Task, nowIso = new Date(
       handoff: ev ? { at: ev.at, head: ev.head, commits: ev.commits, files: ev.files } : (k.state === "DONE_CHILD" || k.state === "INTEGRATED" ? {} : null),
       scope: scopeOf(store, k, d, parentHead), integration: integ ? { at: integ.at, parentBefore: integ.parentBefore, parentAfter: integ.parentAfter } : null,
       sessions: L ? [L.current, ...L.previous].map((r) => ({ generation: r.generation, mode: r.mode, status: r.status, liveness: r.liveness?.class, note: r.liveness?.note })).sort((a, b) => a.generation - b.generation) : [],
-      messaging: k.ticket?.messaging ? { level: k.ticket.messaging.level, at: k.ticket.messaging.at } : null,
-      mail: { sent: msgs.filter((m) => m.from.taskId === k.id).length, received: msgs.filter((m) => m.to.taskId === k.id).length, unread },
     };
   });
   const planApproval = lead.plan ? s.approvals.filter((a) => a.taskId === lead.id && a.type === "plan" && a.decision === "approve" && a.hash === lead.plan!.hash).pop() : undefined;
   const lv = lead.verification;
-  const ms2 = messagingRestriction(store.ctx.repoRoot);
   const areas = lockedAreas(s, lead);
   return {
     asOf: nowIso, ticketId: tk.ticketId, title: lead.title,
@@ -105,7 +101,7 @@ export function collectTicketReport(store: Store, lead: Task, nowIso = new Date(
     workers,
     integrated: { verification: lv ? { recorded: true, passed: lv.passed, requiredChecks: lv.requiredCount, findings: lv.findings.length, stale: !!parentHead && lv.headSha !== parentHead } : { recorded: false }, lockViolations: existsSync(lead.worktree) ? parentLockViolations(s, lead) : [], lockedAreas: areas.length, specDrift: lead.specDrift ? `${lead.specDrift.why} (at ${lead.specDrift.at})` : null },
     approvals: s.approvals.filter((a) => a.taskId === lead.id).map((a) => ({ type: a.type, decision: a.decision, at: a.at, current: (a.type === "plan" && a.hash === lead.plan?.hash) || (a.type === "pr" && a.hash === lead.report?.hash) })),
-    communication: { repositoryLevel: ms2.level, requireMessagingDeny: cfg.ticket.requireMessagingDeny, lead: tk.messaging ? `${tk.messaging.level}${tk.messaging.level === "unverified" ? ` (${tk.messaging.why ?? ""})` : ""}` : "not checked", unrestrictedWorkers: workers.filter((w) => w.messaging?.level === "unverified").map((w) => `team ${w.team}`) },
+    legacyMailboxMessages: legacyMessageCount(s),
     completion: { blueprint: lead.completion ? `${lead.completion.state}${lead.completion.failure ? `, last failure: ${lead.completion.failure.reason.slice(0, 100)}` : ""}` : lead.state === "COMPLETING" ? "running" : "not started", reportPrepared: !!lead.report, prState: lead.pr?.state ?? "none", ...(lead.pr ? { pr: { number: lead.pr.number, url: lead.pr.url, state: lead.pr.state, ci: lead.pr.ci } } : {}) },
     warnings,
   };
@@ -124,7 +120,7 @@ function workerLines(w: WorkerFacts, detailed: boolean): string[] {
   L.push(`    verification: ${w.verification.recorded ? `${w.verification.passed ? "PASSED" : "NOT passed"} (${w.verification.requiredChecks} required check(s), ${w.verification.failedChecks} failed, ${w.verification.findings} finding(s))${w.verification.verifiedHead ? ` at ${shortHash(w.verification.verifiedHead)}` : ""}` : "none recorded"}`);
   L.push(`    scope check (${w.scope.how}): ${w.scope.checked ? `${w.scope.ok ? "within the delegated scope" : "VIOLATIONS"}, ${w.scope.commits} commit(s), ${w.scope.changedFiles} changed file(s)` : "not checked"}${w.scope.violations.length ? `\n${w.scope.violations.map((v) => `      - ${redact(v)}`).join("\n")}` : ""}`);
   L.push(`    hand-off: ${w.handoff ? (w.handoff.head ? `${w.handoff.commits} commit(s), ${w.handoff.files} file(s) at ${w.handoff.head}` : "recorded") : "not yet"}; integration: ${w.integration ? `into the ticket branch ${shortHash(w.integration.parentBefore)} -> ${shortHash(w.integration.parentAfter)} at ${w.integration.at}` : "not yet"}`);
-  L.push(`    sessions: ${w.sessions.length ? w.sessions.map((x) => `#${x.generation} ${x.mode} ${x.status}${x.liveness ? ` (${x.liveness})` : ""}`).join("; ") : "none"}; native messaging: ${w.messaging ? w.messaging.level : "not seen"}; mail sent ${w.mail.sent}, received ${w.mail.received}, unread ${w.mail.unread}`);
+  L.push(`    sessions: ${w.sessions.length ? w.sessions.map((x) => `#${x.generation} ${x.mode} ${x.status}${x.liveness ? ` (${x.liveness})` : ""}`).join("; ") : "none"}`);
   if (detailed) {
     for (const c of w.verification.checks) L.push(`      check [${c.status}]${c.required ? " (required)" : ""} ${c.name}`);
     L.push(`    path detail: ${w.sessions.filter((x) => x.note).map((x) => `#${x.generation}: ${redact(x.note ?? "")}`).join("; ") || "no session notes"}`);
@@ -145,7 +141,7 @@ export function ticketSectionLines(r: TicketReport): string[] {
     `- integrated verification: ${r.integrated.verification.recorded ? `${r.integrated.verification.passed ? "PASSED" : "NOT passed"} (${r.integrated.verification.requiredChecks} required check(s), ${r.integrated.verification.findings} finding(s))${r.integrated.verification.stale ? "; the ticket branch has moved since: STALE" : ""}` : "none recorded yet (it follows the last integration)"}`,
     `- lead edit lock: ${r.integrated.lockedAreas} worker area(s) frozen now; violations found in Git: ${r.integrated.lockViolations.length ? r.integrated.lockViolations.map((v) => redact(v)).join(" | ") : "none"}; specification drift: ${r.integrated.specDrift ?? "none"}`, "",
     "### Communication",
-    `- native messaging (SendMessage/ListAgents): repository level "${r.communication.repositoryLevel}"; lead session ${r.communication.lead}; workers not restricted: ${r.communication.unrestrictedWorkers.join(", ") || "none"}; ticket.requireMessagingDeny ${r.communication.requireMessagingDeny ? "ON" : "OFF (guard-only opt-out)"}`, "",
+    `- members talk through Claude Code's own messaging (SendMessage/ListAgents). ESSPI neither carries nor records those messages, and nothing in this report depends on them: every fact above comes from ESSPI's state and from Git.${r.legacyMailboxMessages ? ` The state also keeps ${r.legacyMailboxMessages} old Beta.14 mailbox message(s) as history (not delivered, not shown).` : ""}`, "",
     "### Human approvals, Blueprint completion, pull request",
     `- approvals: ${r.approvals.map((a) => `${a.type} ${a.decision}${a.current ? " (current)" : ""} ${a.at}`).join("; ") || "none yet"}`,
     `- Blueprint /complete: ${r.completion.blueprint}; final report ${r.completion.reportPrepared ? "prepared" : "not prepared"}; pull request: ${r.completion.pr ? `${r.completion.pr.number !== undefined ? `#${r.completion.pr.number} ` : ""}${r.completion.pr.state ?? ""}${r.completion.pr.ci ? `, CI ${r.completion.pr.ci}` : ""}${r.completion.pr.url ? ` ${r.completion.pr.url}` : ""}` : "none yet"}`,

@@ -9,18 +9,16 @@ import { openStore, startTeam } from "../plugins/esspi-ai-dev/engine/coordinator
 import { revokeDelegation } from "../plugins/esspi-ai-dev/engine/delegate.ts";
 import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
 import { buildBrief, confirmSession, inboxDir, issueSpec, launchTicket, manualCommand, refreshLiveness, reportLaunch, requestLaunch, requestReadyLaunches, ticketSessionStart } from "../plugins/esspi-ai-dev/engine/launch.ts";
-import { POLICY_JSON } from "../plugins/esspi-ai-dev/engine/messaging.ts";
-import { mailStatusText } from "../plugins/esspi-ai-dev/engine/mailbox.ts";
 import { setPlatformOverride, unsupportedPlatform, type Platform, type SessionProbe } from "../plugins/esspi-ai-dev/engine/platform.ts";
+import { ticketTag } from "../plugins/esspi-ai-dev/engine/native.ts";
 import { makeFixture } from "./helpers.ts";
 import { refused, reset, sessionIn } from "./ticket-helpers.ts";
-import { live } from "./mail-helpers.ts";
+import { live } from "./ticket-helpers.ts";
 
 type W = ReturnType<typeof live>;
 const proc = (pid: number, cwd: string, argv: string[]): SessionProbe => ({ pid, cwd, startTime: String(pid), cmd: argv.slice(0, 3), argv });
 /** A platform whose process table is whatever the test says it is right now. */
 const table = (w: W, procs: () => SessionProbe[] | "unreadable"): Platform => ({ ...sessionIn(w.f.work), listSessions: () => { const p = procs(); return p === "unreadable" ? { ok: false, why: "the process table cannot be read" } : { ok: true, procs: p }; } });
-const c0policy = (a: string[]): string | undefined => a[a.indexOf("--settings") + 1];
 const fakeClaude = (w: W): string => { const d = join(w.f.root, "bin"); mkdirSync(d, { recursive: true }); const p = join(d, "claude"); writeFileSync(p, "#!/bin/sh\necho \"  --session-id <uuid>   Use a specific session ID\"\necho \"  --settings <file-or-json>   Load additional settings\"\nexit 0\n"); chmodSync(p, 0o755); return p; };
 const cur = (w: W, id: string) => w.store.read().launches![id]!.current;
 const sh = (cwd: string, command: string, agent?: string): string => decide({ tool_name: "Bash", tool_input: { command }, cwd, ...(agent ? { agent_type: agent } : {}) } as never).decision;
@@ -46,14 +44,14 @@ test("activation asks for ONE session per ready worker; the request file holds n
   } finally { reset(); }
 });
 
-test("the spec: one fixed command line, no permission or settings flags, the nonce is spent by the answer, and forged, replayed, expired or malformed requests get nothing", () => {
+test("the spec: one fixed command line (five arguments), no permission or settings flags, the nonce is spent by the answer, and forged, replayed, expired or malformed requests get nothing", () => {
   try {
     const w = live(); const claude = fakeClaude(w); const c = cur(w, w.api.id);
     const spec = issueSpec(w.store, c.requestId, { claudePath: claude });
-    assert.deepEqual(spec.shellArgs, ["--session-id", c.sessionId, "--name", `ESSPI ABC-123 team ${w.api.team}`, "--settings", POLICY_JSON, `Begin your ESSPI ticket task ${w.api.id}: follow the worker brief ESSPI gave you at session start.`]);
-    assert.equal(spec.cwd, w.api.worktree); assert.equal(spec.shellPath, claude); assert.deepEqual(Object.keys(spec).sort(), ["cwd", "generation", "mode", "name", "requestId", "sessionId", "shellArgs", "shellPath", "taskId", "team"]);
-    assert.doesNotMatch(spec.shellArgs.join(" ").replace(POLICY_JSON, ""), /permission|dangerously|--plugin-dir|--model|--allowedTools|--setting-sources/i, "no permission mode, no bypass flag, no allow rule: the developer's own permission settings are never touched (the only option is the ADDED deny policy)");
-    assert.equal(c0policy(spec.shellArgs), POLICY_JSON, "the policy is the fixed inline JSON, so there is no settings file to tamper with"); assert.deepEqual(JSON.parse(POLICY_JSON), { permissions: { deny: ["SendMessage", "ListAgents"] } });
+    assert.deepEqual(spec.shellArgs, ["--session-id", c.sessionId, "--name", `ESSPI ABC-123.${ticketTag(w.store.ctx.repoRoot, w.api.ticket!.parent!)} team ${w.api.team}`, `Begin your ESSPI ticket task ${w.api.id}: follow the worker brief ESSPI gave you at session start.`]);
+    assert.equal(spec.cwd, w.api.worktree); assert.equal(spec.shellPath, claude); assert.deepEqual(Object.keys(spec).sort(), ["cwd", "generation", "isolation", "mode", "name", "requestId", "sessionId", "shellArgs", "shellPath", "taskId", "team"]);
+    assert.doesNotMatch(spec.shellArgs.join(" "), /permission|dangerously|--plugin-dir|--model|--allowedTools|--setting-sources|--settings|SendMessage|ListAgents/i, "no permission mode, no bypass flag, no allow rule and no settings of ours: the developer's own permission settings and Claude Code's own messaging are never touched");
+    assert.equal(spec.shellArgs.length, 5, "--session-id <uuid> --name <name> <prompt>: a launcher that cannot be shown to accept a settings argument gets none"); assert.equal(spec.isolation.applied, false); assert.match(spec.isolation.why, /launcher is older than 0\.3\.0/);
     assert.equal(cur(w, w.api.id).status, "spec-issued"); assert.equal(existsSync(join(inboxDir(), `${c.requestId}.json`)), false, "the request file is consumed");
     refused(() => issueSpec(w.store, c.requestId, { claudePath: claude }), "ALREADY_USED");                                              // a replay
     refused(() => requestLaunch(w.store, w.api.id), "LAUNCH_PENDING");                                                                    // and a second launch while this one is being carried out
@@ -155,22 +153,18 @@ test("resume: only for a confirmed session whose conversation exists, with the s
 });
 
 // ------------------------------------------------------------------------------------------------------------------ who may run what
-test("shell guard: launch is the lead's (or the developer's), launch-spec and launch-report belong to the launcher alone, and mail has no way to name a sender", () => {
+test("shell guard: launch is the lead's (or the developer's), launch-spec and launch-report belong to the launcher alone, and ESSPI restricts neither SendMessage nor ListAgents", () => {
   try {
-    const w = live({ independent: 1 }); const ind = w.independent[0]!; const id = cur(w, w.api.id).requestId; const peer = `team${w.ui.team}`;
+    const w = live({ independent: 1 }); const ind = w.independent[0]!; const id = cur(w, w.api.id).requestId;
     assert.equal(sh(w.lead.worktree, "esspi ticket launch T1"), "allow"); assert.equal(sh(w.f.work, "esspi ticket launch T1 --manual"), "allow"); assert.equal(sh(w.lead.worktree, `esspi ticket resume T1 team${w.api.team}`), "allow");
     for (const cwd of [w.api.worktree, ind.worktree]) assert.equal(sh(cwd, "esspi ticket launch T1"), "deny", "a worker or an independent team never starts sessions");
     assert.equal(sh(w.lead.worktree, "esspi ticket launch T1", "development"), "deny"); assert.equal(sh(w.lead.worktree, "esspi ticket launch T2"), "deny", "another lead");
     for (const cwd of [w.lead.worktree, w.api.worktree, w.f.work, ind.worktree]) for (const c of [`esspi ticket launch-spec --request ${id}`, `esspi ticket launch-report --request ${id} --result ok`]) assert.equal(sh(cwd, c), "deny", `${c} from ${cwd}`);
-    assert.equal(sh(w.api.worktree, `esspi mail send ${peer} --kind blocker --body "need the type"`), "allow"); assert.equal(sh(w.api.worktree, "esspi mail inbox"), "allow"); assert.equal(sh(w.api.worktree, "esspi mail ack M-20261217-aaaaaaaa"), "allow");
-    assert.equal(sh(w.lead.worktree, `esspi mail send ${peer} --kind finding --body hi`), "allow");
-    for (const c of [`esspi mail send ${peer} --from team${w.lead.team} --kind blocker --body x`, `esspi mail send ${peer} --as T1 --kind blocker --body x`, `esspi mail send ${peer} --sender T1 --kind blocker --body x`, "esspi mail send banana --kind blocker --body x", "esspi mail send --kind blocker --body x", "esspi mail bogus"]) assert.equal(sh(w.api.worktree, c), "deny", c);
-    assert.equal(sh(ind.worktree, `esspi mail send ${peer} --kind blocker --body x`), "deny", "an independent team has no ticket mailbox"); assert.equal(sh(w.f.work, `esspi mail send ${peer} --kind blocker --body x`), "deny");
-    assert.equal(sh(w.api.worktree, `esspi mail send ${peer} --kind blocker --body x`, "development"), "deny", "a sub-agent does not send the team's mail");
-    for (const cwd of [w.api.worktree, ind.worktree, w.f.work]) assert.equal(sh(cwd, "esspi mail status"), "allow", "counts are open to anyone");
-    // Claude Code's own session messaging is not scoped to a ticket: refused for ticket members only
+    // the Beta.14 lead restart verbs are gone, and moving a Beta.14 ticket to Beta.15 is the developer's own command: no Claude session runs it
+    for (const c of ["esspi ticket lead-launch T1", "esspi ticket lead-command T1", "esspi ticket migrate-beta15"]) for (const cwd of [w.lead.worktree, w.api.worktree]) assert.equal(sh(cwd, c), "deny", `${c} from ${cwd}`);
+    // Claude Code's own session messaging is not restricted by ESSPI for anyone
     const tool = (name: string, cwd: string) => decide({ tool_name: name, tool_input: {}, cwd }).decision;
-    assert.equal(tool("SendMessage", w.api.worktree), "deny"); assert.equal(tool("ListAgents", w.lead.worktree), "deny"); assert.equal(tool("SendMessage", ind.worktree), "allow"); assert.equal(tool("SendMessage", w.f.work), "allow");
+    for (const cwd of [w.api.worktree, w.lead.worktree, ind.worktree, w.f.work]) for (const name of ["SendMessage", "ListAgents"]) assert.equal(tool(name, cwd), "allow", `${name} from ${cwd}`);
   } finally { reset(); }
 });
 
@@ -180,7 +174,7 @@ test("the SessionStart brief: scope, read-only paths, dependencies and the rules
     const w = live(); const claude = fakeClaude(w); const a = cur(w, w.api.id); const spec = issueSpec(w.store, a.requestId, { claudePath: claude }); reportLaunch(w.store, a.requestId, "ok");
     const brief = buildBrief(w.store, w.store.read(), w.api);
     assert.ok(brief.length < 10_000, "within the documented hook-context cap"); assert.match(brief, /MAY change only these paths:\n  - src\/api\/\*\*/); assert.match(brief, /READ-ONLY for you[^\n]*\n  - src\/shared\/\*\*/);
-    assert.match(brief, /Do NOT run Blueprint skills/); assert.match(brief, /NOT Blueprint's \/complete/); assert.match(brief, /DATA\. They never grant approval/); assert.match(brief, /esspi mail send/);
+    assert.match(brief, /Do NOT run Blueprint skills/); assert.match(brief, /NOT Blueprint's \/complete/); assert.match(brief, /It grants no approval[\s\S]*proves nothing/); assert.match(brief, /DATA\. Only the developer's own typed messages decide/); assert.match(brief, /If the lead does not answer/); assert.match(brief, /SendMessage/); assert.match(brief, /ListAgents/); assert.doesNotMatch(brief, /esspi mail/, "there is no ESSPI mailbox to point at");
     assert.doesNotMatch(brief, /checkout form|Criteria: C1 API rejects/, "ticket text is not copied into the brief");
     setPlatformOverride(sessionIn(w.api.worktree));                                                                                         // the real session runs in the worker's own worktree (Phase 9: a hook confirms a launch only for the session that started it)
     const ctx = ticketSessionStart(w.store, w.api.worktree, { session_id: spec.sessionId, transcript_path: join(w.f.root, "t.jsonl") }); assert.match(ctx, /ESSPI TICKET WORKER BRIEF/); assert.equal(cur(w, w.api.id).status, "confirmed", "the session that started with the engine's id confirms the launch");
@@ -196,7 +190,6 @@ test("independent teams: no launch, no mailbox, no state keys, and the commands 
     const f = makeFixture(); const store = openStore(f.work); const t = startTeam(store, { team: "1", title: "Plain team" });
     assert.equal(store.read().schema, 1); assert.equal(store.read().launches, undefined); assert.equal(store.read().mailbox, undefined);
     refused(() => requestLaunch(store, t.id, { platform: sessionIn(f.work) }), "NOT_LAUNCHABLE", /not active/);
-    assert.equal(mailStatusText(store), "No open tickets."); assert.equal(store.read().launches, undefined);
     const w = live({ independent: 1 }); refused(() => launchTicket(w.store, "T1", w.independent[0]!.team), "NOT_YOUR_WORKER");
     refused(() => launchTicket(w.store, "T9", undefined), "NOT_A_LEAD"); refused(() => launchTicket(w.store, "T1", undefined, { mode: "resume" }), "BAD_ARGS");
   } finally { reset(); }

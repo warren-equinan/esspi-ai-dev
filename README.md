@@ -2,13 +2,13 @@
 
 **Plan, develop, test and review software with Claude Code and AI Blueprint.**
 
-`0.1.0-beta.14` · Developer preview · GitHub & Bitbucket Cloud
+`0.1.0-beta.15` · Developer preview · GitHub & Bitbucket Cloud
 
 ESSPI AI-Dev is a Claude Code plugin that turns tasks into approved plans, coordinates AI development teams, verifies changes and prepares pull requests (PRs).
 
 You stay in control of the important decisions. ESSPI never automatically merges a pull request.
 
-| Independent Team Development | Automatic Ticket Delegation (new in Beta.14) |
+| Independent Team Development | Automatic Ticket Delegation |
 | --- | --- |
 | Assign a task to a team yourself. | Give ESSPI a ticket and let it decide how to divide the work. |
 | Different teams work on different tickets. | Multiple teams can work on the same ticket. |
@@ -16,7 +16,7 @@ You stay in control of the important decisions. ESSPI never automatically merges
 
 Both modes can run in the same repository.
 
-> **Beta status:** Beta.14 has passed offline regression and simulated end-to-end tests. The complete workflow in real Claude Code and VS Code sessions still needs manual validation. Start with a test project.
+> **Beta status:** Beta.15 passed the offline regression (877 tests) and simulated end-to-end tests. It replaces the ESSPI mailbox with Claude Code's own messaging (`SendMessage` / `ListAgents`) and installs the VS Code launcher from `/esspi-ai-dev:setup`. **Still pending manual validation: real message delivery between Claude Code sessions, the automatic launcher installation in a real VS Code, and a live ticket run.** Start with a test project and use the [Beta.15 manual testing checklist](docs/BETA15-MANUAL-TESTING.md).
 
 ## Getting started
 
@@ -38,7 +38,7 @@ After setup, see [AI agents](#ai-agents), [Live Monitor](#live-monitor) and [Com
 | [Git](https://git-scm.com/downloads) | Manages branches, worktrees and repository changes. |
 | [Node.js](https://nodejs.org/) | Runs the ESSPI engine. Use Node.js 22.18 or newer. |
 | [GitHub CLI](https://cli.github.com/) | Required if your project uses GitHub. |
-| [VS Code](https://code.visualstudio.com/) | Required only for automatic integrated terminal launching with the ESSPI companion extension. |
+| [VS Code](https://code.visualstudio.com/) | Needed only for Automatic Ticket Delegation. `/esspi-ai-dev:setup` installs the ESSPI Launcher into it, so the `code` command must work (in WSL, use VS Code with the WSL extension). |
 
 Use Git 2.38 or newer. In your normal terminal, check your installations:
 
@@ -48,7 +48,10 @@ git --version
 node --version
 ```
 
-**Windows users:** Use WSL2 for Automatic Ticket Delegation. Install the tools and configure credentials inside WSL.
+**Windows users:**
+
+- **Independent teams** can also be used in native Windows (PowerShell); the maintainers have not validated them there. See [Platform support](#platform-support).
+- **Automatic Ticket Delegation** needs Linux or **WSL2**. Install the tools and configure your credentials inside WSL. Windows and WSL do not share SSH keys or agents.
 
 ## 2. Connect to GitHub or Bitbucket
 
@@ -221,6 +224,10 @@ Use this format (replace the placeholders yourself, and merge the entry if a cre
 
 Keep the file private and outside your repository. Never paste the token into Claude Code. The repository key does not limit the token’s permissions on Bitbucket.
 
+**Using a repository access token instead?** If your Bitbucket plan offers **Repository settings → Access tokens**, you can create one there. Give it **Repositories: Read** and **Pull requests: Read and Write**, and nothing else. In the credential file use `"type": "repository-access-token"` and omit `email`. ESSPI has not verified this token type live; if the menu does not exist on your plan, use the API token above. Details: [Bitbucket advanced guide](docs/BITBUCKET-ADVANCED.md#token-types-the-full-story).
+
+**Enable Bitbucket Pipelines (optional, done by you).** ESSPI never turns Pipelines on and never changes repository settings. To get CI results in the Live Monitor, open your repository in Bitbucket, go to **Repository settings → Pipelines → Settings**, and switch **Enable Pipelines** on. During setup ESSPI can propose a `bitbucket-pipelines.yml` that runs your project's test command; it is included in the setup PR only after you approve it. Without a pipeline, CI is shown as **unknown** and the project is still ready. See [Bitbucket setup](docs/BITBUCKET-SETUP.md).
+
 **Bitbucket is ready for setup when:** Git access works and the credential file is configured. After installing ESSPI, its setup command checks API read access. PR write access is confirmed when you first approve publishing.
 
 More details: [Bitbucket setup guide](docs/BITBUCKET-SETUP.md) · [Atlassian API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/) · [Token permissions](https://support.atlassian.com/bitbucket-cloud/docs/api-token-permissions/).
@@ -249,7 +256,7 @@ For a private marketplace, your own Git credentials must be able to read the rep
 claude plugin list
 ```
 
-Look for `esspi-ai-dev@esspi-marketplace`, enabled, at version `0.1.0-beta.14`. Restart Claude Code if it is already running.
+Look for `esspi-ai-dev@esspi-marketplace`, enabled, at version `0.1.0-beta.15`. Restart Claude Code if it is already running.
 
 Already installed? Go to [Updating ESSPI](#updating-esspi). Do not add both marketplace sources: they share the same marketplace name.
 
@@ -268,15 +275,23 @@ Inside Claude Code, run:
 /esspi-ai-dev:setup
 ```
 
-ESSPI checks Git, AI Blueprint and your project’s build and test commands. Approve any required setup changes yourself. If ESSPI creates a setup PR, review and merge it before developing.
+ESSPI checks Git, AI Blueprint, your project’s build and test commands, and the ESSPI VS Code Launcher. Approve any required setup changes yourself. If ESSPI creates a setup PR, review and merge it before developing.
 
 **Continue when ESSPI reports that the project is ready.** You can run setup again when you need to recheck the project.
+
+**The VS Code launcher is installed for you.** The launcher (extension `esspi-local.esspi-launcher`) opens the worker terminals of Automatic Ticket Delegation. It ships inside the plugin, so there is nothing to download. Setup shows an **ESSPI Launcher** section that says whether it will install, update or leave the extension alone, and which package (version and SHA-256 checksum) it would install. It is part of the same **Setup Approval**: type the `/esspi-ai-dev:setup approve <id>` line that ESSPI shows. No PR, branch or commit is involved for the launcher.
+
+- ESSPI installs only the bundled package with `code --install-extension`. It never downgrades a newer version and never changes your VS Code settings.
+- To skip it, run `esspi setup-check --without-launcher` yourself (to ask again later: `--with-launcher`). This is a developer-only command: see [where `esspi` commands run](#common-commands). Independent teams never need the launcher.
+- After installing, reload the VS Code window and open the project (or one of its worktrees) in it. ESSPI reports **installed** and **activated** separately: activated means the extension is running and has reported this project.
+- If installation fails or `code` is not found, nothing else is affected. See [the fallback](#vs-code-launcher).
+- This automatic installation has not yet been validated in a real VS Code. Check **ESSPI Launcher** in your Extensions panel after setup.
 
 ## 5. Start development
 
 ### Option A — Independent teams
 
-Best for separate tasks that can be developed independently. No VS Code companion extension required.
+Best for separate tasks that can be developed independently. No VS Code launcher required.
 
 Inside Claude Code, start Team 1:
 
@@ -300,17 +315,11 @@ flowchart LR
 
 **What happens next:** Review the plan → approve it → development and verification → review the local preview → approve PR creation → ESSPI runs Blueprint completion and opens the PR → you review and merge it.
 
-### Option B — Automatic Ticket Delegation (Beta.14)
+### Option B — Automatic Ticket Delegation
 
 Best for larger tickets that can be split into separate pieces. ESSPI decides whether to use one worker or several, based on the work involved.
 
-**Before using this mode:** use Linux or WSL, and install the companion extension below if you want the workers to open in VS Code automatically. For collaborative ticket sessions, ESSPI requires the native messaging tools to be restricted by default. To start a dedicated ticket-lead session with those restrictions, run this in your Linux / WSL terminal:
-
-```bash
-claude --settings '{"permissions":{"deny":["SendMessage","ListAgents"]}}'
-```
-
-This does not change your global settings. If Claude is already running, follow ESSPI’s lead restart instructions when requested. Live enforcement and resume behavior still need manual validation.
+**Before using this mode:** use Linux or WSL, run `/esspi-ai-dev:setup` (it installs the [VS Code launcher](#vs-code-launcher)) and use Claude Code 2.1.224 or newer. You do not need a special lead session or any restart: start the ticket from your ordinary Claude Code session.
 
 Create a Markdown ticket file, for example `ticket/search.md`. Keep your baseline clean before starting; save the ticket as part of your prepared project rather than leaving unrelated edits in the checkout.
 
@@ -339,7 +348,9 @@ To limit the number of workers for this ticket (within the repository's configur
 /esspi-ai-dev:ticket ticket/search.md --max-teams 2
 ```
 
-Approve the combined plan. ESSPI assigns available workers, creates their worktrees and manages dependencies. Workers communicate through its mailbox, which can wake idle sessions when important messages arrive.
+Approve the combined plan. ESSPI assigns available workers, creates their worktrees and manages dependencies. The lead and the workers talk to each other through **Claude Code's own messaging**: `ListAgents` finds the other sessions and `SendMessage` writes to them. ESSPI no longer has its own mailbox or wake-up mechanism. Each worker is told the exact names and folders of the other members of its ticket.
+
+**Messages are notes, not authority.** A message can never approve a plan, change a team's scope, mark work as done or merge anything. Only ESSPI's own state and your typed approvals do that, and the lead relays important ESSPI events to the workers in plain messages. Beta.15 does not restrict `SendMessage` or `ListAgents`. It only asks launched sessions to isolate themselves from your other, unrelated Claude Code sessions. Whether messages are actually delivered between sessions, and whether a session stays within its recipient list, has **not** been validated in real sessions yet. Run `esspi ticket messaging` to see what ESSPI can tell about messaging on your machine.
 
 ```mermaid
 flowchart TD
@@ -347,8 +358,9 @@ flowchart TD
     L --> A[Your plan approval]
     A --> W1[Worker 1]
     A --> W2[Worker 2]
-    W1 <--> M[Ticket mailbox]
-    W2 <--> M
+    W1 <-->|SendMessage / ListAgents| W2
+    L <-->|SendMessage / ListAgents| W1
+    L <-->|SendMessage / ListAgents| W2
     W1 --> I[Parent branch integration]
     W2 --> I
     I --> V[Verification and preview]
@@ -361,16 +373,20 @@ If a ticket does not benefit from a split, ESSPI uses the ordinary single-worker
 
 Independent teams can keep working while a collaborative ticket runs. ESSPI does not reuse occupied team slots. The ticket lead has its own identity (`T1`, `T2`, etc.).
 
-## VS Code companion extension
+## VS Code launcher
 
-ESSPI Launcher opens interactive worker terminals in the correct worktrees. Independent teams do not need it.
+The ESSPI Launcher opens interactive worker terminals in the correct worktrees. Independent teams do not need it.
 
-1. Open the [ESSPI GitHub releases page](https://github.com/warren-equinan/esspi-ai-dev/releases) and locate the Beta.14 launcher `.vsix` asset, if published. Alternatively, obtain the verified package from your maintainer.
-2. Open VS Code in your project (connect to WSL first if applicable).
-3. Open the Command Palette (`Ctrl+Shift+P`). Select **Extensions: Install from VSIX...** and choose the downloaded file.
-4. Confirm **ESSPI Launcher** appears in Extensions. Reload the VS Code window if needed.
+**Automatic (default).** `/esspi-ai-dev:setup` installs and later updates the launcher from the copy bundled in the plugin, under your Setup Approval (see [step 4](#4-set-up-your-project)). To update it after a plugin update, run `/esspi-ai-dev:setup` again: it proposes the new package, and you approve it. Reload the VS Code window afterwards. Setup never installs anything you did not approve and never downgrades.
 
-For later updates, install the new VSIX in the same way. To uninstall it, use the Extensions panel. If the extension cannot launch workers, use ESSPI's displayed manual launch or resume instructions; do not start duplicate worker sessions.
+**Manual fallback (only if automatic installation did not work, or you declined it).**
+
+1. Find the package in your plugin installation: `launcher/esspi-launcher-0.3.0.vsix`, with its `manifest.json` (it holds the SHA-256 checksum). A copy is also in `extensions/esspi-launcher/release/` of the plugin repository.
+2. Check the checksum of the file yourself (`sha256sum esspi-launcher-0.3.0.vsix`).
+3. In VS Code (connected to WSL if you use WSL), open the Command Palette (`Ctrl+Shift+P`), choose **Extensions: Install from VSIX...** and select the file. Then reload the window.
+4. Confirm **ESSPI Launcher** appears in Extensions.
+
+To uninstall, use the Extensions panel. If the launcher cannot open workers, use the manual command ESSPI prints (`esspi ticket launch T1 --manual`); do not start duplicate worker sessions.
 
 See [launcher instructions](extensions/esspi-launcher/README.md) for more details.
 
@@ -390,9 +406,9 @@ ESSPI uses a small set of specialist AI agents for both independent teams and co
 Two components coordinate these agents:
 
 - **AI Team Orchestrator:** analyzes the task, coordinates the specialist agents and, in ticket mode, decides whether and how to divide the work among teams.
-- **Main Coordinator (TypeScript):** manages approvals, team slots, worktrees, scheduling, communication, Git operations, monitoring and recovery. It is deterministic code, not another AI agent.
+- **Main Coordinator (TypeScript):** manages approvals, team slots, worktrees, scheduling, Git operations, monitoring and recovery, and it decides every workflow transition. It is deterministic code, not another AI agent. Conversation between sessions is Claude Code's own messaging; it never decides workflow state.
 
-AI Blueprint provides the underlying spec-driven development workflow. In collaborative ticket mode, workers reuse the existing agent capabilities within their assigned scope; the parent owns the shared specification and final Blueprint completion. There is no separate AI agent for the mailbox or the Live Monitor.
+AI Blueprint provides the underlying spec-driven development workflow. In collaborative ticket mode, workers reuse the existing agent capabilities within their assigned scope; the parent owns the shared specification and final Blueprint completion. There is no separate AI agent for messaging or the Live Monitor: sessions talk to each other through Claude Code's own `SendMessage` and `ListAgents`, and ESSPI's TypeScript coordinator remains the only authority on what is allowed.
 
 ## Live Monitor
 
@@ -426,9 +442,9 @@ Branch: feature/improve-homepage-search
 
 *Illustrative detailed view; times and token counts are examples, not measured results.*
 
-### Collaborative ticket view (Beta.14)
+### Collaborative ticket view
 
-Ticket mode adds a shared view of the parent ticket and its assigned workers. You can see which workers are developing, verifying or waiting for a dependency, which changes are ready to integrate, and whether messages are unread or automatic wake-ups have reached their limit.
+Ticket mode adds a shared view of the parent ticket and its assigned workers. You can see which workers are developing, verifying or waiting for a dependency, which changes are ready to integrate, and which worker is waiting for you.
 
 ```text
 ESSPI AI-DEV | TEAM 2                         ● LIVE
@@ -436,13 +452,24 @@ Ticket T1: Product search improvements
 Workers: 2 | Integrated: 0/2
 ───────────────────────────────────────────────────
 Team 1    Verifying
-Team 2    Developing · 1 unread message
+Team 2    AWAITING DEV APPROVAL
 ───────────────────────────────────────────────────
 Activity: Updating search tests
 Branch: worker branch for Team 2
 ```
 
-*Illustrative ticket view, not a screenshot or exact output from a live Beta.14 session. Parent and child rendering still needs manual validation.*
+*Illustrative ticket view, not a screenshot or exact output from a live session. Parent and child rendering still needs manual validation.*
+
+### Awaiting Developer Approval
+
+When a task cannot continue until **you** type an approval, the monitor says so instead of just showing a stage. The compact view shows `AWAITING DEV APPROVAL` and the detailed view, `esspi status` and `esspi pending` show **Awaiting Developer Approval**, followed by the name of the approval, the reason and the exact command to type:
+
+```text
+Awaiting Developer Approval: Plan Approval → /esspi-ai-dev:coordinator team1 approve plan
+Reason: plan v1 is ready for your decision
+```
+
+It is shown per task, so other teams keep working. It appears for Plan Approval, Revision Approval, conflict resolution, PR Creation Approval, completion repair, specification checks and the Setup Approval. It is only a display: it adds no new state or gate, and it disappears by itself once a valid approval has been recorded. A task that is waiting for a dependency, a failed verification, or the merge of its PR on GitHub or Bitbucket is **not** waiting for your approval, and is not shown this way.
 
 ### Monitor commands
 
@@ -464,12 +491,16 @@ The Live Monitor is the terminal display. The background PR monitor is a separat
 
 | When | Your responsibility |
 | --- | --- |
+| Setup approval | Approve the setup changes and, in the same step, the bundled VS Code launcher package (`/esspi-ai-dev:setup approve <id>`). |
 | Plan approval | Confirm the requirements and proposed work. |
 | Revision approval (when required) | Review material changes to the approved plan. |
+| Conflict resolution and completion repair (when required) | Approve the proposed fix before ESSPI applies it. |
 | PR creation approval | Review the verified changes and preview before allowing publishing. |
 | PR merge | Review and merge through GitHub or Bitbucket yourself. |
 
 Type the approval command that ESSPI displays yourself. Do not ask an AI agent to approve on your behalf. ESSPI uses approval and session checks; these are guardrails, not a replacement for repository protection rules.
+
+**Developer approval requirements.** An approval counts only if it comes from a message that **you typed** in the Claude Code prompt. A message from another session, an agent, or a tool result can never approve anything, even if it contains the exact command. Because Claude Code's native messaging can deliver text from other sessions, newer Claude Code versions mark where each message came from; when ESSPI cannot confirm that your message came from you, for example in a session that does not mark the origin of messages, it **refuses and records nothing**. The operation keeps waiting and the message is not used up. Update Claude Code, restart the session and type the approval again. Developer-only commands, the setup choice about the launcher among them, are refused to Claude sessions the same way.
 
 ## Common commands
 
@@ -486,11 +517,19 @@ Run these inside Claude Code unless marked otherwise.
 | `/esspi-ai-dev:monitor enable` | Turn on the Live Monitor. |
 | `/esspi-ai-dev:monitor disable` | Turn off the Live Monitor display. |
 | `esspi status` | Inspect workflow state through the ESSPI engine in Claude Code. |
+| `esspi pending` | List what is waiting for your approval and the exact command to type. |
 | `esspi report T1` | Inspect a collaborative ticket report through the engine. |
 | `esspi metrics T1` | Inspect ticket metrics through the engine. |
-| `claude --resume` | Resume a Claude conversation (normal terminal). For ticket workers and restricted leads, use ESSPI's specific resume instructions. |
+| `esspi ticket messaging` | Show what ESSPI can tell about Claude Code's native messaging on this machine (read-only). |
+| `esspi setup-check` | Recheck setup and the VS Code launcher without changing anything. |
+| `esspi doctor` | Check the health of the active teams' worktrees. |
+| `esspi recover team1 --dry-run` | Preview the recovery of a team whose worktree is missing; run it without `--dry-run` from the main checkout when the preview looks right. |
+| `esspi ticket resume T1 team2` | Restart a worker session ESSPI reports as stopped (`--manual` prints a command to run yourself). |
+| `claude --resume` | Resume a Claude conversation (normal terminal). For ticket workers, use ESSPI's specific resume instructions. |
 
 See the [full command reference](docs/ADVANCED-COMMANDS.md). The `esspi` executable is provided in the Claude Code plugin environment, not necessarily in your normal terminal.
+
+**Developer-only commands** (`esspi setup-check --without-launcher`, `esspi ticket migrate-beta15`, `esspi ticket messaging-record`) are refused to Claude sessions on purpose. Run them yourself in a normal terminal, using the plugin's file by its full path: `~/.claude/plugins/cache/esspi-marketplace/esspi-ai-dev/<version>/bin/esspi` (Node.js 22.18 or newer; replace `<version>` with the folder shown there).
 
 ## Updating ESSPI
 
@@ -503,11 +542,13 @@ claude plugin update esspi-ai-dev@esspi-marketplace
 claude plugin list
 ```
 
-Close active sessions at a safe checkpoint, then restart Claude Code so new sessions load the updated plugin. Update the companion extension separately if needed.
+Close active sessions at a safe checkpoint, then restart Claude Code so new sessions load the updated plugin. Then run `/esspi-ai-dev:setup` in each project: if the plugin carries a newer ESSPI Launcher, setup proposes updating it, and you approve it as part of the Setup Approval. Reload the VS Code window afterwards.
 
 If your marketplace uses Bitbucket, the release must be present on Bitbucket. Updating GitHub alone does not update that marketplace.
 
-Keep existing task state when updating. Beta.13 cannot operate on Beta.14 collaborative ticket state. Do not edit state files manually or assume a downgrade is safe after finishing a ticket.
+Keep existing task state when updating. Do not edit state files manually. Beta.13 cannot operate on Beta.14 or Beta.15 ticket state, and there is no downgrade once a repository holds ticket data.
+
+**Moving from Beta.14 to Beta.15:** close every Beta.14 session first. If a Beta.14 ticket is unfinished, a developer runs `esspi ticket migrate-beta15` once (a byte-exact backup of the earlier state is kept). The ESSPI mailbox and its commands (`esspi mail …`), `esspi ticket lead-launch`, the "Restart ticket lead" VS Code command and the `mailbox.*` and `ticket.requireMessagingDeny` settings no longer exist. Leave `SendMessage` and `ListAgents` available in your sessions. See the [migration guide](docs/MIGRATION-BETA15.md).
 
 ## Troubleshooting
 
@@ -519,10 +560,13 @@ Keep existing task state when updating. Beta.13 cannot operate on Beta.14 collab
 | Plugin still shows an old version | Refresh the marketplace, update the plugin, verify its version and restart Claude Code. |
 | `esspi` command not found | Use Claude Code with the plugin loaded; the engine is not normally on your shell PATH. |
 | Setup is not ready | Follow the reported setup checks. Merge an approved setup PR if required, then rerun setup. |
-| Worker terminals do not open | Check the VS Code extension, correct workspace, WSL connection and repository trust. Use ESSPI's manual fallback. |
+| Worker terminals do not open | Run `esspi setup-check` and read its **ESSPI Launcher** section: it says whether the extension is installed and activated. Reload the VS Code window, open the project (or one of its worktrees) in it, and check the WSL connection and repository trust. Otherwise use the manual command from `esspi ticket launch T1 --manual`. |
+| Setup says the launcher is not installed | `code` may not be on your PATH (in WSL, use VS Code with the WSL extension, not the Windows `code`), the bundled package may be invalid, or you declined it earlier (`esspi setup-check --with-launcher` asks again). Or use the [manual fallback](#vs-code-launcher). |
+| "NOTHING WAS RECORDED" after typing an approval | ESSPI could not confirm the message came from you. Update Claude Code, restart the session and type the approval again yourself. |
+| Workers do not answer each other | Run `esspi ticket messaging`. Native messaging needs Claude Code 2.1.224 or newer (2.1.234 on native Windows) and has not been validated live. A message never changes state: use `esspi ticket status T1` for the facts. |
+| `esspi mail` says the mailbox was removed | Correct for Beta.15. Use `ListAgents` and `SendMessage`; see the [migration guide](docs/MIGRATION-BETA15.md). |
 | Folder trust prompt | Review the repository and accept only if you trust it. Normally one acceptance covers its linked worktrees. |
-| Lead session is unrestricted | Follow ESSPI's restricted lead restart instructions, or start a new ticket-lead session with the settings shown above. |
-| A worker stops or conflicts occur | Follow ESSPI's recovery or sync instructions. Do not force-push, manually edit state, or bypass approvals. |
+| A worker stops or conflicts occur | Follow ESSPI's recovery or sync instructions (`esspi doctor`, `esspi recover team1 --dry-run`, `esspi ticket resume T1 team2`). Do not force-push, manually edit state, or bypass approvals. |
 
 See [SSH troubleshooting](docs/SSH-SETUP.md), [GitHub setup](docs/GITHUB-SETUP.md) or [Bitbucket setup](docs/BITBUCKET-SETUP.md) for detailed solutions.
 
@@ -530,12 +574,14 @@ See [SSH troubleshooting](docs/SSH-SETUP.md), [GitHub setup](docs/GITHUB-SETUP.m
 
 | Environment | Independent teams | Automatic Ticket Delegation |
 | --- | --- | --- |
-| Linux | Supported | Beta.14 preview |
-| Windows with WSL2 | Supported | Beta.14 preview |
-| Native Windows | Existing workflow; see platform requirements | Not supported |
+| Linux | Supported | Developer preview |
+| Windows with WSL2 | Supported | Developer preview |
+| Native Windows (PowerShell) | Available (not validated by the maintainers on native Windows) | Not supported |
 | macOS | Existing workflow; see platform requirements | Not supported |
 
-GitHub and Bitbucket Cloud are supported providers. Bitbucket Server / Data Center is not supported. The Linux/WSL environment is the recommended choice for Beta.14.
+Automatic Ticket Delegation needs Linux or WSL2: the developer-approval session proof and the launcher's session checks rely on Linux process information. On native Windows, use independent teams.
+
+GitHub and Bitbucket Cloud are supported providers. Bitbucket Server / Data Center is not supported. The Linux/WSL environment is the recommended choice.
 
 ## How ESSPI works
 
@@ -547,9 +593,11 @@ The plugin's safeguards help enforce the workflow, but do not isolate arbitrary 
 
 | Guide | What it covers |
 | --- | --- |
-| [Manual testing](docs/BETA14-MANUAL-TESTING.md) | Try Beta.14 in a separate test project. |
-| [Architecture](docs/ARCHITECTURE.md) | Agents, coordinator and development workflows. |
-| [Configuration](docs/ADVANCED-CONFIGURATION.md) | Team limits, mailbox settings and monitoring. |
+| [Beta.14 → Beta.15 migration](docs/MIGRATION-BETA15.md) | What changed, what was removed and how to move over. |
+| [Beta.15 manual testing](docs/BETA15-MANUAL-TESTING.md) | Step-by-step checklist to try the Beta.15 changes in a test project. |
+| [Beta.14 manual testing](docs/BETA14-MANUAL-TESTING.md) | Historical Beta.14 guide (mailbox-based; Beta.15 differs). |
+| [Architecture](docs/ARCHITECTURE.md) | Agents, coordinator, native messaging and development workflows. |
+| [Configuration](docs/ADVANCED-CONFIGURATION.md) | Team limits, monitoring and the launcher choice. |
 | [Advanced commands](docs/ADVANCED-COMMANDS.md) | Complete command reference. |
 | [Security model](docs/SECURITY-MODEL.md) | Guardrails and limitations. |
 | [Release history](CHANGELOG.md) | Features, fixes and known issues. |

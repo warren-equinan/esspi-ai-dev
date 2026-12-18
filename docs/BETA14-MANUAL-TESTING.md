@@ -1,5 +1,7 @@
 # Beta.14 manual testing guide (developer preview)
 
+> **Historical document: it describes Beta.14.** Beta.15 removes the ESSPI mailbox (`esspi mail ...`), its wake-up and the messaging restrictions, drops *ESSPI: Restart ticket lead* and `esspi ticket lead-launch`, and installs the VS Code launcher (0.3.0) from `/esspi-ai-dev:setup`. The mailbox, wake-up, restricted-lead and `0.2.0` VSIX steps below do **not** apply to Beta.15. See [MIGRATION-BETA15.md](MIGRATION-BETA15.md) and the current checklist, [BETA15-MANUAL-TESTING.md](BETA15-MANUAL-TESTING.md).
+
 Beta.14 was released **without automated live validation**: the 892-test offline and simulated suite passed, and the earlier feasibility experiments proved the mechanisms (VS Code extension activation and terminal launching, interactive `--session-id` sessions, repository-trust inheritance, hook-based wake-up), but **no complete collaborative ticket has been run with a live model by the maintainers.** This guide is what you do to validate it yourself. Nothing here runs automatically. Every step is yours, in your own terminal and Claude Code sessions; every model turn costs tokens on your account.
 
 Scope reminders: **Automatic Ticket Delegation supports Linux and WSL2 only.** Independent teams are the Beta.13 workflow and need neither the VS Code extension nor the mailbox. Use a **disposable project and a throwaway repository** (not your real work), and expect problems; report what you see with the exact message. The command-level reference plan (stages, costs) is [`BETA14-LIVE-VALIDATION-PLAN.md`](BETA14-LIVE-VALIDATION-PLAN.md). Token use is not capped by ESSPI (it cannot stop a model turn); watch Claude Code's own usage display between steps and stop when you want to.
@@ -84,4 +86,4 @@ Pick tickets of the right size: a clearly two-slice ticket for the collaborative
 - **State folder problems:** `esspi doctor team2` and `esspi recover team2 --dry-run` (a worker is an ordinary numbered team to these commands).
 
 ## 7. What to report
-For each failure: the command or step, the exact message, `esspi ticket status T1`, `esspi mail status`, and the relevant lines of the Live Monitor. Do not paste tokens, passwords or private keys. Known limitations are in the [SECURITY-MODEL.md](SECURITY-MODEL.md) and the README ([section 14](../README.md#platform-support)) and the CHANGELOG.
+For each failure: the command or step, the exact message, `esspi ticket status T1`, `esspi ticket messaging` (Beta.14: `esspi mail status`), and the relevant lines of the Live Monitor. Do not paste tokens, passwords or private keys. Known limitations are in the [SECURITY-MODEL.md](SECURITY-MODEL.md) and the README ([section 14](../README.md#platform-support)) and the CHANGELOG.

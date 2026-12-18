@@ -346,14 +346,9 @@ export interface TicketInfo {
   pending?: boolean;
   /** Child (and the parent, for the split it activated): the ticket-branch commit the children were cut from. Child: the ticket-branch head last merged into it, and the head that was verified. */
   forkSha?: string; syncedHead?: string; verifiedHead?: string;
-  /** Phase 6: the messaging restriction last observed on this member's REAL running session (judged from its command line, messaging.ts). Never an approval. */
-  messaging?: { level: "session" | "settings" | "unverified"; at: string; sessionId?: string; why?: string };
-  /** Phase 6: a worker was paused by the engine because its session carried no messaging restriction. A session that proves the restriction resumes it. */
-  policyPaused?: boolean;
-  /** Phase 6, parent: the ticket's own record of the communication policy in force when workers were created (for the report). */
-  policy?: { requireMessagingDeny: boolean; at: string };
-  /** Phase 8, parent: the lead's own Claude Code session as last observed (its id, and the process that carried it): what a restart resumes, and how a still-running one is recognised. */
+  /** Parent: the lead's own Claude Code session as last observed (its id, and the process that carried it): how a still-running lead is recognised. */
   leadSession?: { sessionId?: string; pid?: number; startTime?: string; at: string };
+  // Beta.14 also recorded `messaging`, `policyPaused` and `policy` here (the messaging deny policy). Beta.15 never reads or writes them; they stay in an old state file as history.
 }
 
 /**
@@ -373,12 +368,18 @@ export interface Delegation {
   sig: string;
 }
 
-/** Record of the one-way move to schema 2 (see compat.ts). */
-export interface SchemaMigration { toSchema: 2; at: string; fromRev: number; backup: string; backupSha256: string; by: string }
+/** Record of a one-way move to schema 2 (Beta.14) or schema 3 (Beta.15), see compat.ts. */
+export interface SchemaMigration { toSchema: 2 | 3; at: string; fromRev: number; backup: string; backupSha256: string; by: string; /** The earlier move (schema 2, Beta.14), kept when a state moves on to schema 3. */ previous?: SchemaMigration }
+
+/** Does this state hold collaborative-ticket data in a layout this engine writes (schema 2 from Beta.14, schema 3 from Beta.15)? */
+export const hasTicketSchema = (s: { schema: number }): boolean => s.schema >= 2;
 
 export interface State {
-  /** 1 = Beta.12/13 layout. 2 = a state that holds ticket (Beta.14) data: Beta.13 engines refuse it (see compat.ts) instead of rewriting records they do not understand. */
-  schema: 1 | 2;
+  /**
+   * 1 = Beta.12/13 layout. 2 = a state that holds ticket data written by Beta.14 (Beta.13 engines refuse it). 3 = ticket data written by Beta.15 (native messaging, no mailbox):
+   * Beta.13 and Beta.14 engines refuse it by themselves, so an older session can never operate on a Beta.15 ticket (see compat.ts).
+   */
+  schema: 1 | 2 | 3;
   rev: number;
   repo: RepoMeta | null;
   teams: Record<string, TeamSlot>;
@@ -405,49 +406,13 @@ export interface State {
   /** Beta.14 (schema 2 only). */
   delegations?: Delegation[];
   migration?: SchemaMigration;
-  /** Beta.14 Phase 4 (schema 2 only): the ticket-scoped mailbox and the interactive-session launch records. */
-  mailbox?: MailboxState;
+  /**
+   * Beta.14's ticket mailbox, kept ONLY as history. Beta.15 has no mailbox: it never reads message text from here, never writes here and never delivers from here. The value is
+   * deliberately opaque (`unknown`); the only thing the engine does with it is count (legacy.ts) and keep it byte for byte.
+   */
+  mailbox?: unknown;
   launches?: Record<string, LaunchEntry>;
 }
-
-// ------------------------------------------------------------------------------------------------------------------ Beta.14 Phase 4: mailbox
-/** Kinds a TEAM may send. A ticket's members talk about contracts, blockers and conflicts; routine progress is `status`/`progress` (never wakes anyone). */
-export const AGENT_MAIL_KINDS = ["dependency-request", "contract", "finding", "blocker", "shared-file", "conflict", "integration-feedback", "completion", "escalation", "status", "progress"] as const;
-/** Kinds only the ENGINE sends (a dependency became satisfied in Git, the plan changed, the ticket was cancelled). No agent can send these. */
-export const ENGINE_MAIL_KINDS = ["dependency-satisfied", "pause", "resume", "cancel", "escalation-notice", "handoff-notice"] as const;
-export type MailKind = (typeof AGENT_MAIL_KINDS)[number] | (typeof ENGINE_MAIL_KINDS)[number];
-/** Messages of these kinds never wake a session and need no acknowledgement: they are shown at the next natural interaction and in the live monitor. */
-export const ROUTINE_MAIL_KINDS: readonly MailKind[] = ["status", "progress"];
-
-export interface MailParty { team: string; taskId: string; role: "lead" | "worker" | "engine" }
-export interface MailMessage {
-  id: string; v: 1;
-  /** Strictly increasing over the whole ticket mailbox: delivery order is send order. */
-  seq: number;
-  ticketId: string; kind: MailKind; actionable: boolean;
-  /** Taken from engine state (the caller's own task), never from anything the message says. */
-  from: MailParty; to: { team: string; taskId: string };
-  /** Sanitised text. Untrusted data: it is shown to the recipient as a teammate's note, never as an instruction from the developer. */
-  body: string; bodyHash: string; dedupeKey: string; replyTo?: string; depth: number;
-  /** queued: not yet shown. delivered: shown (at least once) and waiting for an acknowledgement. acked: acknowledged (or routine and shown). closed: ended with the ticket. */
-  status: "queued" | "delivered" | "acked" | "closed";
-  /** Bytes of the body already shown; a message longer than one delivery is shown in ordered parts. */
-  offset: number; deliveries: number; firstDeliveredAt?: string; lastDeliveredAt?: string; ackedAt?: string; escalated?: boolean;
-  /** Set once a delivery was shown again as a reminder: a reminder never wakes a session. */
-  reminder?: boolean;
-  createdAt: string; closedReason?: string;
-}
-export interface WakeRecord {
-  /** Automatic wake-ups this session has used (a wake is a model turn: it is counted, limited and visible). */
-  count: number; lastAt?: string; exhausted?: boolean; exhaustedAt?: string;
-  /** Phase 6: ids of actionable messages whose automatic wake-up was held back by the rate limit (unique, bounded; the messages themselves stay queued). */
-  limited?: string[];
-  /** The one waiter currently armed for this session (a newer one replaces it). */
-  waiter?: { token: string; sessionId?: string; armedAt: string; expiresAt: string };
-}
-/** One delivery that has been chosen and is being handed to a session but is not yet recorded as shown (mailbox.ts, two-phase delivery). */
-export interface MailInflight { token: string; at: string; tier: string; picks: Array<{ id: string; from: number; to: number }> }
-export interface MailboxState { v: 1; seq: number; messages: MailMessage[]; wake: Record<string, WakeRecord>; inflight?: Record<string, MailInflight> }
 
 // ------------------------------------------------------------------------------------------------------------------ Beta.14 Phase 4: launches
 export type LaunchStatus = "requested" | "spec-issued" | "launched" | "confirmed" | "failed" | "superseded";
@@ -460,9 +425,7 @@ export interface LaunchRecord {
   sessionId: string; requestId: string;
   /** sha-256 of the single-use nonce in the request file; the nonce itself is never kept in state. */
   nonceHash: string; expiresAt: string;
-  /** Phase 6: the session-only option the engine put on this session's command line (the policy JSON's sha-256), or absent when it could not (opt-out). */
-  policy?: { sha256: string };
-  /** Phase 8: this launch is the ticket LEAD's restart (not a worker's session). `identity` is what the restarted session's own SessionStart showed: the resumed id kept ("preserved") or a different one ("changed"). */
+  /** Beta.14 only (the lead's restart with the messaging policy, removed in Beta.15): read for old records, never written. */
   role?: "lead"; identity?: "preserved" | "changed"; observedSessionId?: string;
   status: LaunchStatus; requestedAt: string; specAt?: string; reportedAt?: string; reason?: string; confirmedAt?: string; transcript?: string;
   liveness?: { at: string; class: EndClass; note?: string };
@@ -508,8 +471,6 @@ export interface Config {
   conflicts: ConflictConfig;
   /** Collaborative ticket mode (Beta.14). Inert until a ticket is started; independent teams never read it. */
   ticket: TicketConfig;
-  /** Ticket-scoped mailbox limits (Beta.14). Limits shape WHEN and HOW MUCH is delivered; they never cause an actionable message to be dropped. */
-  mailbox: MailboxConfig;
   /** Optional ceiling on development teams working at the same time across the whole repository (tickets and independent teams together). Absent = no ceiling, exactly as in Beta.13. */
   maxActiveTeams?: number;
 }
@@ -517,19 +478,6 @@ export interface Config {
 export interface TicketConfig {
   /** Implementation workers per ticket (the ticket lead is not counted). Default 3, range 1 to 8. */
   maxTeams: number;
-  /** Refuse to launch workers or activate a ticket unless the sessions are really restricted from SendMessage and ListAgents (a session-only deny rule from ESSPI's launch, or the developer's own settings), not just by ESSPI's guard, whose firing for those tools is unverified. Default TRUE since Phase 6; false is an explicit, warned opt-out to the guard-only level. */
-  requireMessagingDeny: boolean;
-}
-
-export interface MailboxConfig {
-  /** Shortest time between two automatic wake-ups of the same idle session. Default 300 seconds, range 30 to 3600. */
-  wakeIntervalSeconds: number;
-  /** Automatic wake-ups one session may receive per ticket. Default 6, range 0 to 50. 0 turns automatic wake-up off (next-interaction delivery still works). When it is used up, pending messages stay queued, are shown as unread in the live monitor, and are delivered at the session's next interaction. */
-  maxWakesPerSession: number;
-  /** Largest message body delivered in ONE wake-up or hook delivery, in bytes. Default 2048, range 256 to 16384. A longer message is split over several deliveries in order; nothing is truncated away or dropped. */
-  maxMessageBytes: number;
-  /** Unread messages one session may have queued. Default 100, range 10 to 1000. Past it the SENDER is told to stop (the message is refused with a reason), so the cap never silently discards anything. */
-  maxQueuedMessages: number;
 }
 
 export interface ConflictConfig {
@@ -567,8 +515,7 @@ export const DEFAULT_CONFIG: Config = {
   minorChange: { maxFiles: 5, maxLines: 150, totalFiles: 10, totalLines: 300, excludePatterns: [] },
   history: { enabled: true, maxRecords: 6, maxChars: 4000, maxCandidates: 24 },
   conflicts: { detect: true, dispatch: "queue", autoMinor: false, syncOpenPrs: "conflicts", comment: true, headless: { maxBudgetUsd: 2, timeoutMinutes: 20, quietSeconds: 120, allowedTools: ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash"] } },
-  ticket: { maxTeams: 3, requireMessagingDeny: true },
-  mailbox: { wakeIntervalSeconds: 300, maxWakesPerSession: 6, maxMessageBytes: 2048, maxQueuedMessages: 100 },
+  ticket: { maxTeams: 3 },
 };
 
 export const teamKey = (n: string | number): string => String(n).replace(/^team/i, "");

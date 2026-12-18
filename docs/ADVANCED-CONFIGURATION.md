@@ -9,7 +9,6 @@ ESSPI works with no configuration. Settings are **defaults built into the plugin
 ```json
 {
   "ticket":  { "maxTeams": 2 },
-  "mailbox": { "wakeIntervalSeconds": 600, "maxWakesPerSession": 4 },
   "maxActiveTeams": 4
 }
 ```
@@ -18,11 +17,6 @@ ESSPI works with no configuration. Settings are **defaults built into the plugin
 | --- | --- | --- | --- |
 | `ticket.maxTeams` | 3 | 1 to 8 | **Maximum worker count** per ticket (the lead is not counted). `--max-teams N` on one ticket can lower it, never raise it |
 | `maxActiveTeams` | unset (no ceiling) | 1 to 64 | **Global active-team limit** across independent teams and ticket workers together; invalid values mean "no ceiling" |
-| `ticket.requireMessagingDeny` | `true` | `true`/`false` | **Messaging restriction**: refuse to activate a ticket or launch workers unless sessions are really restricted from native `SendMessage`/`ListAgents`. Only an explicit `false` opts out to the guard-only level (warned) |
-| `mailbox.wakeIntervalSeconds` | 300 | 30 to 3600 | **Wake-up interval**: shortest time between two automatic wake-ups of one idle session |
-| `mailbox.maxWakesPerSession` | 6 | 0 to 50 | **Maximum automatic wake-ups** per session and ticket; 0 turns automatic wake-up off (delivery at the next interaction still works) |
-| `mailbox.maxMessageBytes` | 2048 | 256 to 16384 | **Message payload limit** per delivery (longer messages are split, never dropped); one message body is capped at 16,384 bytes |
-| `mailbox.maxQueuedMessages` | 100 | 10 to 1000 | Unread messages one session may have queued; past it the sender is refused with a reason |
 | `pollIntervalSeconds` / `prPollSeconds` | 15 / 15 | minimum 5 | How often the monitor fetches the target branch / reads each open PR |
 | `ciRefreshSeconds` | 60 | minimum 15 | Bitbucket: how often settled CI is re-read |
 | `rateBudgetPerHour` | 800 | | Bitbucket API request budget per hour (shared per credential) |
@@ -42,6 +36,10 @@ ESSPI works with no configuration. Settings are **defaults built into the plugin
 
 **Live Monitor settings.** The status line is a user-level Claude Code setting toggled with `/esspi-ai-dev:monitor enable|disable|compact|detailed|status` (detailed is the default); the background PR watcher is `monitorWatcher` above.
 
-**Session recovery settings.** There are no tuning knobs: resume, recovery and the lead restart are commands (`esspi ticket resume`, `esspi ticket lead-launch`, `esspi recover`) and are bounded by the rules described above. The VS Code extension has one setting, `esspi.autoLaunch` (default on).
+**Removed in Beta.15.** The `mailbox.*` keys (`wakeIntervalSeconds`, `maxWakesPerSession`, `maxMessageBytes`, `maxQueuedMessages`) and `ticket.requireMessagingDeny` no longer exist: the mailbox, the wake-up and the messaging deny policy were removed, and ESSPI does not restrict Claude Code's `SendMessage` / `ListAgents`. An old `config.json` that still contains them is not an error: the keys are ignored, and `esspi ticket status` mentions them once. Use the [migration guide](MIGRATION-BETA15.md). There is nothing to configure for native messaging; `esspi ticket messaging` reports what ESSPI can tell about it.
+
+**Launcher setting.** Whether setup offers the VS Code launcher is a choice you make with the developer-only commands `esspi setup-check --without-launcher` and `--with-launcher`; it is kept in ESSPI's own state folder (`launcher-install.json`) and never in a VS Code or Claude Code setting. The environment variable `ESSPI_LAUNCHER_CODE` can name the `code` executable to use (an empty value means "none"; it is meant for tests and unusual installs).
+
+**Session recovery settings.** There are no tuning knobs: resume and recovery are commands (`esspi ticket resume`, `esspi recover`) and are bounded by the rules described above. The VS Code launcher has one setting, `esspi.autoLaunch` (default on).
 
 **Platform requirements:** Node.js 22.18+, Git 2.38+, Claude Code; Linux or WSL2 for tickets (see the platform table in the [README](../README.md)).

@@ -1,14 +1,13 @@
 // Shared scene for the Beta.14 ticket tests: a real repository, a ticket started from a file, a plan naming the split, and workers' commits on real Git.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { recordDecision } from "../plugins/esspi-ai-dev/engine/approval.ts";
 import { advance, openStore, planSubmit, startTeam, verifyRecord } from "../plugins/esspi-ai-dev/engine/coordinator.ts";
 import { setPlatformOverride, type Platform } from "../plugins/esspi-ai-dev/engine/platform.ts";
 import type { SessionProbe } from "../plugins/esspi-ai-dev/engine/compat.ts";
-import { POLICY_JSON } from "../plugins/esspi-ai-dev/engine/messaging.ts";
-import { handoffChild, startTicket } from "../plugins/esspi-ai-dev/engine/ticket.ts";
+import { activateTicket, handoffChild, startTicket } from "../plugins/esspi-ai-dev/engine/ticket.ts";
 import type { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import { commitIn, makeFixture, type Fixture } from "./helpers.ts";
 
@@ -26,8 +25,7 @@ export const refused = (fn: () => unknown, code: string | RegExp, msg?: RegExp):
 
 /** This test process pretends to be one Claude session inside the checkout, running the real engine (the identity check is against the real plugin files). */
 export function sessionIn(cwd: string, others: SessionProbe[] = [], o: { argv?: string[] } = {}): Platform {
-  // By default the fake session was started the way ESSPI starts ticket sessions (the messaging policy on its command line); pass `argv: ["claude"]` for a session started without it.
-  const me: SessionProbe = { pid: 9001, cwd, startTime: "1", cmd: ["claude"], argv: o.argv ?? ["claude", "--settings", POLICY_JSON] };
+  const me: SessionProbe = { pid: 9001, cwd, startTime: "1", cmd: ["claude"], argv: o.argv ?? ["claude"] };
   return { id: "fake", supported: true, diagnostic: () => "", listSessions: () => ({ ok: true, procs: [me, ...others] }), owningSession: () => ({ ok: true, session: me }), isAlive: () => true };
 }
 
@@ -58,3 +56,12 @@ export function ticket(opts: { dependsOn?: string[]; independent?: number; /** A
   return { f, store, lead, started, independent, tf, submit, approve, kids, child, work, verified, writeProposal };
 }
 export const reset = (): void => setPlatformOverride(null);
+
+/** A started ticket with its two workers activated (each has a worktree, a delegation and a pending launch request). */
+export function live(opts: Parameters<typeof ticket>[0] = {}) {
+  const w = ticket(opts); w.submit(); w.approve(); activateTicket(w.store, "T1");
+  return { ...w, api: w.child("api"), ui: w.child("ui") };
+}
+/** Write the repository's config.json. */
+export function setConfig(store: Store, cfg: Record<string, unknown>): void { mkdirSync(store.ctx.stateDir, { recursive: true }); writeFileSync(store.configFile, JSON.stringify(cfg)); }
+export const sec = (n: number): number => n * 1000;

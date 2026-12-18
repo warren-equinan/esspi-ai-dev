@@ -44,4 +44,4 @@ Both sources use the marketplace name `esspi-marketplace`, so only **one** of th
 ```bash
 claude plugin marketplace list
 ```
-For a private GitHub repository Claude Code uses your own Git credentials (an SSH key in your agent, or a credential helper for HTTPS). Update with the two commands in the [README, section 12](../README.md#updating-esspi), then restart Claude Code and check `claude plugin list`. The VS Code companion extension (`.vsix`) and its SHA-256 checksum are in `extensions/esspi-launcher/release/` of the plugin repository (and on the release page once the maintainer publishes it).
+For a private GitHub repository Claude Code uses your own Git credentials (an SSH key in your agent, or a credential helper for HTTPS). Update with the two commands in the [README, Updating ESSPI](../README.md#updating-esspi), then restart Claude Code and check `claude plugin list`. The VS Code launcher is installed by `/esspi-ai-dev:setup` from the copy bundled in the plugin; the `.vsix` and its SHA-256 checksum are also in `extensions/esspi-launcher/release/` of the plugin repository for the manual fallback.

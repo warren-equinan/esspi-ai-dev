@@ -63,7 +63,7 @@ test("esspi setup-check: a project that is waiting for the developer's approval 
   assert.match(plain.stdout, /An exit code of 0 only means no problem was found/);
   const json = JSON.parse(run("--json").stdout);
   assert.equal(json.ready, false);
-  assert.ok(json.waiting && /approval/.test(json.waiting.message), JSON.stringify(json.waiting));
+  assert.ok(json.waiting && /Awaiting Developer Approval/.test(json.waiting.message), JSON.stringify(json.waiting));
 });
 
 test("esspi setup-check --apply while setup is still waiting saves nothing and exits 5 ('not saved yet'), distinct from 2 (blockers)", () => {
@@ -72,7 +72,7 @@ test("esspi setup-check --apply while setup is still waiting saves nothing and e
   recordAuthorization(store, { action: "setup-apply", scope: "*", flags: [] });
   const r = spawnSync(process.execPath, [BIN, "setup-check", "--apply", "--no-blueprint-cli", "--no-network"], { cwd: f.work, encoding: "utf8", env: { ...process.env, ESSPI_STATE_HOME: f.stateHome } });
   assert.equal(r.status, 5, r.stdout + r.stderr);
-  assert.match(r.stdout, /Not saving yet: .*waiting for your approval/);
+  assert.match(r.stdout, /Not saving yet: .*Awaiting Developer Approval/);
   assert.match(r.stdout, /Exit code 5 means "not saved yet, still waiting"/);
   assert.doesNotMatch(r.stdout, /Saved non-secret repository metadata/);
 });

@@ -93,7 +93,7 @@ const GH_WRITE: Record<string, string[] | "*"> = {
   repo: ["create", "delete", "edit", "rename", "archive", "unarchive", "fork", "sync", "deploy-key"], auth: ["login", "logout", "refresh", "token", "setup-git", "switch"],
 };
 const DYN_VERBS = new Set(["push", "merge", "send-pack", "receive-pack", "http-push", "publish"]);
-const ESSPI_DYN_VERBS = new Set(["ticket", "integrate", "handoff", "launch-spec", "launch-report", "lead-launch", "sync-child", "verify-record", "complete-begin", "complete-record", "advance", "cancel", "stop", "resume", "approve", "activate"]);
+const ESSPI_DYN_VERBS = new Set(["ticket", "integrate", "handoff", "launch-spec", "launch-report", "migrate-beta15", "sync-child", "verify-record", "complete-begin", "complete-record", "advance", "cancel", "stop", "resume", "approve", "activate"]);
 
 const CLI_RULES: Record<string, { roles: Array<string | null>; why: string }> = {
   "verify-record": { roles: ["verification", "advanced-review"], why: "Verification results must come from the independent Verification Agent." },
@@ -235,7 +235,7 @@ export function analyzeShell(cmd: string, c: ShellCtx, depth = 0): string | null
       else if (HTTP_CLIENTS.has(tool)) { const r = netVerdict(tool, args, words); if (r) return r; }
       else if (BB_CLI_TOOLS.has(tool)) { const r = bbCliVerdict(tool, args); if (r) return r; }
       else if (tool === "esspi") { const r = esspiVerdict(args, c, bound); if (r) return r; }
-      if (/(?:^|\/)hooks\/(?:approvals|guard|monitor|session-start|ticket-mail|ticket-wake)\.mjs$/.test(words[i]!)) return refusal({ blocked: "a command that runs one of ESSPI's hook scripts", rule: "hooks are run by Claude Code, never by an agent", why: "a hook script run by hand would take whatever the shell feeds it as if the developer or Claude Code had sent it (an approval, a session start)", instead: "operate ESSPI through the 'esspi' command", noApprovalCommand: true });
+      if (/(?:^|\/)hooks\/(?:approvals|guard|monitor|session-start|ticket-session|ticket-mail|ticket-wake)\.mjs$/.test(words[i]!)) return refusal({ blocked: "a command that runs one of ESSPI's hook scripts", rule: "hooks are run by Claude Code, never by an agent", why: "a hook script run by hand would take whatever the shell feeds it as if the developer or Claude Code had sent it (an approval, a session start)", instead: "operate ESSPI through the 'esspi' command", noApprovalCommand: true });
       if (/(?:^|\/)engine\/(?:cli|coordinator|approval|state|workflow|guard|hooks|httpworker|httpsync|httpallow|credentials|ratebudget|bitbucket|provider|hosting)\.ts$|esspi-ai-dev\/engine\b/.test(words[i]!) || /CLAUDE_PLUGIN_ROOT/.test(words[i]!)) return refusal({ blocked: "a command that names one of ESSPI's engine files (running, importing or reading it in the shell)", rule: "ESSPI is operated only through the 'esspi' command", why: "running or importing an engine file would skip the checks that command makes, and the shell cannot tell a read from a run", instead: "use the Read tool to read a file, or the 'esspi' command to operate ESSPI", noApprovalCommand: true });
     }
 
@@ -411,23 +411,20 @@ function credentialEnvVerdict(words: string[], dynamic: boolean): string | null 
  */
 function ticketVerdict(words: string[], c: ShellCtx, bound: Task | null): string | null {
   const sub = words[0] ?? "";
-  if (sub === "status") return null;
+  if (sub === "status" || sub === "messaging") return null;                           // read-only views: what ESSPI can tell about native messaging never depends on, or sends, a message
+  // "I saw a message arrive" is the DEVELOPER's observation: a Claude session writing it would only record its own claim.
+  if (sub === "messaging-record") return `'esspi ticket messaging-record' is run by the developer in a terminal of their own, after they saw a message arrive between two sessions. Never from a Claude Code session.`;
   // The launcher's two fixed commands are run by the VS Code extension (a program, not a Claude session). No session, bound or not, has a reason to run them, and a forged request must
   // never be completed from inside one.
   if (sub === "launch-spec" || sub === "launch-report") return `'esspi ticket ${sub}' is run only by ESSPI's VS Code launcher, never from a Claude Code session.`;
-  // The lead's own restart is the DEVELOPER's decision (it ends nothing, but it opens a session in their name): run in a terminal of their own or by the VS Code command, never by a Claude session.
-  if (sub === "lead-launch") return `'esspi ticket lead-launch' is run by the developer in a terminal of their own (or by the VS Code command 'ESSPI: Restart ticket lead'), never from a Claude Code session. Tell the developer to close this session (/exit) and run it.`;
+  // Moving an unfinished Beta.14 ticket to Beta.15 is the DEVELOPER's decision (it needs every Beta.14 session closed first, and it changes the state layout for good): run in a terminal of their own, never by a Claude session.
+  if (sub === "migrate-beta15") return `'esspi ticket migrate-beta15' is run by the developer in a terminal of their own, after closing every Claude session that runs Beta.14, never from a Claude Code session. Tell the developer.`;
   if (sub === "launch" || sub === "resume") {
     if (c.role !== null) return `'esspi ticket ${sub}' is not available to ${c.role}.`;
     if (bound && !isLeadId(bound.team)) return `'esspi ticket ${sub}' belongs to the ticket lead or to the developer; this session is ${isChild(bound) ? "a ticket worker" : `team ${bound.team}`}. A worker never starts sessions.`;
     return bound ? teamRefProblem(`ticket ${sub}`, words.slice(1, 2), { team: bound.team, id: bound.id }) : null;
   }
-  if (sub === "lead-command") {                                                                                    // prints the command that restarts the LEAD's conversation with the messaging policy
-    if (c.role !== null) return `'esspi ticket ${sub}' is not available to ${c.role}.`;
-    if (bound && !isLeadId(bound.team)) return `'esspi ticket ${sub}' belongs to the ticket lead or to the developer; this session is ${isChild(bound) ? "a ticket worker" : `team ${bound.team}`}.`;
-    return bound ? teamRefProblem(`ticket ${sub}`, words.slice(1, 2), { team: bound.team, id: bound.id }) : null;
-  }
-  if (!["start", "activate", "handoff", "integrate", "sync-child"].includes(sub)) return `'esspi ticket ${sub}' is not a ticket command (start, activate, handoff, integrate, sync-child, lead-command, lead-launch, launch, resume, status).`;
+  if (!["start", "activate", "handoff", "integrate", "sync-child"].includes(sub)) return `'esspi ticket ${sub}' is not a ticket command (start, activate, handoff, integrate, sync-child, launch, resume, status, messaging).`;
   if (c.role !== null) return `'esspi ticket ${sub}' is not available to ${c.role}. Ticket operations are run by the orchestrator session only.`;
   const lead = bound !== null && isLeadId(bound.team), worker = bound !== null && isChild(bound);
   if (sub === "start") return bound ? "A ticket is started from the developer's main checkout, not from inside a team's or a ticket's worktree." : null;
@@ -439,34 +436,15 @@ function ticketVerdict(words: string[], c: ShellCtx, bound: Task | null): string
   return teamRefProblem(`ticket ${sub}`, words.slice(1), { team: bound!.team, id: bound!.id });
 }
 
-/**
- * `esspi mail`: only a ticket member, from its own worktree, and only to a team reference (the engine checks the recipient is in the SAME ticket). There is no way to name the sender:
- * it is whoever's worktree the command runs in, so flags that look like one are refused rather than ignored.
- */
-function mailVerdict(words: string[], raw: string[], c: ShellCtx, bound: Task | null): string | null {
-  const sub = words[0] ?? "status";
-  if (!["send", "inbox", "ack", "status"].includes(sub)) return `'esspi mail ${sub}' is not a mailbox command (send, inbox, ack, status).`;
-  if (sub === "status") return null;
-  if (c.role !== null) return `'esspi mail ${sub}' is not available to ${c.role}. The team's own session sends and reads its mail.`;
-  if (!bound || !(isChild(bound) || isLeadId(bound.team))) return bound ? `Team ${bound.team} is an independent team: it has no ticket mailbox.` : `'esspi mail ${sub}' is run by a ticket member from inside its own worktree.`;
-  if (raw.some((a) => /^--(from|sender|as|team|ticket|to)(=|$)/i.test(a))) return "A message's sender is the member whose worktree runs the command; it cannot be named. Give the recipient as the first word after 'send'.";
-  if (sub === "send") {
-    const r = classifyRef(words[1] ?? "");
-    if (r.kind !== "dev" && r.kind !== "lead" && r.kind !== "task") return "Name the recipient as team<N>, T<n> (the ticket lead) or a task id.";
-  }
-  return null;
-}
-
 function esspiVerdict(args: string[], c: ShellCtx, bound: Task | null): string | null {
   const verb = nonFlags(args)[0];
   if (!verb) return null;
   if (/[$`]/.test(verb)) return "An esspi verb assembled from a variable or substitution is not allowed.";
   if (verb === "ticket") return ticketVerdict(nonFlags(args).slice(1), c, bound);
-  if (verb === "mail") return mailVerdict(nonFlags(args).slice(1), args, c, bound);
   const rule = CLI_RULES[verb];
   if (rule && !rule.roles.includes(c.role)) return `'esspi ${verb}' is not available to ${c.role ?? "this session"}. ${rule.why}`;
   if ((verb === "report" || verb === "metrics") && bound) {
-    // A ticket's report and metrics (plans, every worker's scope findings, mail counts) belong to its lead and to the developer; a worker or an independent team reads neither.
+    // A ticket's report and metrics (plans, every worker's scope findings, old mailbox counts) belong to its lead and to the developer; a worker or an independent team reads neither.
     const r = classifyRef(nonFlags(args)[1] ?? "");
     if (r.kind === "lead" && !(isLeadId(bound.team) && r.id === bound.team)) return refusal({ blocked: `the ${verb} of ticket lead ${r.id}`, rule: "a ticket's report and metrics are read by its own lead and by the developer", state: bound.state, team: bound.team, why: `this session is ${isChild(bound) ? "a ticket worker" : `team ${bound.team}`}`, instead: isChild(bound) ? `use 'esspi report team${bound.team}' for your own task, and 'esspi ticket status' for the ticket` : `run 'esspi ${verb} team${bound.team}'`, noApprovalCommand: true });
   }

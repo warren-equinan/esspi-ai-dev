@@ -9,17 +9,19 @@
 ESSPI is a hybrid:
 
 - **AI agents** (Claude Code sub-agents) do the reasoning: analysing a requirement or ticket, technical planning, implementation and verification.
-- **Deterministic TypeScript** (the *Main Coordinator*, the `esspi` command and Claude Code hooks, with zero runtime dependencies) does everything that must be predictable: workflow state, authorization and approvals, scheduling and dependencies, the mailbox between workers, monitoring, Git and the hosting provider's API. These operations make **no model calls**.
+- **Deterministic TypeScript** (the *Main Coordinator*, the `esspi` command and Claude Code hooks, with zero runtime dependencies) does everything that must be predictable: workflow state, authorization and approvals, scheduling and dependencies, monitoring, Git and the hosting provider's API. Conversation between sessions is **not** part of it: since Beta.15 it is Claude Code's own `SendMessage` / `ListAgents`. These operations make **no model calls**.
 
 **Beta.14 extends Beta.13; it does not replace it.** Everything from Beta.13 (independent parallel teams, completion precheck and repair, dependency preparation, Live Monitor, GitHub and Bitbucket support) works exactly as before and needs none of the new parts. Collaborative tickets are an additional mode that you opt into per ticket with `/esspi-ai-dev:ticket`.
 
+> **Beta.15 (developer preview).** This document describes Beta.15 (`0.1.0-beta.15`). Beta.15 removes the ESSPI mailbox and wake-up mechanism in favour of Claude Code's native messaging, and installs the VS Code launcher from `/esspi-ai-dev:setup`. See [MIGRATION-BETA15.md](MIGRATION-BETA15.md). **Native message delivery between real sessions and the automatic extension installation have not been validated live.**
+>
 > **Developer preview, not live-validated.** Beta.14 passed 892 of 892 offline and simulated tests (real engine and real Git with fake Claude sessions and fake providers), a strict plugin validation and TypeScript type checking, and its mechanisms were proven in earlier live feasibility experiments. **Production live validation of Automatic Ticket Delegation was intentionally deferred to manual developer testing** and has not been done by the maintainers: no complete collaborative ticket has been run with a live model. Use a disposable project first and follow [`BETA14-MANUAL-TESTING.md`](BETA14-MANUAL-TESTING.md). **Automatic Ticket Delegation supports Linux and WSL2 only**; independent-team mode is unchanged. See the [security model](SECURITY-MODEL.md).
 
 ### Components
 
 | Component | Kind | Responsibility |
 | --- | --- | --- |
-| **Main Coordinator** | Deterministic TypeScript (`esspi` CLI + hooks) | Workflow state and schema migration, approvals and authorization, guardrails, delegation authority, dependency scheduling, worker scope enforcement, session management and launching, ticket mailbox and wake-up, parent-branch integration, monitoring, Git, previews, PRs, reports and metrics |
+| **Main Coordinator** | Deterministic TypeScript (`esspi` CLI + hooks) | Workflow state and schema migration, approvals and authorization, guardrails, delegation authority, dependency scheduling, worker scope enforcement, session management and launching, native-messaging briefs and relays (it never routes or reads a message), parent-branch integration, the Awaiting Developer Approval display, VS Code launcher installation under the Setup Approval, monitoring, Git, previews, PRs, reports and metrics |
 | **Team Orchestrator** | AI (the Claude session of each team; the `team` skill) | Runs one team's workflow and calls the agents below. In ticket mode the same orchestrator, running as the **ticket lead** `T<n>` (the `ticket` skill), analyses the ticket and proposes the split; a worker session follows the `ticket-worker` procedure. It is not a new agent |
 | **Setup Agent** | AI | Discover the repository, stack and Blueprint readiness; propose and apply approved setup changes |
 | **Code Scout** (optional) | AI | Read-only exploration of existing code, patterns, reuse and conflicts |
@@ -28,7 +30,8 @@ ESSPI is a hybrid:
 | **Verification Agent** | AI | Independently test and review; never fixes code |
 | **Advanced Review Agent** (optional) | AI | Deeper review when risk justifies it |
 | **AI Blueprint** | External | Specification, build plan and the `/complete` lifecycle that ESSPI drives and validates; ESSPI never edits Blueprint's own files |
-| **VS Code companion extension** (optional) | JavaScript, one file | Opens the interactive terminals of a ticket's workers and restarts the ticket lead on your command. It decides nothing |
+| **VS Code launcher extension** (optional, installed by setup) | JavaScript, one file, bundled in the plugin | Opens the interactive terminals of a ticket's workers. It decides nothing, restarts nothing and touches no setting |
+| **Claude Code native messaging** | Claude Code (`SendMessage`, `ListAgents`) | Conversation between a ticket's lead and workers. ESSPI does not restrict, route, store or wake on it; a message is a note, never an approval |
 | **Hosting providers** | Adapters | GitHub (through `gh`) and Bitbucket Cloud (REST API, your API token) |
 
 ```mermaid
@@ -41,7 +44,9 @@ flowchart TB
       GD[Guardrails and caller authentication]
       DL[Delegation authority and scope enforcement]
       SC[Dependency scheduling and integration]
-      MB[Ticket mailbox and wake-up]
+      NM[Native-messaging briefs and relays]
+      LI[Launcher install under Setup Approval]
+      AD[Awaiting Developer Approval display]
       LM[Live Monitor, reports, metrics]
       GP[Git, previews, PR monitoring]
     end
@@ -49,8 +54,10 @@ flowchart TB
     TO --> AG[Setup, Code Scout, Planning, Development, Verification, Advanced Review agents]
     AG --> BP[AI Blueprint]
     MC --> GH[(GitHub or Bitbucket Cloud)]
-    MC -.->|launch requests| EXT[VS Code extension, optional]
+    MC -.->|launch requests| EXT[VS Code launcher, optional]
     EXT -->|opens terminals| CC
+    LI -->|code --install-extension, bundled VSIX, after Setup Approval| EXT
+    CC <-->|ticket members only, notes not approvals| NM2[Claude Code native messaging: SendMessage and ListAgents]
 ```
 
 **Two ways to work, in the same repository, at the same time.**
@@ -71,7 +78,8 @@ flowchart TD
     ACT --> W2[Worker team 3: own branch and worktree]
     W1 -->|develop, verify, handoff| IN
     W2 -->|develop, verify, handoff| IN
-    W1 <-->|ticket mailbox| W2
+    W1 <-->|SendMessage / ListAgents, native Claude Code| W2
+    L <-->|SendMessage / ListAgents, native Claude Code| W1
     IN[Parent-branch integration: fast-forward only, in plan order] --> IV[Integrated verification and preview]
     IV --> R{PR Creation Approval, typed by you}
     R --> C[Blueprint /complete, once, by the lead]
@@ -84,7 +92,8 @@ flowchart TD
 - **Delegation authority.** A worker acts only under a `Delegation` that the engine **signs** from the plan you approved. It names the worker's owned paths, read-only paths and dependencies. It is **not** a human approval and can never stand in for one.
 - **Worker scope enforcement.** Guardrails refuse edits outside a worker's owned paths, the lead's editing of a worker's area while that worker runs, and git operations that would publish or rewrite refs. Integration re-checks scope from Git itself.
 - **Session management.** The engine knows which Claude sessions exist (a registry with process identity), prevents duplicate sessions for one worker, resumes a worker or the lead in place, and identifies a calling session at the engine boundary for sensitive operations.
-- **Human approval gates.** Plan Approval, Revision Approval, PR Creation Approval and the merge are yours. In Beta.14 the approvals hook records a decision only when it can show the message was typed in a real interactive Claude Code session (see the [security model](SECURITY-MODEL.md)).
+- **Human approval gates.** Setup Approval, Plan Approval, Revision Approval, conflict and completion-repair approvals, PR Creation Approval and the merge are yours. The approvals hook records a decision only when it can show the message was typed by a human in a real interactive Claude Code session; since Beta.15 it also refuses a transcript that cannot show where a message came from when peer messages are possible (see the [security model](SECURITY-MODEL.md)).
+- **The workflow authority is the TypeScript coordinator.** Messages, agent output and hook text are data. State, signed delegations and recorded approvals decide what is allowed.
 
 
 ---
@@ -339,7 +348,7 @@ preview (two teams on distinct ports while a third develops, unverified/stale/fa
 
 **Task history and context retrieval (0.1.0-beta.10, `engine/history.ts`, `historytext.ts`, `outcome.ts`).** History is task-based (unique task id; the team is an attribute, so reusing a team number never overwrites a record). `startTeam` / `activateQueued` call `writeHistoryContext` after the task exists, outside the state lock: `searchHistory` reads LOCAL records from `state.json` (+ `tasks/<id>/` artifacts of the few records shown) and SHARED records from Blueprint archives on the target ref (`git ls-tree` + `git grep -l` prefilter + one `git cat-file --batch`, validated with `splitArchive` and the completion annotation), merges a local task with the archive of its branch, ranks (ticket, files, verified feature identity, words, status, recency), validates freshness against the current target, and renders `history-context.md` (one JSON line per record, within `history.maxChars`). `outcome.json` is written by `removeView` and at every task end, before the monitor view's agent and token data can be deleted. No network beyond the fetch the caller already did; no model call; every failure is a note.
 
-## Collaborative tickets and Automatic Ticket Delegation (0.1.0-beta.14)
+## Collaborative tickets and Automatic Ticket Delegation (introduced in 0.1.0-beta.14)
 Full design and phase-by-phase implementation record: `docs/BETA14-ATD-PROPOSAL.md` (sections 20 to 28). This section is the summary.
 
 **Ownership is unchanged**: the Main Coordinator (deterministic TypeScript, no model calls) enforces; the Team Orchestrator and the agents reason. Beta.14 adds **no new agent**: in ticket mode the Team Orchestrator runs as the **ticket lead** `T<n>` (skill `ticket`), and a worker session follows the internal `ticket-worker` procedure with the same Planning (lead only), Development and Verification agents.
@@ -352,13 +361,25 @@ Full design and phase-by-phase implementation record: `docs/BETA14-ATD-PROPOSAL.
 | Worker scope and parent lock | `workerscope.ts`, `parentlock.ts`, `guard.ts`, `shellguard.ts` | Guardrails refuse out-of-scope edits and git operations that publish or rewrite refs; hand-off and integration re-check scope, contracts and merge provenance from Git |
 | Slots and dependency scheduling | `ticket.ts` | Free numbered slots only (never an occupied one; optional `maxActiveTeams`); dependents start when a dependency is integrated |
 | Integration | `ticket.ts` | `integrate`: per-ticket lock, fast-forward only, `NEEDS_SYNC`/`sync-child`, crash-safe and repeatable |
-| Sessions and launching | `platform.ts`, `sessions.ts`, `launch.ts`, `liveness.ts`, `sessionpolicy.ts`, `messaging.ts` | Linux/WSL `/proc` process identity (executable verified); registry; duplicate prevention; restricted lead restart; the pull-model launch protocol (fixed command, single-use nonce) used by the VS Code extension and by `--manual` |
-| VS Code extension | `extensions/esspi-launcher/` | One dependency-free file that runs the fixed `esspi ticket launch-spec` command and opens terminals; decides nothing; optional |
-| Mailbox and wake-up | `mailbox.ts`, `hookmail.ts`, `hooks/ticket-mail.mjs`, `hooks/ticket-wake.mjs` | Ticket-scoped messages with batching and limits; delivery at prompt, tool call and session start; automatic idle wake through a Claude Code hook |
-| Approval provenance | `provenance.ts`, `hooks.ts`, `approvalcore.ts` | A decision is recorded only if the hook was started by a real interactive session and the typed text is the latest human entry of its transcript; replay ledger; signed `via` on the record |
+| Sessions and launching | `platform.ts`, `sessions.ts`, `launch.ts`, `liveness.ts` | Linux/WSL `/proc` process identity (executable verified); registry; duplicate prevention; the pull-model launch protocol (fixed command, single-use nonce) used by the VS Code launcher and by `--manual` |
+| VS Code launcher | `extensions/esspi-launcher/` (0.3.0) | One dependency-free file that runs the fixed `esspi ticket launch-spec` command and opens terminals; decides nothing. Heartbeat file reports the open workspaces; capability `launch1` |
+| Launcher installation | `launchersetup.ts`, `plugins/esspi-ai-dev/launcher/` (VSIX + `manifest.json`), `scripts/bundle-launcher.mjs` | Under the Setup Approval: re-verify the bundled package's SHA-256, locate `code` (a Windows-host `/mnt/...` path is refused; WSL uses the remote `code`), list installed extensions, install or update with `code --install-extension <file>` only (no `--force`, no setting touched, never a downgrade), verify by listing again; **installed** and **activated** are reported separately. The developer's decline is kept in ESSPI's own `launcher-install.json` |
+| Native messaging | `native.ts` | Per-ticket member names, the brief that lists teammates by exact name and folder, `isolatePeerMachines` for launched sessions (launcher 0.3.0 or `--manual`), the availability report (`esspi ticket messaging`), and the lead's relays of engine events. It reads and writes no message |
+| Awaiting Developer Approval | `awaiting.ts`, `livemon.ts`, `statusline/esspi-statusline.mjs` | A read-only projection of an existing approval wait (label, reason, exact command) for the monitor, `esspi status`, `esspi pending`, session start and setup. Adds no state and no gate |
+| Approval provenance | `provenance.ts`, `hooks.ts`, `approvalcore.ts` | A decision is recorded only if the hook was started by a real interactive session, the typed text is the latest entry of its transcript and that entry is marked as human-origin; a transcript with no origin markers is refused when peer messages are possible (Claude Code 2.1.224 or newer, or an unreadable version); replay ledger; signed `via` on the record |
 | Caller authentication | `callerauth.ts`, `cli.ts` | Every store-using engine command: which session owns the caller, is it registered and not stale, does the command match its task and role; `CALLER_NOT_AUTHENTICATED` and no change otherwise |
 | Live Monitor, reports, metrics | `ticketview.ts`, `livemon.ts`, `report`, `metrics` | Parent and child views; ticket and worker reports; measured tokens only |
 
 **Lifecycle of a ticket**: `ticket start` (lead T<n>) -> analysis (default one worker) -> plan and proposal -> **one** Plan Approval -> `ticket activate` (slots, worktrees, signed delegations, launch requests) -> workers develop, verify and hand off -> `ticket integrate` in plan order -> integrated verification and preview -> PR Creation Approval -> **one** Blueprint `/complete` by the lead -> `publish`: **one** PR.
 
-**Limits (Beta.14).** Guardrails are **application-level**, not OS isolation; same-OS-user code is outside them (proposal 28.5). Ticket mode needs Linux or WSL2 (`/proc`). Wake-up depends on a Claude Code hook behaviour proven only in feasibility experiments. **Not live-validated** (see CHANGELOG and `docs/BETA14-MANUAL-TESTING.md`); 892 offline and simulated tests pass.
+**Limits.** Guardrails are **application-level**, not OS isolation; same-OS-user code is outside them (proposal 28.5). Ticket mode needs Linux or WSL2 (`/proc`). **Not live-validated** (see CHANGELOG and `docs/BETA14-MANUAL-TESTING.md`).
+
+## Beta.15: native communication and automatic launcher setup
+Plan and per-phase record: [BETA15-PLAN.md](BETA15-PLAN.md). Migration: [MIGRATION-BETA15.md](MIGRATION-BETA15.md).
+
+- **Native communication replaces the mailbox.** The lead and workers use Claude Code's `SendMessage` and `ListAgents`. ESSPI adds no restriction on those tools (the Beta.14 deny policy is gone), no storage, and no wake-up hook (`hooks/ticket-mail.mjs` and `hooks/ticket-wake.mjs` remain as inert, unregistered stubs). ESSPI's contribution is limited to: per-ticket member names, a brief that lists the teammates (name and working folder), `isolatePeerMachines: true` on launched sessions, an availability report, and the lead relaying engine events.
+- **Limitations of native messaging.** Delivery depends on Claude Code (2.1.224 or newer; 2.1.234 on native Windows) and on the sessions being alive; an idle session may not read a message until its next turn. Recipient scoping is a rule in each brief, not an enforced boundary. **Neither delivery nor scoping has been validated in real sessions.** ESSPI state, not a message, decides every transition; `esspi ticket messaging` reports only what can be inferred from the version and settings.
+- **Developer approval provenance.** See the security model: human-origin entry required; a transcript without origin markers is refused where peer messages are possible; nothing is recorded and the operation keeps waiting.
+- **Launcher in Setup.** The VSIX and its manifest are bundled in the plugin and re-verified by checksum. The approval id the developer types names the package (`id@version#sha256`), so approving setup approves exactly that package. A launcher-only change is applied by `esspi setup-check --apply` with no PR, branch or commit. `--without-launcher` / `--with-launcher` are developer-only.
+- **Awaiting Developer Approval** is a display of existing approval waits; it adds no state.
+- **Schema 3.** Beta.14 ticket data moves with `esspi ticket migrate-beta15` (byte-exact backup kept). Beta.13 and Beta.14 cannot read schema 3; there is no downgrade.

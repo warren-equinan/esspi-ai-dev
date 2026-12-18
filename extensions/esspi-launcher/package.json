@@ -1,8 +1,8 @@
 {
   "name": "esspi-launcher",
   "displayName": "ESSPI Launcher",
-  "description": "Opens the interactive Claude Code terminals of an ESSPI collaborative ticket's workers, and restarts the ticket lead's session with the messaging policy. A thin launcher: every decision is made by the ESSPI engine.",
-  "version": "0.2.0",
+  "description": "Opens the interactive Claude Code terminals of an ESSPI collaborative ticket's workers. A thin launcher: every decision is made by the ESSPI engine.",
+  "version": "0.3.0",
   "publisher": "esspi-local",
   "private": true,
   "license": "UNLICENSED",
@@ -30,10 +30,6 @@
       {
         "command": "esspi.launcher.scan",
         "title": "ESSPI: Check for worker sessions to open"
-      },
-      {
-        "command": "esspi.launcher.restartLead",
-        "title": "ESSPI: Restart ticket lead"
       }
     ],
     "configuration": {
@@ -42,7 +38,7 @@
         "esspi.autoLaunch": {
           "type": "boolean",
           "default": true,
-          "description": "Open a worker's (or the restarted ticket lead's) Claude Code terminal automatically when ESSPI asks for one. Off: nothing opens by itself (use 'esspi ticket launch T<n> --manual' or 'esspi ticket lead-launch T<n> --manual' and run the printed command yourself)."
+          "description": "Open a worker's Claude Code terminal automatically when ESSPI asks for one. Off: nothing opens by itself (use 'esspi ticket launch T<n> --manual' and run the printed command yourself)."
         }
       }
     }

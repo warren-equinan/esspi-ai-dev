@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
 import { issueSpec, confirmSession, reportLaunch, requestLaunch, ticketSessionStart } from "../plugins/esspi-ai-dev/engine/launch.ts";
-import { armWaiter, confirmWake, sendMail, waitStep } from "../plugins/esspi-ai-dev/engine/mailbox.ts";
 import { sessionIn, proposal, refused, reset } from "./ticket-helpers.ts";
 import { setPlatformOverride } from "../plugins/esspi-ai-dev/engine/platform.ts";
 import { integrateChild, syncChild, handoffChild } from "../plugins/esspi-ai-dev/engine/ticket.ts";
@@ -17,7 +16,7 @@ import { ticketReportText } from "../plugins/esspi-ai-dev/engine/ticketreport.ts
 import { computeMetrics } from "../plugins/esspi-ai-dev/engine/metrics.ts";
 import type { State, TaskState } from "../plugins/esspi-ai-dev/engine/types.ts";
 import { completeOnce, fakeClaude, FILES, integrateAll, publish, scene, startSessions, startWork, toPrApproval, TWO, type Scene } from "./e2e-world.ts";
-import { sec } from "./mail-helpers.ts";
+import { sec } from "./ticket-helpers.ts";
 
 const T0 = Date.parse("2026-12-17T00:00:00.000Z"); const min = (n: number): number => T0 + n * 60_000; const iso = (n: number): string => new Date(min(n)).toISOString();
 type Step = [TaskState, number];
@@ -33,10 +32,6 @@ test("the whole simulated lifecycle, then exact minutes: total elapsed, union of
     // an interruption and a resume of the api worker's session (real launch records)
     const tp = join(f.root, "api.jsonl"); writeFileSync(tp, "{}\n"); confirmSession(store, api().id, store.read().launches![api().id]!.current.sessionId, tp); setPlatformOverride(sessionIn(f.work));
     const r = requestLaunch(store, api().id); assert.equal(r.mode, "resume"); const spec = issueSpec(store, store.read().launches![api().id]!.current.requestId, { claudePath: fakeClaude(f.root) }); reportLaunch(store, spec.requestId, "ok"); ticketSessionStart(store, api().worktree, { session_id: spec.sessionId, transcript_path: tp });
-    // one automatic wake-up of the ui worker, one message held back by the rate limit
-    const to = `team${ui().team}`; const tok = armWaiter(store, ui().id, "sess", sec(3600)); const now = Date.now();
-    sendMail(store, api().worktree, { to, kind: "blocker", body: "first blocker" }); const st = waitStep(store, ui().id, tok, now); assert.equal(st.kind, "deliver"); if (st.kind === "deliver") confirmWake(store, ui().id, st.token);
-    sendMail(store, api().worktree, { to, kind: "blocker", body: "second blocker, inside the interval" }); assert.equal(waitStep(store, ui().id, tok, now + sec(10)).kind, "wait");
     // integration with one refused-then-repeated step (the ticket branch moved under ui)
     sc.work("api", FILES.api!); sc.work("ui", FILES.ui!); integrateChild(store, "T1", api().team); refused(() => integrateChild(store, "T1", ui().team), "NEEDS_SYNC");
     syncChild(store, ui().team); sc.verified(ui().team); handoffChild(store, ui().team); integrateChild(store, "T1", ui().team);
@@ -45,7 +40,7 @@ test("the whole simulated lifecycle, then exact minutes: total elapsed, union of
     // counts that come from what really happened
     const live = metrics(sc, new Date().toISOString());
     assert.equal(live.workers.assigned, 2); assert.equal(live.workers.integrated, 2); assert.equal(live.sessions.resumes, 1, "one resume of the interrupted worker"); assert.ok(live.sessions.starts >= 2);
-    assert.equal(live.messages.automaticWakeUps, 1); assert.equal(live.messages.rateLimitedWakeUps, 1); assert.equal(live.integration.integrations, 2); assert.equal(live.integration.refusedByCode.NEEDS_SYNC, 1); assert.ok(live.integration.retries >= 1);
+    assert.equal((live as unknown as Record<string, unknown>).messages, undefined, "ESSPI does not measure native messages"); assert.equal(live.integration.integrations, 2); assert.equal(live.integration.refusedByCode.NEEDS_SYNC, 1); assert.ok(live.integration.retries >= 1);
     assert.equal(live.finished, true); assert.equal(live.outcome.leadState, "COMPLETED"); assert.equal(live.outcome.pullRequest?.number, pr.number, "the one PR, and its outcome"); assert.equal(sc.prov.created.length, 1);
     // exact minutes now: total 200; planning 5; approval waiting 10 (plan) + 5 (PR creation); workers overlap 20..46 (api 16..46, ui 20..70)
     timeline(sc, sc.lead().id, [["INITIALIZING", 0], ["PLANNING", 0], ["WAITING_PLAN_APPROVAL", 5], ["DEVELOPING", 15], ["VERIFYING", 80], ["PREPARING_FINAL_REPORT", 90], ["WAITING_PR_CREATION_APPROVAL", 95], ["COMPLETING", 100], ["PUBLISHING", 110], ["WAITING_CI", 115], ["COMPLETED", 200]], 200);
@@ -63,7 +58,7 @@ test("the whole simulated lifecycle, then exact minutes: total elapsed, union of
     assert.doesNotMatch(text, /saved \d|you saved|hours saved|% faster|equivalent to \d/i); assert.equal(m.tokens.measured, false); assert.equal(m.tokens.total, null);
     // the report of the same ticket tells the same facts, from the engine and Git
     const rep = ticketReportText(store, "T1"); assert.match(rep, /# Ticket report: ABC-123/); assert.match(rep, /team \d+ \[api\][^\n]*INTEGRATED/); assert.match(rep, /team \d+ \[ui\][^\n]*INTEGRATED/);
-    const json = JSON.parse(ticketReportText(store, "T1", { json: true })); assert.equal(JSON.stringify(json).includes("first blocker"), false, "mail text is not copied into the report");
+    const json = JSON.parse(ticketReportText(store, "T1", { json: true })); assert.equal(typeof json.legacyMailboxMessages, "number", "the report counts old Beta.14 mailbox history and never shows its text"); assert.equal(json.communication, undefined, "no messaging level is reported: there is no restriction to report");
     // reading changes nothing and is the same twice
     const rev = store.read().rev; assert.equal(JSON.stringify(metrics(sc, iso(200))), JSON.stringify(m)); ticketReportText(store, "T1"); assert.equal(store.read().rev, rev);
   } finally { reset(); }

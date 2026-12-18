@@ -78,11 +78,11 @@ export function registerSession(store: Store, opts: { platform?: Platform; fromP
 }
 
 export type SessionVerdict = { ok: true; engine: EngineIdentity } | { ok: false; why: string };
-/** Is this live process a session whose registration is current and whose engine files still match? Unknown is NOT ok. */
-export function verifySession(store: Store, p: SessionProbe): SessionVerdict {
+/** Is this live process a session whose registration is current and whose engine files still match (for the given state layout)? Unknown is NOT ok. */
+export function verifySession(store: Store, p: SessionProbe, need: "schema2" | "schema3" = "schema2"): SessionVerdict {
   const rec = readRecord(store, p.pid);
   if (!rec) return { ok: false, why: "it never registered with this repository, so it may be an older ESSPI version" };
   if (rec.startTime !== p.startTime) return { ok: false, why: "its registration belongs to an earlier process that used the same id (stale)" };
-  const v = verifyIdentity(rec.engine);
+  const v = verifyIdentity(rec.engine, need);
   return v.ok ? { ok: true, engine: rec.engine } : { ok: false, why: v.why };
 }

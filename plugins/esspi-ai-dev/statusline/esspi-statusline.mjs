@@ -71,7 +71,7 @@ export function layout(view, opts) {
   const { stages: sf0, activity: act0, tokens, input } = view;
   // Everything read from a file is cleaned again here: the renderer is the last thing before the terminal, so it does not trust the files.
   const sf = { ...sf0, stages: sf0.stages.map((s) => ({ ...s, label: clean(s.label, 40), detail: s.detail === undefined ? undefined : clean(s.detail, 30) })),
-    pending: sf0.pending ? { label: clean(sf0.pending.label, 40), cmd: clean(sf0.pending.cmd, 120) } : undefined, final: sf0.final ? { ...sf0.final, text: clean(sf0.final.text, 120) } : undefined };
+    pending: sf0.pending ? { label: clean(sf0.pending.label, 40), cmd: clean(sf0.pending.cmd, 120), reason: sf0.pending.reason ? clean(sf0.pending.reason, 160) : "" } : undefined, final: sf0.final ? { ...sf0.final, text: clean(sf0.final.text, 120) } : undefined };
   const activity = act0 ? { ...act0, text: clean(act0.text, 80) } : act0;
   const P = palette(opts.color !== false);
   const now = opts.now ?? Date.now();
@@ -140,27 +140,17 @@ export function layout(view, opts) {
 
   // --- ticket pieces (counts and states only; message text never reaches this file)
   const num = (x) => (Number.isFinite(x) ? Math.max(0, Math.floor(x)) : 0);
-  const mailBadge = (m) => {
-    if (!m) return "";
-    const exhausted = m.wake === "exhausted";
-    const parts = [];
-    if (num(m.unread) > 0) parts.push(`✉ ${num(m.unread)}${num(m.actionable) > 0 && num(m.actionable) !== num(m.unread) ? ` (${num(m.actionable)} act)` : ""}`);
-    if (exhausted) parts.push(`wakes used up ${num(m.wakesUsed)}/${num(m.wakesMax)}`);
-    else if (m.wake === "rate-limited") parts.push("wake queued");
-    return parts.join(" · ");
-  };
   const STATUS = { waiting: "waiting for dependencies", "worktree-pending": "setting up", ready: "ready", running: "running", interrupted: "INTERRUPTED", "session-unknown": "session unknown", "launch-requested": "launching", "launch-failed": "launch failed", "not-launched": "no session yet", paused: "paused", "handed-off": "handed off", integrated: "integrated", ended: "ended" };
   const wIcon = (w) => (w.status === "integrated" ? `${P.green}✓${P.r}` : w.status === "handed-off" ? `${P.yellow}✓${P.r}` : w.status === "running" ? `${P.blue}${SPIN[Math.floor(now / 2000) % 4]}${P.r}` : w.status === "interrupted" || w.status === "launch-failed" ? `${P.red}!${P.r}` : w.status === "waiting" || w.status === "ended" ? `${P.grey}○${P.r}` : `${P.yellow}●${P.r}`);
   const ticketSummary = () => {
     if (!tk) return "";
-    const p = tk.progress ?? {}; const b = mailBadge(tk.mail);
-    const text = `Ticket ${clean(tk.ticketId, 24)} · ${num(p.integrated)}/${num(p.total)} integrated${num(tk.handedOff) ? ` · ${num(tk.handedOff)} handed off` : ""}${tk.role === "worker" ? ` · lead ${clean(tk.lead?.team, 6)} ${clean(tk.lead?.state, 16)}` : ""}${b ? ` · ${b}` : ""}`;
-    const hot = tk.mail && (num(tk.mail.unread) > 0 || tk.mail.wake === "exhausted");
-    return `${hot ? P.yellow : P.lav}${fit(text, inner)}${P.r}`;
+    const p = tk.progress ?? {};
+    const text = `Ticket ${clean(tk.ticketId, 24)} · ${num(p.integrated)}/${num(p.total)} integrated${num(tk.handedOff) ? ` · ${num(tk.handedOff)} handed off` : ""}${tk.role === "worker" ? ` · lead ${clean(tk.lead?.team, 6)} ${clean(tk.lead?.state, 16)}` : ""}`;
+    return `${P.lav}${fit(text, inner)}${P.r}`;
   };
   const workerRow = (w) => {
     const dep = w.status === "waiting" ? w.deps.filter((d) => d.state !== "INTEGRATED").map((d) => clean(d.key, 12)).join(",") : "";
-    const right = `${STATUS[w.status] ?? clean(w.status, 16)}${dep ? ` (${dep})` : ""}${mailBadge({ unread: w.unread, actionable: w.actionable, wake: w.wake, wakesUsed: w.wakesUsed, wakesMax: w.wakesMax }) ? ` · ${mailBadge({ unread: w.unread, actionable: w.actionable, wake: w.wake, wakesUsed: w.wakesUsed, wakesMax: w.wakesMax })}` : ""}`;
+    const right = `${STATUS[w.status] ?? clean(w.status, 16)}${dep ? ` (${dep})` : ""}`;
     const rc = w.status === "interrupted" || w.status === "launch-failed" ? P.red : w.status === "integrated" ? P.green : w.status === "running" ? P.blue : P.grey;
     const left = `team ${clean(w.team, 4)} ${clean(w.key, 14)} · ${clean(w.stage, 16)}`;
     const rightFit = fit(right, Math.max(8, inner - 6 - 8));
@@ -169,13 +159,18 @@ export function layout(view, opts) {
     return twoCol(`${wIcon(w)} ${P.white}${l}${P.r}`, `x ${l}`, `${rc}${rightFit}${P.r}`, rightFit);
   };
   const ticketFull = () => (tk ? [ticketSummary, ...tk.workers.slice(0, 8).map((w) => () => workerRow(w))] : []);
-  const badgeOnly = () => { if (!tk) return ""; const p = tk.progress ?? {}; const b = mailBadge(tk.mail); return `T ${num(p.integrated)}/${num(p.total)}${b ? ` ${b}` : ""}`; };
+  const badgeOnly = () => { if (!tk) return ""; const p = tk.progress ?? {}; return `T ${num(p.integrated)}/${num(p.total)}`; };
 
   // --- footer pieces
   const pending = sf.pending;
+  // Beta.15: one wording for every developer approval. Compact: AWAITING DEV APPROVAL. Detailed: Awaiting Developer Approval, with the reason. Both name the approval and the exact command.
+  const isCompact = opts.mode === "compact" || rows < 5;
+  const approvalLine = () => isCompact
+    ? `${P.b}${P.yellow}${fit(`AWAITING DEV APPROVAL: ${pending.label} → ${pending.cmd}`, inner)}${P.r}`
+    : `${P.yellow}${fit(`Awaiting Developer Approval: ${pending.label}  →  ${pending.cmd}`, inner)}${P.r}`;                    // the command is never cut; the reason has its own line below when there is room
   const activityLine = () => {
     if (over) return `${sf.final.ok ? P.green : P.red}${fit(sf.final.text, inner)}${P.r}`;
-    if (pending) return `${P.yellow}${fit(`Waiting for you: ${pending.label}  →  ${pending.cmd}`, inner)}${P.r}`;
+    if (pending) return approvalLine();
     const stale = activity?.at && now - Date.parse(activity.at) > 10 * 60_000;
     const text = activity?.text && !stale ? activity.text : "Idle";
     return `${P.blue}${fit(`Activity: ${text}`, inner)}${P.r}`;
@@ -217,12 +212,14 @@ export function layout(view, opts) {
     return out.trimEnd();
   };
   const compact = (n) => {
+    if (n <= 1 && pending && !over) return [`${P.b}${P.yellow}${fit(`AWAITING DEV APPROVAL: ${pending.label} → ${pending.cmd}`, inner)}${P.r}`];
     if (n <= 1) {
       const cur = current ? `${current.label}${current.timed && current.status === "running" ? ` ${fmtDur(stageTime(current, now))}` : ""}` : "";
       const e = elapsed();
       const l = fit(`ESSPI ${tk && tk.role === "lead" ? "" : "T"}${clean(sf.team, 4)} ${over ? (sf.final.ok ? "✓" : "✗") : "●"} ${cur} | ${tokensText(0)} | ${e}${tk ? ` | ${badgeOnly()}` : ""}`, inner);
       return [`${P.b}${P.lav}${l}${P.r}`];
     }
+    if (n === 2 && pending && !over) return [headerMerged(), approvalLine()];                       // the approval is what the developer must act on: it replaces the stage ribbon on a two-line monitor
     if (tk && n === 2) { const r = ribbon(); const b = badgeOnly(); return [headerMerged(), vlen(r) + vlen(b) + 2 <= inner ? `${r}  ${P.lav}${b}${P.r}` : r]; }
     if (n === 2) return [headerMerged(), ribbon()];
     if (tk) return [headerMerged(), ribbon(), ticketSummary()];
@@ -239,6 +236,9 @@ export function layout(view, opts) {
   if (opts.mode === "compact" || rows < 5) return compact(Math.min(rows, 3)).map((l) => l);
 
   // --- detailed: the richest frame that fits, folding finished stages and then far-off pending ones only when it must
+  const reasonLine = pending && pending.reason && !over ? () => `${P.yellow}${fit(`Reason: ${pending.reason}`, inner)}${P.r}` : null;
+  // While a developer approval is waiting, a frame that shows its reason is preferred to one that does not, even at the price of folding more finished stages.
+  const reasonFrames = reasonLine ? [{ h: [header1, headerTask, () => sep], f: [activityLine, reasonLine, tokElapsedLine, branchLine] }, { h: [header1, headerTask], f: [activityLine, reasonLine, tokElapsedLine, branchLine] }, { h: [headerMerged], f: [activityLine, reasonLine, tokElapsedLine, branchLine] }] : [];
   const frames = [
     { h: [header1, headerTask, () => sep], f: [() => sep, activityLine, tokElapsedLine, branchLine] },
     { h: [header1, headerTask, () => sep], f: [activityLine, tokElapsedLine, branchLine] },
@@ -269,13 +269,13 @@ export function layout(view, opts) {
   };
   // A ticket member keeps its ticket lines in preference to unfolded stages: the full block, then its one-line summary, then (only when nothing else fits) none.
   const tlOptions = tk ? [ticketFull(), [ticketSummary], []] : [[]];
-  for (const tl of tlOptions) {
+  for (const frameSet of reasonFrames.length ? [reasonFrames, frames] : [frames]) for (const tl of tlOptions) {
     for (let foldTail = 0; foldTail <= Math.max(0, tailCount); foldTail += foldTail === 0 ? Math.max(2, 1) : 1) {
       if (foldTail === 1) continue;
       for (let foldHead = 0; foldHead <= lead; foldHead++) {
         if (foldHead === 1) continue;
         const body = build(foldHead, foldTail);
-        for (const fr of frames) {
+        for (const fr of frameSet) {
           if (fr.h.length + body.length + tl.length + fr.f.length <= rows) return [...fr.h.map((x) => x()), ...body.map((x) => x()), ...tl.map((x) => x()), ...fr.f.map((x) => x())];
         }
       }

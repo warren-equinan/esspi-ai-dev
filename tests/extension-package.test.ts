@@ -56,7 +56,7 @@ test("the vsix manifest agrees with package.json: identity, version, engine, wor
   assert.match(manifest, /Microsoft\.VisualStudio\.Code\.Engine" Value="\^1\.90\.0"/); assert.match(manifest, /ExtensionKind" Value="workspace"/); assert.match(manifest, /ExtensionDependencies" Value=""/); assert.match(manifest, /ExtensionPack" Value=""/);
   assert.match(manifest, /<Asset Type="Microsoft\.VisualStudio\.Code\.Manifest" Path="extension\/package\.json"/);
   assert.equal(p.id, "esspi-local.esspi-launcher"); assert.equal(p.file, `esspi-launcher-${j.version}.vsix`); assert.match(j.version, /^\d+\.\d+\.\d+$/);
-  assert.equal(j.version, "0.2.0", "the extension version moves with any change to extension.js (independent of the plugin version)");
+  assert.equal(j.version, "0.3.0", "the extension version moves with any change to extension.js (independent of the plugin version)");
   assert.deepEqual(j.extensionKind, ["workspace"]); assert.equal(j.capabilities.untrustedWorkspaces.supported, false);
 });
 
@@ -67,9 +67,15 @@ test("the extension is thin by construction: no dependencies, no scripts, only N
   for (const r of requires) assert.ok(["node:path", "node:fs", "node:os", "node:child_process", "vscode"].includes(r), `unexpected require: ${r}`);
   const code = js.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1");                                                    // comments say what it never does; only code is judged
   assert.doesNotMatch(code, /\b(eval|new Function|sendText|child_process\.exec\b|spawn\()|https?:\/\/(?!schemas)/, "no eval, no keystrokes, no shell string, no network");
-  assert.deepEqual(j.contributes.commands.map((c: any) => c.command).sort(), ["esspi.launcher.restartLead", "esspi.launcher.scan"]);
+  assert.deepEqual(j.contributes.commands.map((c: any) => c.command).sort(), ["esspi.launcher.scan"]);
   for (const c of j.contributes.commands) assert.ok(js.includes(`registerCommand("${c.command}"`), `${c.command} is registered`);
-  for (const cap of [...js.matchAll(/capabilities\.includes\("([^"]+)"\)/g)].map((m) => m[1]!)) assert.ok(LAUNCHER_CAPABILITIES.includes(cap), `the engine offers ${cap}`);
+  // 0.3.0 asks only for what the engine offers: no lead-restart capability remains.
+  const asked = [...js.matchAll(/capabilities\.includes\("([^"]+)"\)/g)].map((m) => m[1]!); assert.deepEqual(asked, ["launch1"]);
+  for (const cap of asked) assert.ok(LAUNCHER_CAPABILITIES.includes(cap), `the engine offers ${cap}`);
+});
+
+test("the engine offers the worker launch capability only: Beta.14's lead restart is gone", () => {
+  assert.deepEqual([...LAUNCHER_CAPABILITIES], ["launch1"]);
 });
 
 test("a package.json that would break the launcher's guarantees cannot be built: dependencies, another entry point, another extension kind, untrusted workspaces, a bad version, a missing file", () => {
@@ -96,7 +102,7 @@ test("the command line: builds into the folder it is given, prints the exact ins
   try {
     const script = join(EXTENSION_DIR, "scripts", "build-vsix.mjs");
     const text = execFileSync(process.execPath, [script, "--out", out], { encoding: "utf8" });
-    assert.match(text, /code --install-extension '[^\n]+esspi-launcher-0\.2\.0\.vsix'\n/); assert.match(text, /--install-extension '[^\n]+\.vsix' --force/); assert.match(text, /code --uninstall-extension esspi-local\.esspi-launcher/); assert.match(text, /sha256  [0-9a-f]{64}/);
+    assert.match(text, /code --install-extension '[^\n]+esspi-launcher-0\.3\.0\.vsix'\n/); assert.match(text, /--install-extension '[^\n]+\.vsix' --force/); assert.match(text, /code --uninstall-extension esspi-local\.esspi-launcher/); assert.match(text, /sha256  [0-9a-f]{64}/);
     assert.match(text, /Nothing here publishes anything/);
     const bad = spawnSync(process.execPath, [script, "--publish"], { encoding: "utf8" }); assert.equal(bad.status, 2); assert.match(bad.stderr, /unknown argument/);
     assert.match(installText(buildVsix({ out })), /Reload Window/);

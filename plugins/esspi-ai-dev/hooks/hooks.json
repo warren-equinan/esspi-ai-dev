@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Agent|Task|Bash|Write|Edit|MultiEdit|NotebookEdit|Read|Glob|Grep|SendMessage|ListAgents|Skill|Monitor|EnterWorktree|mcp__.*",
+        "matcher": "Agent|Task|Bash|Write|Edit|MultiEdit|NotebookEdit|Read|Glob|Grep|Skill|Monitor|EnterWorktree|mcp__.*",
         "hooks": [
           {
             "type": "command",
@@ -21,16 +21,6 @@
             "async": true
           }
         ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/ticket-mail.mjs\" PreToolUse",
-            "timeout": 10
-          }
-        ]
       }
     ],
     "UserPromptSubmit": [
@@ -40,11 +30,6 @@
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/approvals.mjs\"",
             "timeout": 15
-          },
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/ticket-mail.mjs\" UserPromptSubmit",
-            "timeout": 10
           }
         ]
       }
@@ -65,14 +50,8 @@
           },
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/ticket-mail.mjs\" SessionStart",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/ticket-session.mjs\"",
             "timeout": 20
-          },
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/ticket-wake.mjs\"",
-            "timeout": 3600,
-            "asyncRewake": true
           }
         ]
       }
@@ -109,12 +88,6 @@
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/monitor.mjs\" Stop",
             "timeout": 10,
             "async": true
-          },
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/ticket-wake.mjs\"",
-            "timeout": 3600,
-            "asyncRewake": true
           }
         ]
       }

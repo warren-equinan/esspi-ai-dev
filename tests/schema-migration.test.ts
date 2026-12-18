@@ -1,4 +1,4 @@
-// Beta.14 Phases 2 and 3: the move to schema 2 and the strict way back, and the session registry that decides whether the move is safe.
+// Beta.14 Phases 2 and 3, moved to schema 3 in Beta.15: the move to schema 3 and the strict way back, and the session registry that decides whether the move is safe.
 // Pre-flight (verified engine identity, never a version string), backup, atomicity, concurrency (registration vs migration), recovery, idempotence, platform
 // limits, and independent teams throughout.
 import assert from "node:assert/strict";
@@ -36,15 +36,16 @@ const fakePlatform = (ps: SessionProbe[], owner: SessionProbe | null = ps[0] ?? 
 /** What the engine's SessionStart hook does for one session: write its registration, claiming the given engine identity. */
 const register = (store: ReturnType<typeof openStore>, p: SessionProbe, identity: EngineIdentity = currentIdentity(), others: SessionProbe[] = []) => registerSession(store, { platform: fakePlatform([p, ...others], p), identity });
 /** A plugin folder as a session would have loaded it: capable (has the capability marker) or an older one (no such file, or a file without the marker). */
-function pluginTree(kind: "capable" | "old-no-file" | "old-no-marker" = "capable", version = "0.1.0-beta.14"): string {
+function pluginTree(kind: "capable" | "beta14" | "old-no-file" | "old-no-marker" = "capable", version = "0.1.0-beta.14"): string {
   const root = mkdtempSync(join(tmpdir(), "esspi-plugin-"));
   mkdirSync(join(root, "engine"), { recursive: true }); mkdirSync(join(root, ".claude-plugin"), { recursive: true });
   writeFileSync(join(root, "engine", "state.ts"), "export const SCHEMA = 1;\n"); writeFileSync(join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "esspi-ai-dev", version }));
-  if (kind === "capable") writeFileSync(join(root, "engine", "capability.ts"), "export const SCHEMA2_CAPABLE = true;\n");
+  if (kind === "capable") writeFileSync(join(root, "engine", "capability.ts"), "export const SCHEMA2_CAPABLE = true;\nexport const SCHEMA3_CAPABLE = true;\n");
+  if (kind === "beta14") writeFileSync(join(root, "engine", "capability.ts"), "export const SCHEMA2_CAPABLE = true;\n");               // what Beta.14 really ships: the schema 2 marker only
   if (kind === "old-no-marker") writeFileSync(join(root, "engine", "capability.ts"), "export const SCHEMA2_CAPABLE = false;\n");
   return root;
 }
-const identityFor = (root: string, over: Partial<EngineIdentity> = {}): EngineIdentity => ({ root, digest: digestOf(root) ?? "0".repeat(64), capabilities: ["schema2", "ticket1"], version: "0.1.0-beta.14", ...over });
+const identityFor = (root: string, over: Partial<EngineIdentity> = {}): EngineIdentity => ({ root, digest: digestOf(root) ?? "0".repeat(64), capabilities: ["schema2", "schema3", "ticket1"], version: "0.1.0-beta.14", ...over });
 
 function world() {
   const f = makeFixture(); const store = openStore(f.work);
@@ -53,7 +54,7 @@ function world() {
 }
 
 // ------------------------------------------------------------------------------------------------------------------ pre-flight
-test("pre-flight: a session that cannot be shown to run Beta.14 blocks the move, and NOTHING changes", () => {
+test("pre-flight: a session that cannot be shown to run Beta.15 blocks the move, and NOTHING changes", () => {
   const { f, store, t1, bytes } = world(); const before = bytes();
   const cases: Array<[string, SessionLister, RegExp]> = [
     ["an unregistered session in the checkout", procs({ cwd: f.work }), /never registered with this repository, so it may be an older ESSPI version/],
@@ -62,7 +63,7 @@ test("pre-flight: a session that cannot be shown to run Beta.14 blocks the move,
     ["sessions cannot be listed", () => ({ ok: false, why: "no /proc here" }), /cannot establish which sessions are running: no \/proc here/],
   ];
   for (const [why, lister, re] of cases) { blocked(() => upgradeForTickets(store, { lister }), re); assert.deepEqual(bytes(), before, `${why}: state is byte-identical`); assert.equal(store.read().schema, 1, why); }
-  assert.deepEqual(files(store.ctx.stateDir).filter((n) => n.includes("pre-schema2")), [], "and no backup was left behind by a blocked attempt");
+  assert.deepEqual(files(store.ctx.stateDir).filter((n) => n.includes("pre-schema3")), [], "and no backup was left behind by a blocked attempt");
   const message = checkMigrationSafe(store, procs({ cwd: f.work }, { cwd: t1.worktree })).message;
   assert.match(message, /2 sessions or processes/); assert.match(message, /Finish or stop those sessions/); assert.match(message, /independent teams are not changed/);
 });
@@ -78,7 +79,7 @@ test("pre-flight: a registered session whose engine files verify is accepted; se
 test("pre-flight verifies the ACTUAL engine, never a version string: forged, older, edited, moved and malformed registrations all block", () => {
   const { f, store } = world(); const inRepo = (o: Partial<SessionProbe> = {}) => probe({ cwd: f.work, ...o });
   const refuse = (p: SessionProbe, re: RegExp, why: string): void => { const r = checkMigrationSafe(store, () => ({ ok: true, procs: [p] })); assert.equal(r.ok, false, why); assert.match(r.blockers[0]!, re, why); };
-  // 1. an older plugin that CLAIMS to be Beta.99 and to support schema 2: its files carry no marker
+  // 1. an older plugin that CLAIMS to be Beta.99 and to support schema 3: its files carry no marker
   const old = pluginTree("old-no-marker", "0.1.0-beta.13"); register(store, inRepo(), identityFor(old, { version: "0.1.0-beta.99" }));
   refuse(inRepo(), /does not carry the collaborative-state capability/, "a lying version string");
   // 2. an older plugin with no capability file at all (what Beta.13 looks like on disk)
@@ -89,11 +90,14 @@ test("pre-flight verifies the ACTUAL engine, never a version string: forged, old
   writeFileSync(join(real, "engine", "state.ts"), "export const SCHEMA = 'changed';\n"); refuse(inRepo(), /changed since this session started/, "files changed under a running session");
   // 5. folder removed (plugin updated or uninstalled under it)
   register(store, inRepo(), identityFor(pluginTree())); const gone = readRecord(store, 4000)!.engine.root; execFileSync("rm", ["-rf", gone]); refuse(inRepo(), /no longer has the capability file/, "plugin folder gone");
-  // 6. a registration that does not claim schema 2, a malformed digest, and a record that is not even JSON
+  // 6. a registration that does not claim schema 3, a malformed digest, and a record that is not even JSON
   register(store, inRepo(), identityFor(pluginTree(), { capabilities: ["ticket1"] })); refuse(inRepo(), /does not claim collaborative-state support/, "no schema2 capability");
   register(store, inRepo(), identityFor(pluginTree(), { digest: "short" })); refuse(inRepo(), /malformed/, "bad digest");
   writeFileSync(join(sessionsDir(store), "4000.json"), "{ not json"); refuse(inRepo(), /never registered/, "garbage record"); assert.equal(readRecord(store, 4000), null);
   writeFileSync(join(sessionsDir(store), "4000.json"), JSON.stringify({ v: 1, pid: 9999, startTime: "100", engine: currentIdentity() })); refuse(inRepo(), /never registered/, "record whose pid field disagrees with its file name");
+  // 6b. a genuine Beta.14 session (its own files and its own honest registration: schema 2 only) is exactly what must block the move to schema 3, and so is a Beta.14 tree that claims schema 3
+  const b14 = pluginTree("beta14"); register(store, inRepo(), identityFor(b14, { capabilities: ["schema2", "ticket1"] })); refuse(inRepo(), /Beta\.14 or older: it does not understand the Beta\.15 ticket state/, "an honest Beta.14 session");
+  register(store, inRepo(), identityFor(b14)); refuse(inRepo(), /does not carry the Beta\.15 ticket-state capability/, "a Beta.14 tree claiming schema 3 is judged by its files");
   // 7. a registration from an earlier process that had the same pid
   register(store, inRepo()); refuse(inRepo({ startTime: "999" }), /earlier process that used the same id/, "pid reuse");
   // every refusal left the repository exactly as it was
@@ -111,9 +115,9 @@ test("pre-flight: a running background monitor must carry a verifiable engine id
   const { store } = world();
   const w = (extra: object) => store.mutate((s) => { s.monitor.watcher = { pid: process.pid, startedAt: "t", heartbeatAt: "t", intervalSeconds: 15, ...extra }; });
   w({});                                                                                                  // alive, started by an older engine: no identity recorded
-  blocked(() => upgradeForTickets(store, { lister: NONE }), /background monitor .* cannot be shown to run Beta\.14: it was started by an older ESSPI version/);
+  blocked(() => upgradeForTickets(store, { lister: NONE }), /background monitor .* cannot be shown to run Beta\.15: it was started by an older ESSPI version/);
   w({ engine: identityFor(pluginTree("old-no-marker")) }); blocked(() => upgradeForTickets(store, { lister: NONE }), /background monitor .* does not carry the collaborative-state capability/);
-  w({ engine: currentIdentity() }); assert.equal(checkMigrationSafe(store, NONE).ok, true, "a Beta.14 monitor with a verifiable identity");
+  w({ engine: currentIdentity() }); assert.equal(checkMigrationSafe(store, NONE).ok, true, "a Beta.15 monitor with a verifiable identity");
   w({}); store.mutate((s) => { s.monitor.watcher!.stoppedAt = "now"; }); assert.equal(checkMigrationSafe(store, NONE).ok, true, "a stopped watcher");
   store.mutate((s) => { delete s.monitor.watcher!.stoppedAt; s.monitor.watcher!.pid = 2 ** 22 + 12345; }); assert.equal(checkMigrationSafe(store, NONE).ok, true, "a watcher whose process is gone");
 });
@@ -130,32 +134,32 @@ test("upgrade: byte-exact content-addressed backup, one atomic state write, ever
   const { store, t1, t2, bytes } = world(); const before = bytes(); const parsedBefore = JSON.parse(before.toString("utf8"));
   assert.equal(upgradeForTickets(store, { lister: NONE }), true);
   const s = store.read(); const m = s.migration!;
-  assert.equal(s.schema, 2); assert.equal(m.toSchema, 2); assert.equal(m.fromRev, parsedBefore.rev); assert.equal(m.backup, backupNameFor(before)); assert.match(m.backup, /^state\.pre-schema2\.[0-9a-f]{16}\.json\.bak$/); assert.equal(m.backupSha256, sha(before));
+  assert.equal(s.schema, 3); assert.equal(m.toSchema, 3); assert.equal(m.fromRev, parsedBefore.rev); assert.equal(m.backup, backupNameFor(before)); assert.match(m.backup, /^state\.pre-schema3\.[0-9a-f]{16}\.json\.bak$/); assert.equal(m.backupSha256, sha(before));
   assert.deepEqual(readFileSync(backupPathOf(store, m.backup)), before, "the backup is byte-for-byte the schema-1 file");
   assert.equal(s.rev, parsedBefore.rev + 1);
   const { schema: _a, rev: _b, migration: _c, ...rest } = s as any; const { schema: _d, rev: _e, ...old } = parsedBefore; assert.deepEqual(rest, old, "teams, tasks, approvals, monitor and everything else are exactly as they were");
   assert.deepEqual(Object.keys(s.teams), ["1", "2"]); assert.equal(s.tasks[t1.id]!.worktree, t1.worktree); assert.equal(s.tasks[t2.id]!.branch, t2.branch);
   // idempotent: again and again changes nothing and writes no second backup
   const afterFirst = bytes(); for (let i = 0; i < 3; i++) assert.equal(upgradeForTickets(store, { lister: NONE }), false);
-  assert.deepEqual(bytes(), afterFirst, "no rewrite at all, not even a rev bump"); assert.equal(files(store.ctx.stateDir).filter((n) => n.startsWith("state.pre-schema2")).length, 1);
+  assert.deepEqual(bytes(), afterFirst, "no rewrite at all, not even a rev bump"); assert.equal(files(store.ctx.stateDir).filter((n) => n.startsWith("state.pre-schema3")).length, 1);
   assert.equal(upgradeForTickets(store, { lister: () => ({ ok: false, why: "x" }) }), false, "an already-schema-2 repository does not need the pre-flight again");
-  const ev = readFileSync(store.eventsFile, "utf8"); assert.match(ev, /"kind":"state-schema-2"/);
+  const ev = readFileSync(store.eventsFile, "utf8"); assert.match(ev, /"kind":"state-schema-3"/);
 });
 
 test("upgrade: a repository with no state file yet upgrades cleanly (nothing to back up)", () => {
   const f = makeFixture(); const store = openStore(f.work);
   assert.equal(existsSync(store.stateFile), false);
   assert.equal(upgradeForTickets(store, { lister: NONE }), true);
-  assert.equal(store.read().schema, 2); assert.equal(store.read().migration!.backupSha256, sha(""));
+  assert.equal(store.read().schema, 3); assert.equal(store.read().migration!.backupSha256, sha(""));
 });
 
 test("recovery: a crash after the backup was written (before the state was) is finished by the next attempt, with the same backup", () => {
   const { store, bytes } = world(); const before = bytes();
   writeFileSync(backupPathOf(store, backupNameFor(before)), before);                                      // what an interrupted attempt leaves behind
-  writeFileSync(join(store.ctx.stateDir, "state.pre-schema2.deadbeef00000000.json.bak.123.tmp"), "half a backup");   // and a leftover temp file
+  writeFileSync(join(store.ctx.stateDir, "state.pre-schema3.deadbeef00000000.json.bak.123.tmp"), "half a backup");   // and a leftover temp file
   assert.equal(upgradeForTickets(store, { lister: NONE }), true);
-  assert.equal(store.read().schema, 2); assert.equal(store.read().migration!.backup, backupNameFor(before));
-  assert.equal(files(store.ctx.stateDir).filter((n) => /^state\.pre-schema2\.[0-9a-f]{16}\.json\.bak$/.test(n)).length, 1, "still exactly one backup");
+  assert.equal(store.read().schema, 3); assert.equal(store.read().migration!.backup, backupNameFor(before));
+  assert.equal(files(store.ctx.stateDir).filter((n) => /^state\.pre-schema3\.[0-9a-f]{16}\.json\.bak$/.test(n)).length, 1, "still exactly one backup");
 });
 
 test("recovery: a backup whose content does not match is never trusted or overwritten; the move stops and nothing changes", () => {
@@ -174,7 +178,7 @@ test("a failure inside the locked write leaves the state exactly as it was (atom
 });
 
 // ------------------------------------------------------------------------------------------------------------------ concurrency
-test("concurrent engine processes: three upgraders and two writers at once end with schema 2, ONE backup, and not a single lost write", async () => {
+test("concurrent engine processes: three upgraders and two writers at once end with schema 3, ONE backup, and not a single lost write", async () => {
   const { f, store } = world();
   const runner = join(mkdtempSync(join(tmpdir(), "esspi-race-")), "race.mjs");
   const engine = (m: string): string => pathToFileURL(join(PLUGIN, "engine", `${m}.ts`)).href;
@@ -193,9 +197,9 @@ else { for (let i = 0; i < Number(n); i++) store.mutate((s) => { (s.notification
   const results = await Promise.all([run("upgrade"), run("write", 15), run("upgrade"), run("write", 15), run("upgrade")]);
   for (const r of results) assert.equal(r.code, 0, `${r.err}\n${r.out}`);
   const upgraded = results.filter((r) => /"upgraded":true/.test(r.out)).length; assert.equal(upgraded, 1, "exactly one process performed the move");
-  const s = store.read(); assert.equal(s.schema, 2); assert.equal(s.notifications!.length, 30, "no write was lost to the move or to each other");
+  const s = store.read(); assert.equal(s.schema, 3); assert.equal(s.notifications!.length, 30, "no write was lost to the move or to each other");
   assert.equal(new Set(s.notifications!.map((x) => x.id)).size, 30);
-  const backups = files(store.ctx.stateDir).filter((n) => /^state\.pre-schema2\.[0-9a-f]{16}\.json\.bak$/.test(n)); assert.equal(backups.length, 1);
+  const backups = files(store.ctx.stateDir).filter((n) => /^state\.pre-schema3\.[0-9a-f]{16}\.json\.bak$/.test(n)); assert.equal(backups.length, 1);
   const backup = readFileSync(join(store.ctx.stateDir, backups[0]!)); assert.equal(sha(backup), s.migration!.backupSha256, "the backup is the state at the moment of the move");
   const snap = JSON.parse(backup.toString("utf8")); assert.equal(snap.schema, 1); assert.equal(snap.rev, s.migration!.fromRev); assert.deepEqual(Object.keys(snap.teams), ["1", "2"]);
   assert.ok((snap.notifications ?? []).length <= 30);
@@ -205,10 +209,10 @@ else { for (let i = 0; i < Number(n); i++) store.mutate((s) => { (s.notification
 // ------------------------------------------------------------------------------------------------------------------ the way back (never automatic)
 test("downgrade: never happens by itself; refuses while anything live or unknown remains; otherwise archives history first and keeps every independent record", () => {
   const { store, t1, t2 } = world(); upgradeForTickets(store, { lister: NONE });
-  assert.equal(store.read().schema, 2, "stays schema 2 with no ticket data at all: nothing downgrades it merely because no ticket is running");
+  assert.equal(store.read().schema, 3, "stays schema 3 with no ticket data at all: nothing downgrades it merely because no ticket is running");
   store.mutate((s) => { s.tasks.TL = { ...structuredClone(s.tasks[t1.id]!), id: "TL", team: "T1", state: "DEVELOPING", ticket: { role: "parent", ticketId: "ABC-1", children: [] } }; s.teams.T1 = { id: "T1", activeTaskId: "TL" }; });
   const r = downgradeVerified(store); assert.equal(r.done, false); assert.ok(r.blockers!.some((b) => /collaborative task TL .* is DEVELOPING/.test(b)) && r.blockers!.some((b) => /ticket lead T1 still holds TL/.test(b)));
-  assert.equal(store.read().schema, 2);
+  assert.equal(store.read().schema, 3);
   store.mutate((s) => { s.tasks.TL!.state = "COMPLETED"; s.teams.T1!.activeTaskId = null; (s as any).launches = [{ id: "l1" }]; });
   assert.ok(downgradeVerified(store).blockers!.some((b) => /'launches' data is present/.test(b)), "data this function cannot archive blocks the downgrade");
   store.mutate((s) => { delete (s as any).launches; s.tasks.TL!.ticket = { role: "weird" as never, ticketId: "x" }; });
@@ -225,11 +229,11 @@ test("downgrade: never happens by itself; refuses while anything live or unknown
   assert.equal(JSON.stringify([s.tasks[t1.id], s.tasks[t2.id], s.approvals, s.teams["1"], s.teams["2"]]), independentBefore, "independent teams, approvals and slots are untouched");
   const archive = JSON.parse(readFileSync(join(store.ctx.stateDir, "ticket-history", done.archive!), "utf8")); assert.equal(archive.tasks[0].id, "TL"); assert.equal(archive.delegations[0].id, "d9"); assert.ok(archive.teamSlots.T1);
   assert.equal(downgradeVerified(store).reason, "already schema 1");
-  assert.ok(files(store.ctx.stateDir).some((n) => n.startsWith("state.pre-schema2.")), "the original backup is kept");
+  assert.ok(files(store.ctx.stateDir).some((n) => n.startsWith("state.pre-schema3.")), "the original backup is kept");
 });
 
 // ------------------------------------------------------------------------------------------------------------------ independent teams, before, during and after
-test("independent teams run the whole path (plan, approval, verification, report, PR approval, push + PR) across the move to schema 2, beside ticket records", () => {
+test("independent teams run the whole path (plan, approval, verification, report, PR approval, push + PR) across the move to schema 3, beside ticket records", () => {
   const f = makeFixture(); const store = openStore(f.work); const prov = fakeProvider(); setProviderOverride(prov);
   const t1 = startTeam(store, { team: "1", title: "Develop the header" }); const t2 = startTeam(store, { team: "2", title: "Footer" });
   store.mutate((s) => { Object.assign(s.repo!, { provider: "github", host: "github.com", owner: "acme", repo: "site" }); });
@@ -238,7 +242,7 @@ test("independent teams run the whole path (plan, approval, verification, report
   assert.equal(store.read().schema, 1);
   upgradeForTickets(store, { lister: NONE });                                                             // ticket data arrives while team 1 is mid-flight
   store.mutate((s) => { s.tasks.TL = { ...structuredClone(s.tasks[t1.id]!), id: "TL", team: "T1", state: "DEVELOPING", ticket: { role: "parent", ticketId: "ABC-1", children: [] } }; s.teams.T1 = { id: "T1", activeTaskId: "TL" }; });
-  assert.equal(store.read().schema, 2);
+  assert.equal(store.read().schema, 3);
   const approvalsBefore = store.read().approvals.length;
   commitIn(t1.worktree, "header.tsx", "export const Header = 1;\n"); advance(store, "1", "VERIFYING");
   assert.equal(verifyRecord(store, "1", { checks: [{ name: "unit tests", required: true, status: "passed", evidence: "12 passed" }], findings: [] }).next, "PREPARING_FINAL_REPORT");
@@ -248,7 +252,7 @@ test("independent teams run the whole path (plan, approval, verification, report
   assert.ok(recordDecision(store, { team: "1", type: "pr", decision: "approve", expectHash: r.hash.slice(0, 8) }).ok);
   assert.equal(publish(store, "1").created, true); assert.equal(prov.created.length, 1); assert.equal(store.task(t1.id).state, "WAITING_CI");
   assert.equal(store.read().approvals.length, approvalsBefore + 1, "approvals are recorded exactly as before");
-  assert.equal(store.read().schema, 2, "and every one of those writes kept schema 2");
+  assert.equal(store.read().schema, 3, "and every one of those writes kept schema 3");
   // the second independent team (started before the move) is still its own team beside the ticket's records, and is untouched by team 1's publication
   assert.equal(store.read().teams["2"]!.activeTaskId, t2.id); assert.equal(store.read().tasks[t2.id]!.state, "INITIALIZING"); assert.equal(store.read().tasks.TL!.state, "DEVELOPING");
   assert.throws(() => startTeam(store, { team: "T1", title: "Not a team" }), /./, "a ticket lead id still cannot be started as a development team");
@@ -283,7 +287,7 @@ test("registration: one record per session, keyed by pid and start time, refresh
   assert.deepEqual(registerSession(store, { platform: fakePlatform([a, b], b) }), { registered: true, pid: 5002 });
   assert.deepEqual(registerSession(store, { platform: fakePlatform([a, b], a), sessionId: "s".repeat(200) }), { registered: true, pid: 5001 }, "idempotent");
   assert.deepEqual(allRecords(store).map((r) => r.pid).sort(), [5001, 5002]);
-  const r = readRecord(store, 5001)!; assert.equal(r.startTime, "10"); assert.equal(r.cwd, f.work); assert.equal(r.sessionId!.length, 80, "bounded"); assert.equal(r.engine.root, currentIdentity().root); assert.ok(r.engine.capabilities.includes("schema2"));
+  const r = readRecord(store, 5001)!; assert.equal(r.startTime, "10"); assert.equal(r.cwd, f.work); assert.equal(r.sessionId!.length, 80, "bounded"); assert.equal(r.engine.root, currentIdentity().root); assert.ok(r.engine.capabilities.includes("schema3"));
   assert.equal(verifySession(store, a).ok, true);
   assert.deepEqual(bytes(), before, "registration never writes state.json and never takes the state lock");
   assert.deepEqual(files(sessionsDir(store)).filter((n) => n.endsWith(".tmp")), []);
@@ -310,7 +314,7 @@ test("stale registrations: a terminated session, a reused process id and an inte
 test("the move prunes dead registrations first, and a dead session never blocks it", () => {
   const { f, store } = world(); register(store, probe({ cwd: f.work, pid: 6101, startTime: "1" }), identityFor(pluginTree("old-no-marker")));   // a stale record with a bad identity, whose process is gone
   assert.equal(upgradeForTickets(store, { lister: NONE }), true); assert.deepEqual(allRecords(store), [], "its registration was pruned under the same lock");
-  assert.equal(store.read().schema, 2);
+  assert.equal(store.read().schema, 3);
 });
 
 // ------------------------------------------------------------------------------------------------------------------ platforms
@@ -374,11 +378,11 @@ test("a session registering while the move runs: either order is safe, nothing i
     for (const u of [u1, u2]) assert.ok(u.upgraded === true || u.upgraded === false || u.blocked === "MIGRATION_BLOCKED", JSON.stringify(u));
     const moved = [u1, u2].filter((u) => u.upgraded === true).length; assert.ok(moved <= 1, "at most one process performed the move");
     const record = readRecord(store, 7001); assert.ok(record, "the registration landed whole (atomic write)"); assert.deepEqual(files(sessionsDir(store)).filter((n) => n.endsWith(".tmp")), []);
-    if (store.read().schema === 2) assert.equal(moved + [u1, u2].filter((u) => u.upgraded === false).length >= 1, true, "schema 2 only through a completed move");
+    if (store.read().schema === 3) assert.equal(moved + [u1, u2].filter((u) => u.upgraded === false).length >= 1, true, "schema 3 only through a completed move");
     // whatever happened first, the retry that follows a registration succeeds (an upgrade that lost the race is simply asked again)
     const me = probe({ cwd: f.work, pid: 7001, startTime: "42" });
     const final = upgradeForTickets(store, { lister: () => ({ ok: true, procs: [me] }) }); assert.equal(final, moved === 0, "exactly one move in total, early or late");
-    assert.equal(store.read().schema, 2); assert.equal(files(store.ctx.stateDir).filter((n) => /^state\.pre-schema2\.[0-9a-f]{16}\.json\.bak$/.test(n)).length, 1);
+    assert.equal(store.read().schema, 3); assert.equal(files(store.ctx.stateDir).filter((n) => /^state\.pre-schema3\.[0-9a-f]{16}\.json\.bak$/.test(n)).length, 1);
   }
 });
 

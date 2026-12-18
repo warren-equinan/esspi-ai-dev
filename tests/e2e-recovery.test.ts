@@ -7,16 +7,14 @@ import { after, test } from "node:test";
 import { beginCompletion, completeFail, completePrecheck, recordCompletion } from "../plugins/esspi-ai-dev/engine/completion.ts";
 import { advance, syncTask, verifyRecord } from "../plugins/esspi-ai-dev/engine/coordinator.ts";
 import { revokeDelegation, verifyDelegation } from "../plugins/esspi-ai-dev/engine/delegate.ts";
-import { hookContext } from "../plugins/esspi-ai-dev/engine/hookmail.ts";
 import { confirmSession, issueSpec, refreshLiveness, reportLaunch, requestLaunch, ticketSessionStart } from "../plugins/esspi-ai-dev/engine/launch.ts";
-import { armWaiter, confirmWake, deliverVia, INFLIGHT_SECONDS, sendMail, unreadCount, waitStep } from "../plugins/esspi-ai-dev/engine/mailbox.ts";
 import { setPlatformOverride, type SessionProbe } from "../plugins/esspi-ai-dev/engine/platform.ts";
 import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
-import { activateTicket, handoffChild, integrateChild, syncChild } from "../plugins/esspi-ai-dev/engine/ticket.ts";
+import { activateTicket, handoffChild, integrateChild, syncChild, ticketStatusText } from "../plugins/esspi-ai-dev/engine/ticket.ts";
+import { ticketReportText } from "../plugins/esspi-ai-dev/engine/ticketreport.ts";
 import { code, commitsNamed, fetchOrigin, otherDev, PLAN, renew, stageComplete } from "./completion-world.ts";
 import { bitbucketHttp, completeOnce, fakeClaude, FILES, humanApprove, integrateAll, publish, scene, startSessions, startWork, toPrApproval, TWO } from "./e2e-world.ts";
 import { advanceOrigin, commitIn, sh } from "./helpers.ts";
-import { setConfig, sec } from "./mail-helpers.ts";
 import { git, refused, reset, sessionIn } from "./ticket-helpers.ts";
 
 const heads = (f: { work: string }): string[] => sh(f.work, "ls-remote", "--heads", "origin").split("\n").filter(Boolean).map((l) => l.split("\t")[1]!.replace("refs/heads/", ""));
@@ -121,26 +119,21 @@ test("E4. the coordinator dies between the merge and its record: running integra
   } finally { reset(); }
 });
 
-// ------------------------------------------------------------------------------------------------------------------ E5. the mailbox is interrupted, wake-ups run out
-test("E5. mail interrupted mid-hand-over and wake-ups used up: nothing is lost or shown twice as read, the ticket is never blocked by mail, and mail changes no state that matters", () => {
+// ------------------------------------------------------------------------------------------------------------------ E5. Beta.14's mailbox history is only history
+test("E5. old Beta.14 mailbox history in the state is never read, shown, delivered or changed: the ticket runs to one PR, and nothing that matters moves", () => {
   try {
-    const sc = scene("github", { proposal: TWO }); const { store } = sc; startWork(sc); startSessions(sc); setConfig(store, { mailbox: { maxWakesPerSession: 1, wakeIntervalSeconds: 30 } });
-    const api = () => sc.child("api"), ui = () => sc.child("ui"); const to = `team${ui().team}`; const msg = (id: string) => store.read().mailbox!.messages.find((m) => m.id === id)!;
+    const sc = scene("github", { proposal: TWO }); const { store } = sc; startWork(sc); startSessions(sc);
+    const api = () => sc.child("api"), ui = () => sc.child("ui"); const SECRET = "PRIVATE-LEGACY-TEXT-7f3a";
+    const legacy = { messages: [{ id: "M-1", ticketId: "ABC-123", from: { taskId: api().id }, to: { taskId: ui().id }, kind: "contract", body: SECRET, status: "queued" }], wake: {} };
+    store.mutate((s) => { (s as unknown as Record<string, unknown>).mailbox = legacy; });
     const before = JSON.stringify({ a: store.read().approvals, d: store.read().delegations, t: Object.values(store.read().tasks).map((t) => [t.id, t.state]) });
-    const m1 = sendMail(store, api().worktree, { to, kind: "contract", body: "The endpoint returns {ok:boolean}." }).id;
-    assert.throws(() => deliverVia(store, ui().id, "prompt", () => { throw new Error("the pipe was closed"); }), /pipe was closed/);
-    assert.equal(msg(m1).status, "queued", "nothing was recorded as shown"); assert.equal(unreadCount(store.read(), ui().id), 1);
-    store.mutate((s) => { const f = s.mailbox!.inflight?.[ui().id]; if (f) f.at = new Date(Date.now() - sec(INFLIGHT_SECONDS + 5)).toISOString(); });
-    assert.match(hookContext("UserPromptSubmit", { cwd: ui().worktree })!, new RegExp(m1), "the next interaction shows it");
-    // wake-ups: one is allowed; the second actionable message waits, the budget runs out once, the lead is told once, and the message is still delivered at the next interaction
-    const T0 = Date.now(); const tok = armWaiter(store, ui().id, "sess", sec(36000)); const m2 = sendMail(store, api().worktree, { to, kind: "blocker", body: "first blocker" }).id;
-    const s1 = waitStep(store, ui().id, tok, T0 + sec(100)); assert.equal(s1.kind, "deliver"); confirmWake(store, ui().id, (s1 as { token: string }).token);
-    const m3 = sendMail(store, api().worktree, { to, kind: "blocker", body: "second blocker" }).id;
-    assert.equal(waitStep(store, ui().id, tok, T0 + sec(300)).kind, "stop"); assert.equal(store.read().mailbox!.messages.filter((m) => m.kind === "escalation-notice").length, 1);
-    assert.equal(msg(m3).status, "queued"); assert.match(hookContext("PreToolUse", { cwd: ui().worktree })!, new RegExp(m3)); void m2;
-    // mail never blocks work, and it never touched an approval, a delegation or a state
+    // none of what a member or the developer can see carries the text; only a count does
+    for (const text of [ticketSessionStart(store, ui().worktree, {}), ticketSessionStart(store, sc.lead().worktree, {}), ticketStatusText(store, "T1"), ticketReportText(store, "T1"), ticketReportText(store, "T1", { json: true })]) assert.equal(text.includes(SECRET), false);
+    assert.match(ticketStatusText(store, "T1"), /1 old message/, "the developer is told that history exists");
+    assert.deepEqual((store.read() as unknown as Record<string, unknown>).mailbox, legacy, "the history is kept byte-for-byte and untouched by reading");
     assert.equal(JSON.stringify({ a: store.read().approvals, d: store.read().delegations, t: Object.values(store.read().tasks).map((t) => [t.id, t.state]) }), before, "approvals, delegations and task states are exactly what they were");
     integrateAll(sc, ["api", "ui"]); toPrApproval(sc); completeOnce(sc); publish(store, "T1"); assert.equal(sc.prov.created.length, 1);
+    assert.deepEqual((store.read() as unknown as Record<string, unknown>).mailbox, legacy, "still untouched after a complete ticket");
   } finally { reset(); }
 });
 

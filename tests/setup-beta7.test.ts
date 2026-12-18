@@ -104,11 +104,11 @@ test("a fresh project: the plan comes from the COMMITTED target (an uncommitted 
   assert.equal(plan.state, "awaiting-approval");
   assert.deepEqual([plan.built.scope.install, plan.built.scope.adoption, plan.built.scope.verify], [true, "onboard", "ci"]);
   const text = formatSetupPlan(plan);
-  assert.match(text, /AWAITING YOUR APPROVAL/); assert.match(text, /not on origin\/main \(a local, uncommitted install does not count/); assert.match(text, new RegExp(`approve ${plan.built.id}`));
+  assert.match(text, /Awaiting Developer Approval \(Setup Approval\)/); assert.match(text, /not on origin\/main \(a local, uncommitted install does not count/); assert.match(text, new RegExp(`approve ${plan.built.id}`));
   assert.match(text, /--claude/); assert.match(text, /never --force/);
   assert.deepEqual(setupBlockers(plan), [], "waiting for the developer's approval is not a blocker (exit code 0, not 2)");
   assert.equal(setupReady(plan), false, "...and it is not READY either");
-  assert.match(setupWaiting(plan)?.message ?? "", /waiting for your approval.*approve/);
+  assert.match(setupWaiting(plan)?.message ?? "", /Awaiting Developer Approval: Setup Approval.*approve/);
   throwsCode(() => prepareSetup(store), "NEEDS_YOUR_REQUEST", new RegExp(`approve ${plan.built.id}`));
   recordAuthorization(store, { action: "setup-apply", scope: "*", flags: ["hash:deadbeef"] });
   throwsCode(() => prepareSetup(store), "NEEDS_YOUR_REQUEST");                          // a request for a different proposal does nothing
@@ -321,7 +321,7 @@ test("target changed after approval, DIFFERENT scope: renewed approval is requir
   throwsCode(() => finishSetup(store), "NEEDS_YOUR_REQUEST", new RegExp(`approve ${now}`));
   assert.equal(sh(f.origin, "branch", "--list", SETUP_BRANCH), "", "nothing was pushed");
   approve(f, now);
-  const r = finishSetup(store); assert.equal(r.created, true); assert.equal(store.read().setup?.approvedId, now);
+  const r = finishSetup(store); assert.equal(r.created, true); assert.equal(store.read().setup?.approvedId, planSetup(store).built.repoId);
   // the same applies when a prepared setup is resumed
   const g = project(PLAIN_APP); fakeNpx(); setProviderOverride(fakeProvider());
   approve(g.f, planSetup(g.store).built.id); prepareSetup(g.store);

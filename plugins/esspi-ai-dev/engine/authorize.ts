@@ -48,19 +48,30 @@ const HOW: Record<AuthAction, (scope: string) => string> = {
  * Use up one valid request. Every flag the command carries must have been in the typed request. Fails closed: missing, expired, already used, altered or
  * wider-than-asked all refuse.
  */
-export function consumeAuthorization(store: Store, action: AuthAction, scope: string, flags: string[]): void {
+export function consumeAuthorization(store: Store, action: AuthAction, scope: string, flags: string[]): void { consumeAuthorizationPreferring(store, action, scope, flags, undefined); }
+
+/**
+ * The same, but when several valid requests exist it uses up one that `prefer` accepts (a more specific request the developer typed, for example
+ * `/esspi-ai-dev:setup approve <id>`), else the newest that satisfies `flags`. It always uses up exactly ONE request and returns the flags that request carried, so the caller
+ * can tell whether the more specific approval was the one used. A request that does not carry a flag is never treated as if it did.
+ */
+export function consumeAuthorizationPreferring(store: Store, action: AuthAction, scope: string, flags: string[], prefer: ((flags: string[]) => boolean) | undefined): string[] {
   const need = new EsspiError("NEEDS_YOUR_REQUEST", `This action starts project code or changes your environment, so it needs YOUR explicit request, typed by you (agents cannot create one): ${HOW[action](scope)}`);
+  let used: string[] = [];
   store.mutate((s) => {
     const now2 = Date.now();
     const cands = (s.authorizations ?? []).filter((a) => !a.taskId && a.action === action && a.scope === scope && !a.consumedAt && Date.parse(a.expiresAt) > now2 && verifyText(store, payload(a), a.sig));
-    const ok = cands.reverse().find((a) => flags.every((f) => a.flags.includes(f)));
+    cands.reverse();
+    const ok = (prefer ? cands.find((a) => flags.every((f) => a.flags.includes(f)) && prefer(a.flags)) : undefined) ?? cands.find((a) => flags.every((f) => a.flags.includes(f)));
     if (!ok) {
       const widened = cands.length ? ` (your request did not include: ${flags.filter((f) => !cands.some((a) => a.flags.includes(f))).join(", ") || "this exact command"})` : "";
       throw new EsspiError(need.code, need.message + widened);
     }
     ok.consumedAt = now();
+    used = [...ok.flags];
     store.event("authorization-used", { action, scope, flags });
   });
+  return used;
 }
 
 // ---- task-scoped preview authorization (granted by approving a plan) ----------------------------------------------------------------------------------

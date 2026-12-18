@@ -14,10 +14,9 @@ import { genuineDecision, isApproved, signText, verifyText } from "./approvalcor
 import { canon, globMatch, hashOf, validateProposal, type Proposal } from "./delegation.ts";
 import { isDevTeamKey, isLeadId } from "./identity.ts";
 import type { Store } from "./state.ts";
-import type { ApprovalType, Delegation, State, Task, TaskState } from "./types.ts";
+import { hasTicketSchema, type ApprovalType, type Delegation, type State, type Task, type TaskState } from "./types.ts";
 import { EsspiError, newId, now } from "./util.ts";
 import { markState } from "./workflow.ts";
-import { engineMail } from "./mailbox.ts";
 
 export const SIGN_DOMAIN = "esspi-delegation-v1:";
 export const DELEGATION_APPROVER = "engine:ticket-plan" as const;
@@ -128,7 +127,7 @@ export const issueDelegations = (store: Store, a: IssueArgs): Delegation[] => st
 /** The same, inside a state write the caller already holds (ticket activation reserves slots and issues delegations in ONE write). */
 export function issueIn(store: Store, s: State, a: IssueArgs): Delegation[] {
   {
-    if (s.schema !== 2) throw new EsspiError("SCHEMA_NOT_ACTIVE", "Ticket delegation needs the collaborative state (schema 2), which has not been activated for this repository.");
+    if (!hasTicketSchema(s)) throw new EsspiError("SCHEMA_NOT_ACTIVE", "Ticket delegation needs the collaborative ticket state, which has not been activated for this repository.");
     const h = humanApprovalOf(store, s, a.parentTaskId);
     if (!h.ok) throw new EsspiError("DELEGATION_REFUSED", `No delegation was issued: ${h.reason}.`);
     const { parent, approvalId } = h.v;
@@ -256,13 +255,16 @@ export function reconcileIn(store: Store, s: State): { superseded: string[]; rev
   return { superseded, revoked };
 }
 
-/** A worker whose authority just ended stops where it is (work and commits are kept). Finished work (INTEGRATED) and tasks already stopped are left alone. */
+/**
+ * A worker whose authority just ended stops where it is (work and commits are kept). Finished work (INTEGRATED) and tasks already stopped are left alone.
+ * The pause is STATE, not a message: the guard refuses edits to a PAUSED task and the worker's hand-off, sync and launch checks re-read the state, so a worker that never hears
+ * about the pause still cannot work on. The ticket lead is told by the command that caused it, and `esspi ticket status` shows it (with the reason) to everyone.
+ */
 const PAUSABLE: TaskState[] = ["INITIALIZING", "DEVELOPING", "VERIFYING", "REVISING", "PROPOSING_REVISIONS", "WAITING_REVISION_APPROVAL", "ADVANCED_REVIEW", "DONE_CHILD"];
 export function pauseWorker(s: State, taskId: string, why: string): void {
   const t = s.tasks[taskId];
   if (!t || !PAUSABLE.includes(t.state)) return;
   const from = t.state; markState(t, "PAUSED"); t.resumeTo = from; t.blockedReason = `Paused by ESSPI: ${why}.`;
-  if (t.ticket?.role === "child") engineMail(s, t.ticket.ticketId, t, "pause", `ESSPI paused your work: ${why}. Stop editing now; your commits are kept. Wait for the ticket lead; do not work around this.`);
 }
 export const reconcileDelegations = (store: Store): { superseded: string[]; revoked: string[] } => store.mutate((s) => reconcileIn(store, s));
 

@@ -5,6 +5,7 @@
 import { recordDecision } from "./approval.ts";
 import { recordAuthorization, recordTaskPreviewAuth, ttlMinutes } from "./authorize.ts";
 import { describePending } from "./coordinator.ts";
+import { AWAITING_DETAILED, awaitingApproval } from "./awaiting.ts";
 import { resolveRepo } from "./paths.ts";
 import { markHook } from "./conflictlease.ts";
 import { registerSession } from "./sessions.ts";
@@ -41,7 +42,7 @@ export function isDecisionLine(first: string): boolean {
  * Claude Code session (provenance.ts), and is used up before anything is decided; every other message passes through unchanged. `handlePrompt` below is the recording step
  * and takes whatever it is given: it is never the entry point of a hook (tests that exercise the decisions themselves call it directly; a test pins which one the hook script uses).
  */
-export function handleVerifiedPrompt(input: PromptInput, o: { platform?: Platform; waitMs?: number } = {}): PromptHookResult {
+export function handleVerifiedPrompt(input: PromptInput, o: { platform?: Platform; waitMs?: number; messagingPossible?: boolean } = {}): PromptHookResult {
   if (input.agent_id || input.agent_type) return {};
   const first = (input.prompt ?? "").split("\n")[0] ?? "";
   if (!isDecisionLine(first)) return handlePrompt(input);
@@ -160,8 +161,8 @@ export function handleSessionStart(input: { cwd?: string; session_id?: string })
     if (t.offline) lines.push(`Git host unreachable: ${t.reason}`);
     for (const task of Object.values(store.read().tasks)) {
       if (isTerminal(task.state)) continue;
-      const p = describePending(task);
-      lines.push(`team ${task.team} [${task.state}] ${task.title}${p ? ` — ${p.what}` : ""}${task.sync.state === "STALE" ? " — target branch moved (sync stale)" : ""}${jobHint(task)}${task.state === "COMPLETING" ? ` — Blueprint's /complete is authorized and in progress (or interrupted): run 'esspi complete-status team${task.team}', then 'esspi complete-begin team${task.team}'; never start /complete without it` : ""}`);
+      const p = describePending(task); const aw = awaitingApproval(task);
+      lines.push(`team ${task.team} [${task.state}] ${task.title}${aw ? ` — ${AWAITING_DETAILED}: ${aw.label}; type ${aw.command}` : p ? ` — ${p.what}` : ""}${task.sync.state === "STALE" ? " — target branch moved (sync stale)" : ""}${jobHint(task)}${task.state === "COMPLETING" ? ` — Blueprint's /complete is authorized and in progress (or interrupted): run 'esspi complete-status team${task.team}', then 'esspi complete-begin team${task.team}'; never start /complete without it` : ""}`);
     }
     if (lines.length) { const st = ensureWatcher(store); lines.push(st.line); }
     const amb = ambient(input.cwd ?? process.cwd()).additionalContext;

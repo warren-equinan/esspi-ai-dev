@@ -27,6 +27,7 @@ import { sleepSync } from "./fsx.ts";
 import { isInside, resolveRepo, stateHome } from "./paths.ts";
 import { currentPlatform, isPrintMode, type Platform } from "./platform.ts";
 import { isChild } from "./role.ts";
+import { messagingPossible } from "./native.ts";
 import type { Store } from "./state.ts";
 import type { State, Task } from "./types.ts";
 import { now } from "./util.ts";
@@ -34,6 +35,8 @@ import { now } from "./util.ts";
 export interface PromptInput { prompt?: string; cwd?: string; session_id?: string; transcript_path?: string; agent_id?: string; agent_type?: string; hook_event_name?: string }
 export interface Evidence { session: string; prompt: string; transcript: string }
 export type Provenance = { ok: true; evidence: Evidence } | { ok: false; why: string };
+
+export const LEGACY_REFUSAL = "ESSPI cannot verify that a person typed this message: this session's transcript does not say who sent each message, and this Claude Code can receive messages from other sessions (SendMessage), which would look the same. Nothing was approved and the operation keeps waiting. To approve: update Claude Code (2.1.224 or later marks every typed message), restart this session, and type the approval again. An approval is never accepted from a message whose sender cannot be shown";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TAIL_BYTES = 4 * 1024 * 1024;
@@ -150,7 +153,7 @@ function taskAt(s: State, cwd: string): Task | null {
  * Judge one typed message. `waitMs` is how long to wait for Claude Code to write the message into its transcript (default 4 s; the tests use 0).
  * Pure with respect to state: the message is not marked used here (see consumePrompt), so a refusal for a missing proof does not burn a message that may still arrive.
  */
-export function verifyPrompt(store: Store, input: PromptInput, o: { platform?: Platform; waitMs?: number } = {}): Provenance {
+export function verifyPrompt(store: Store, input: PromptInput, o: { platform?: Platform; waitMs?: number; messagingPossible?: boolean } = {}): Provenance {
   if (input.agent_id || input.agent_type) return { ok: false, why: "a sub-agent's prompt is never the developer's message" };
   const prompt = typeof input.prompt === "string" ? input.prompt : "";
   if (!prompt.trim()) return { ok: false, why: "the message is empty" };
@@ -168,6 +171,10 @@ export function verifyPrompt(store: Store, input: PromptInput, o: { platform?: P
     const humans = entries.filter((e) => e.human);
     const last = humans[humans.length - 1];
     if (last && last.text === want) {
+      // Beta.15. A transcript in which NOTHING is marked with an origin was written by a Claude Code that does not say who sent a message; there the shape alone made a message "typed". With
+      // native cross-session messaging (SendMessage) another session's message can arrive as a user message through the very same hook, so in that case the shape proves nothing: the
+      // decision is refused, nothing is recorded, the message is not used up, and the developer is told exactly what to do. A Claude Code that cannot deliver such messages keeps the old rule.
+      if (last.legacy && (o.messagingPossible ?? messagingPossible())) return { ok: false, why: LEGACY_REFUSAL };
       const id = last.uuid || createHash("sha256").update(`${tp.session}\n${last.at}\n${last.text}`).digest("hex").slice(0, 32);
       return { ok: true, evidence: { session: tp.session, prompt: id, transcript: tp.file } };
     }

@@ -56,10 +56,10 @@ test("the monitor treats a worker as part of its ticket: no target sync, merge s
   } finally { reset(); }
 });
 
-test("independent teams coexist with a collaborative ticket under schema 2: their own plan, approval and slots are untouched by it", () => {
+test("independent teams coexist with a collaborative ticket under schema 3: their own plan, approval and slots are untouched by it", () => {
   try {
     const w = ticket({ independent: 2 }); w.submit(); w.approve(); activateTicket(w.store, "T1");
-    const s = w.store.read(); assert.equal(s.schema, 2);
+    const s = w.store.read(); assert.equal(s.schema, 3);
     for (const t of w.independent) { const x = s.tasks[t.id]!; assert.equal(x.ticket, undefined); assert.equal(x.team, t.team); assert.equal(x.branch, t.branch); assert.equal(x.worktree, t.worktree); assert.equal(s.teams[t.team]!.activeTaskId, t.id); }
     assert.equal((s.delegations ?? []).filter((d) => w.independent.some((t) => t.id === d.childTaskId)).length, 0, "no delegation names an independent team");
   } finally { reset(); }
@@ -67,7 +67,7 @@ test("independent teams coexist with a collaborative ticket under schema 2: thei
 
 test("every engine module the hooks and the CLI start from loads ON ITS OWN: the new state-layer imports created no import cycle that depends on load order", () => {
   // The first import decides the evaluation order of a cycle; a cycle that only works when something else was imported first breaks exactly one hook or command.
-  const entries = ["state", "workflow", "delegate", "approval", "approvalcore", "coordinator", "completion", "hooks", "guard", "shellguard", "monitor", "ticket", "sessions", "compat", "capability", "platform", "watcher", "cli", "livemon", "delegation", "workerscope", "role", "mailbox", "liveness", "launch", "ticketview", "hookmail", "messaging", "ticketconfig", "claudebin", "sessionpolicy", "parentlock", "ticketmetrics", "ticketreport"];
+  const entries = ["state", "workflow", "delegate", "approval", "approvalcore", "coordinator", "completion", "hooks", "guard", "shellguard", "monitor", "ticket", "sessions", "compat", "capability", "platform", "watcher", "cli", "livemon", "delegation", "workerscope", "role", "liveness", "launch", "ticketview", "hooksession", "legacy", "ticketconfig", "claudebin", "parentlock", "ticketmetrics", "ticketreport"];
   for (const m of entries) {
     const url = pathToFileURL(join(PLUGIN, "engine", `${m}.ts`)).href;
     const r = spawnSync(process.execPath, ["--input-type=module", "-e", `await import(${JSON.stringify(url)});`], { encoding: "utf8", env: { ...process.env, ESSPI_NO_WATCHER: "1" } });

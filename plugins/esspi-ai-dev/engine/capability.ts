@@ -5,18 +5,21 @@
 // recomputes that digest from the root recorded and checks the capability marker is present in those very files. A session from an older plugin cannot produce a
 // matching record: its files contain no marker and it has no code that writes one.
 //
-// The marker below must stay in this file. Older engines (Beta.13 and before) do not have this file at all.
+// The markers below must stay in this file. Older engines (Beta.13 and before) do not have this file at all; Beta.14 has the schema 2 marker only. The schema 3 marker (Beta.15) is
+// what lets the engine tell a session that understands the native-messaging ticket state from a Beta.14 session, whose plugin version string may well be the same.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const SCHEMA2_CAPABLE = true;
-export const CAPABILITIES: readonly string[] = ["schema2", "ticket1"];
+export const SCHEMA3_CAPABLE = true;
+export const CAPABILITIES: readonly string[] = ["schema2", "schema3", "ticket1"];
 
 export interface EngineIdentity { root: string; digest: string; capabilities: string[]; version: string }
 
 const MARKER = /export const SCHEMA2_CAPABLE = true;/;
+const MARKER3 = /export const SCHEMA3_CAPABLE = true;/;
 
 export const pluginRootOf = (importUrl: string = import.meta.url): string => join(dirname(fileURLToPath(importUrl)), "..");
 
@@ -40,15 +43,20 @@ export function currentIdentity(root: string = pluginRootOf()): EngineIdentity {
   return { root, digest: digestOf(root) ?? "", capabilities: [...CAPABILITIES], version: versionOf(root) };
 }
 
-/** Does the recorded identity still describe a real, capable plugin tree? (Nothing here trusts the record: it is recomputed from the files.) */
-export function verifyIdentity(id: unknown): { ok: true } | { ok: false; why: string } {
+/**
+ * Does the recorded identity still describe a real, capable plugin tree? (Nothing here trusts the record: it is recomputed from the files.)
+ * `need` is the collaborative-state layout the caller relies on: "schema2" (Beta.14 or later) or "schema3" (Beta.15 or later).
+ */
+export function verifyIdentity(id: unknown, need: "schema2" | "schema3" = "schema2"): { ok: true } | { ok: false; why: string } {
   if (!id || typeof id !== "object") return { ok: false, why: "no engine identity is recorded" };
   const r = id as Partial<EngineIdentity>;
   if (typeof r.root !== "string" || typeof r.digest !== "string" || !/^[0-9a-f]{64}$/.test(r.digest) || !Array.isArray(r.capabilities)) return { ok: false, why: "the recorded engine identity is malformed" };
   if (!r.capabilities.includes("schema2")) return { ok: false, why: "the recorded engine does not claim collaborative-state support" };
+  if (need === "schema3" && !r.capabilities.includes("schema3")) return { ok: false, why: "the recorded engine is Beta.14 or older: it does not understand the Beta.15 ticket state" };
   const cap = join(r.root, "engine", "capability.ts");
   let text: string; try { text = readFileSync(cap, "utf8"); } catch { return { ok: false, why: `the plugin folder ${r.root} no longer has the capability file (removed or replaced)` }; }
   if (!MARKER.test(text)) return { ok: false, why: `the plugin folder ${r.root} does not carry the collaborative-state capability` };
+  if (need === "schema3" && !MARKER3.test(text)) return { ok: false, why: `the plugin folder ${r.root} does not carry the Beta.15 ticket-state capability` };
   const now = digestOf(r.root);
   if (now === null) return { ok: false, why: `the plugin folder ${r.root} cannot be read` };
   if (now !== r.digest) return { ok: false, why: `the plugin files in ${r.root} changed since this session started (a different engine than the one it registered)` };

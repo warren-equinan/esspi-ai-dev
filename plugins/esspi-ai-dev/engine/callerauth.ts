@@ -12,12 +12,12 @@
 //   - the task is still active (an ended, cancelled or integrated task has no authority: a session left open in its worktree is refused).
 //
 // WHAT EACH OPERATION REQUIRES (the table is `need()` below; each operation names its own caller):
-//   a worker's hand-off, its sync, and every mailbox command          the worker's OWN session, for its OWN team (a lead may not hand off for it; one worker may not act as another)
+//   a worker's hand-off and its sync                                  the worker's OWN session, for its OWN team (a lead may not hand off for it; one worker may not act as another)
 //   integrate, activate (the lead's operations), launch, resume       the lead's own session for its own ticket, or the developer (no task-bound session)
 //   start                                                             the developer, from the main checkout
 //   completion, publish, report and the rest of the per-team verbs    the session bound to that task; for a ticket member nothing else; for an independent team a terminal run by the
 //                                                                     developer is still fine (exactly as in Beta.13)
-//   lead-launch                                                       the developer only: never a Claude session
+//   migrate-beta15                                                    the developer only: never a Claude session
 //   launch-spec, launch-report                                        the VS Code launcher (a program), never a task-bound session; the request's own secret is checked by the engine
 // An independent team (every Beta.13 task) has NO collaborative operation: it is refused them here, not only in the guard.
 //
@@ -35,7 +35,7 @@ import type { State, Task } from "./types.ts";
 import { EsspiError } from "./util.ts";
 import { TEAM_BOUND } from "./shellguard.ts";
 
-export type Need = "none" | "developer" | "terminal" | "launcher" | "lead-or-developer" | "worker-self" | "member" | "bound";
+export type Need = "none" | "developer" | "terminal" | "launcher" | "lead-or-developer" | "worker-self" | "bound";
 
 /** What a verb requires of its caller. Unknown verbs need nothing here (the guard and the verb itself judge them as before). */
 export function need(verb: string, args: string[]): { need: Need; target?: string } {
@@ -43,16 +43,17 @@ export function need(verb: string, args: string[]): { need: Need; target?: strin
   if (verb === "ticket") {
     const sub = words[0] ?? "status";
     switch (sub) {
-      case "status": case "lead-command": return { need: "none" };
+      case "status": return { need: "none" };
       case "start": return { need: "developer" };
-      case "lead-launch": return { need: "developer" };                                  // opens a session in the developer's name: never a task-bound session (the guard also refuses every Claude session)
+      case "migrate-beta15": return { need: "developer" };                               // moving a Beta.14 ticket to Beta.15 is the developer's decision: never a task-bound session
+      case "messaging-record": return { need: "developer" };                             // "I saw a message arrive" is the developer's own observation: a session cannot make it for them
       case "launch-spec": case "launch-report": return { need: "launcher" };
       case "activate": case "integrate": case "launch": case "resume": return { need: "lead-or-developer", target: words[1] };
       case "handoff": case "sync-child": return { need: "worker-self", target: words[1] };
       default: return { need: "none" };
     }
   }
-  if (verb === "mail") return { need: (words[0] ?? "status") === "status" ? "none" : "member" };
+  if (verb === "setup-launcher-choice") return { need: "developer" };                       // `setup-check --without-launcher | --with-launcher`: the developer's own choice about their own editor, never a task-bound session's
   if (TEAM_BOUND.has(verb)) return { need: "bound", target: words[0] };
   return { need: "none" };
 }
@@ -80,8 +81,9 @@ function establish(store: Store, s: State, platform: Platform): Proof {
   let stale: string | null = null;
   const launch = ownerTask ? s.launches?.[ownerTask.id]?.current : undefined;
   // A conversation ESSPI CONFIRMED for this task is the only one with its authority: a different session that registered later (a replaced or duplicate one) has none. A launch that is still
-  // pending, failed or never confirmed names no session yet, so a session the developer started by hand in the worktree is not judged by it.
-  if (registered && rec?.sessionId && launch?.sessionId && launch.status === "confirmed" && rec.sessionId !== launch.sessionId && !(launch.role === "lead" && launch.identity === "changed")) stale = "its conversation is not the one ESSPI launched for this task";
+  // pending, failed or never confirmed names no session yet, so a session the developer started by hand in the worktree is not judged by it. A launch record with role "lead" is a Beta.14
+  // lead restart: Beta.15 has none (the lead is the developer's own, normally started session), so such an old record names no session that matters.
+  if (registered && rec?.sessionId && launch?.sessionId && launch.status === "confirmed" && launch.role !== "lead" && rec.sessionId !== launch.sessionId) stale = "its conversation is not the one ESSPI launched for this task";
   return { owner: o.session, ownerTask, registered, stale, unsupported: false };
 }
 
@@ -144,11 +146,6 @@ export function authorizeCli(store: Store, verb: string, args: string[], o: { cw
       if (bad) refuse(bad);
       const named = classifyRef(n.target ?? "");
       if (named.kind !== "dev" || named.team !== me.team) refuse(`A worker acts only for itself: name team${me.team}.`);
-      return;
-    }
-    case "member": {
-      const me = boundSession();
-      if (!collaborative(me)) refuse(`${who(me)} is an independent team: it has no ticket mailbox.`);
       return;
     }
     case "bound": {

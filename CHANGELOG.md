@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.1.0-beta.15: developer preview (native messaging and automatic launcher setup)
+
+Simplifies Automatic Ticket Delegation: ticket members talk through **Claude Code's own messaging** instead of an ESSPI mailbox, and **`/esspi-ai-dev:setup` installs the VS Code launcher** for you. Independent teams, approvals, delegation authority, Blueprint completion, GitHub and Bitbucket support and the guardrails are unchanged. Published as a **beta pre-release**. Migration guide: `docs/MIGRATION-BETA15.md`. Manual test checklist: `docs/BETA15-MANUAL-TESTING.md`.
+
+**Release status: developer preview. Real native messaging, the automatic extension installation and a live ticket run are pending manual validation and have NOT been performed by the maintainers.** What was done instead:
+- The full offline regression passed **877 of 877** tests (86 files, run sequentially at concurrency 1; 0 failed, 0 skipped, 0 cancelled). They use the real engine and real Git with fake Claude sessions, fake providers and a fake `code`, so no real VS Code, model or network was involved.
+- `tsc --noEmit` is clean, `claude plugin validate --strict` passes for the marketplace, the plugin, its skills and its agents, and the bundled launcher package is verified against a fresh reproducible build and its SHA-256 (`82c299f14583a9996d12ac6483cff7e95a60bee723ac4b209898edb29f2707d1`).
+- **Not done:** no real message was exchanged between two Claude Code sessions under Beta.15, no `code --install-extension` was run against a real VS Code, no complete collaborative ticket was run with a live model, and nothing new was exercised against a live GitHub or Bitbucket repository. **Automatic Ticket Delegation still supports Linux and WSL2 only.**
+
+### Native communication replaces the ESSPI mailbox
+- Ticket members use Claude Code's `ListAgents` and `SendMessage` (Claude Code 2.1.224 or newer; 2.1.234 on native Windows). Each session's brief lists its teammates by exact name and working folder, and the lead relays important engine events as plain messages.
+- A message is untrusted text: it never approves anything and never changes state, scope or ownership. ESSPI state, engine-signed delegations and your typed approvals remain the only authority. Recipient scoping is a rule in the brief, **not an enforced boundary**.
+- Launched sessions get `isolatePeerMachines: true` (only with launcher 0.3.0 or `--manual`, and never against your own settings). `esspi ticket messaging` reports availability (read-only; it never tests delivery); `esspi ticket messaging-record` is a developer-only note.
+- **Removed:** the ESSPI mailbox and its `esspi mail send|inbox|ack|status` commands (the command now only explains), the wake-up hooks (`ticket-mail`, `ticket-wake`, including the `asyncRewake` waiter), the messaging deny policy and the `LEAD_UNRESTRICTED` refusal, `esspi ticket lead-launch`, the VS Code command *ESSPI: Restart ticket lead*, and the settings `mailbox.*` and `ticket.requireMessagingDeny` (ignored if present). Tickets are started from your ordinary Claude Code session.
+
+### Automatic VS Code launcher installation (launcher 0.3.0)
+- The launcher package (`esspi-launcher-0.3.0.vsix`, SHA-256 above, 27,839 bytes) is bundled in the plugin (`plugins/esspi-ai-dev/launcher/`, with a manifest). `/esspi-ai-dev:setup` shows an **ESSPI Launcher** section and installs or updates it under the existing Setup Approval: the approval id names the package (version and checksum). Only `code --install-extension <bundled file>` is run: no download, no `--force`, no VS Code or Claude Code setting changed, no downgrade, no pull request or commit.
+- Installed and activated are reported separately. A `code` that points to the Windows host from WSL is refused. `esspi setup-check --without-launcher` / `--with-launcher` (developer-only) decline or allow it; manual installation remains a fallback.
+- Launcher 0.3.0 no longer restarts the lead and accepts only the fixed launch command (optionally with exactly `--settings {"isolatePeerMachines":true}`); it writes a heartbeat listing the open workspaces.
+
+### Status and approvals
+- **Awaiting Developer Approval** (compact: `AWAITING DEV APPROVAL`): one status in the Live Monitor, `esspi status`, `esspi pending`, session start and setup, naming the approval, the reason and the exact command. It adds no state or gate and is per task. A failed, never-published completion with repairs left now reads as awaiting your repair request.
+- **Hardened developer approval provenance:** an approval needs a transcript entry marked human-typed. A transcript with no origin markers is refused when peer messages are possible (Claude Code 2.1.224 or newer, or an unreadable version); nothing is recorded, the message is not used up and the operation keeps waiting. Developer-only commands (including the launcher choice) are refused to Claude sessions.
+
+### Compatibility and migration
+- Ticket state moves to **schema 3**. An unfinished Beta.14 ticket is never converted silently; `esspi ticket migrate-beta15` (developer-only, every Beta.14 session closed) moves it with a byte-exact backup and keeps old mailbox messages as history only. Independent-team state is untouched.
+- Beta.13 and Beta.14 cannot read schema 3; there is no automatic downgrade.
+
+### Documentation
+- README, architecture, security model, configuration, command and ticket references, and the GitHub and Bitbucket setup guides updated (automatic launcher installation, Pipelines, repository access tokens, native Windows vs Linux/WSL, updating, troubleshooting). New: `docs/MIGRATION-BETA15.md`, `docs/BETA15-MANUAL-TESTING.md`, `docs/BETA15-PLAN.md`.
+- `esspi help` lists the launcher setup options and `ticket messaging-record`; setup wording uses "Awaiting Developer Approval (Setup Approval)".
+
+### Known limitations
+- Real delivery, ordering and recipient behaviour of native messages are unverified; an idle session may not read a message until its next turn (ESSPI does not wake it).
+- A failed completion with repairs left shows as awaiting your repair request even when `esspi complete-repair --plan` would say no repair is possible.
+- Guardrails are application-level, not OS isolation; same-OS-user code is outside them. Use branch protection and required reviews on your Git host.
+
 ## 0.1.0-beta.14: developer preview (automatic ticket delegation and collaborative development)
 
 Adds **Automatic Ticket Delegation**: hand ESSPI a ticket file and it works it as one collaborative task, with one plan approval, isolated worker branches and worktrees, integration into one ticket branch, **one** Blueprint `/complete` and **one** pull request. Beta.14 **extends** Beta.13: independent teams, manual team assignment, completion precheck and repair, dependency preparation, the Live Monitor, reporting and metrics and GitHub and Bitbucket Cloud support are unchanged and need none of the new parts. No new AI agent was added: the Team Orchestrator runs as the ticket lead, and workers follow a dedicated procedure. Beta.13 (`v0.1.0-beta.13`) remains available as a rollback.

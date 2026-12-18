@@ -11,11 +11,12 @@ import {
 import { beginCompletion, completeFail, completePrecheck, completionStatusText, LEASE_MINUTES, recordCompletion } from "./completion.ts";
 import { completeRepair } from "./repair.ts";
 import { depsCheck, depsPrepare } from "./deps.ts";
-import { activateTicket, handoffChild, integrateChild, leadCommand, messagingLines, startTicket, syncChild, ticketStatusText } from "./ticket.ts";
+import { activateTicket, handoffChild, integrateChild, integrateRelay, memberRelay, startTicket, syncChild, ticketStatusText } from "./ticket.ts";
+import { AWAITING_DETAILED, awaitingApproval } from "./awaiting.ts";
+import { nativeReport, nativeText, recordAttestation, validateNote } from "./native.ts";
 import { pluginRootOf } from "./capability.ts";
-import { messagingRestriction } from "./messaging.ts";
-import { launchLead, launchTicket, issueSpec, reportLaunch } from "./launch.ts";
-import { ackMail, inboxText, mailStatusText, sendMail } from "./mailbox.ts";
+import { migrateBeta14Tickets } from "./compat.ts";
+import { launchTicket, issueSpec, reportLaunch } from "./launch.ts";
 import { ensureWatcher, monitorStatus, runWatcher, stopWatcher } from "./watcher.ts";
 import { formatNotes, markDelivered, unseenFor } from "./notify.ts";
 import { EsspiError, redact, shortHash } from "./util.ts";
@@ -24,7 +25,8 @@ import { disable as wsDisable, enable as wsEnable, openText, setHidden, statusTe
 import { computeMetrics, formatMetrics } from "./metrics.ts";
 import { computeTicketMetrics, formatTicketMetrics, ticketLeads } from "./ticketmetrics.ts";
 import { ticketReportText } from "./ticketreport.ts";
-import { consumeAuthorization } from "./authorize.ts";
+import { consumeAuthorization, consumeAuthorizationPreferring } from "./authorize.ts";
+import { assessLauncher, formatLauncher, launcherApplyText, setLauncherDeclined } from "./launchersetup.ts";
 import { PERMISSIONS_NOTES, recommendedPermissions } from "./permissions.ts";
 import { executableWarnings } from "./integrity.ts";
 import { formatRecover, recoverTask, worktreeHealth } from "./recover.ts";
@@ -101,7 +103,9 @@ function statusText(store: Store, scope: string): string {
   const out = [table(rows)];
   for (const t of tasks) {
     const p = describePending(t);
-    if (p) out.push(`\nteam${t.team} needs you: ${p.what}`);
+    const aw = awaitingApproval(t);                                               // Beta.15: one wording for every developer approval (awaiting.ts); only THIS team is affected
+    if (aw) out.push(`\nteam${t.team} ${AWAITING_DETAILED}: ${aw.label}. ${aw.reason}.\n  Type: ${aw.command}`);
+    else if (p) out.push(`\nteam${t.team} is waiting: ${p.what}`);
     if (t.state === "QUEUED") out.push(`\nteam${t.team} is queued: ${t.sync.note ?? "waiting for another team's merge"}`);
     if (t.blockedReason) out.push(`team${t.team} ${t.state}: ${t.blockedReason}`);
     if (t.pr?.lastError) out.push(`team${t.team} ${nounFor(s.repo?.provider)} status is UNKNOWN (${t.pr.lastError}); publishing is blocked until it can be verified.`);
@@ -184,7 +188,7 @@ export function main(argv: string[]): number {
       return main([v, scope, ...args]);
     }
     if (verb === "help") {
-      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | ticket <start|activate|handoff|integrate|sync-child|launch|resume|status> | workflow-text <team|ticket|ticket-worker> | mail <send|inbox|ack|status> | pending | logs <teamN|task id> | report <teamN|task id> [--final] | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-precheck, complete-repair (--plan | --resume), deps-check, deps-prepare,complete-status, complete-record, complete-fail, advance,feedback-route, publish, conflict-propose, sync-complete");
+      print("esspi: start <n> <title> [--feature <build-plan number|title>] [--jira KEY] [--after <team>] | history [terms] [--team N] [--ticket KEY] [--status S] [--local|--shared] [--limit N] | history <task id> | history context teamN [--files a,b] | paths | credentials check | metrics [teamN] | preview <start|status|stop> | workspace <...> | activate | status [all|teamN] | ticket <start|activate|handoff|integrate|sync-child|launch|resume|status|messaging|messaging-record [--note TEXT]|migrate-beta15> | workflow-text <team|ticket|ticket-worker> | pending | logs <teamN|task id> | report <teamN|task id> [--final] | stop|resume|cancel teamN | sync [all|teamN] | conflicts [all] | pr-status teamN | monitor [status|start|stop] | conflict-job [status|begin|finish|fail|abort|run|doctor|dispatch|comment] | setup-check [--apply] [--without-launcher|--with-launcher] | setup-prepare | setup-finish | setup-cleanup | setup-landing [plan|apply]\nAgent-only: conflict-job begin|finish|fail, setup-exception <reason>, plan-submit, verify-record, revisions-submit, report-prepare, complete-begin, complete-precheck, complete-repair (--plan | --resume), deps-check, deps-prepare,complete-status, complete-record, complete-fail, advance,feedback-route, publish, conflict-propose, sync-complete");
       return 0;
     }
     const store = openStore(process.cwd());
@@ -195,15 +199,24 @@ export function main(argv: string[]): number {
     switch (verb) {
       case "setup-check": {
         const apply = has(args, "--apply");
-        if (apply) { consumeAuthorization(store, "setup-apply", "*", []); if (args.includes("--enable-workspace")) consumeAuthorization(store, "workspace", "enable", []); }
+        const noLauncher = has(args, "--without-launcher"), yesLauncher = has(args, "--with-launcher");
+        if (noLauncher && yesLauncher) throw new EsspiError("BAD_ARGS", "esspi setup-check: use either --without-launcher or --with-launcher, not both");
+        if (noLauncher || yesLauncher) { authorizeCli(store, "setup-launcher-choice", []); setLauncherDeclined(noLauncher); }                       // the developer's choice about the ESSPI Launcher, kept in ESSPI's own state (never a VS Code or Claude Code setting)
+        let usedFlags: string[] = [];
+        if (apply) {
+          usedFlags = consumeAuthorizationPreferring(store, "setup-apply", "*", [], (f) => f.some((x) => x.startsWith("hash:")));     // ONE typed request; the one that names a proposal wins, so the launcher approval is not wasted on a plain one
+          if (args.includes("--enable-workspace")) consumeAuthorization(store, "workspace", "enable", []);
+        }
         const cleaned = cleanupSetup(store);                        // a merged setup PR is confirmed with the Git host, then ESSPI's own setup worktree/branch are removed
         const plan = planSetup(store);                              // read-only: fetches the remote, judges the COMMITTED target (never the working tree)
         const report = discover(store.ctx, { assessment: plan.built.a, detect: detectConfigOf(store), configFile: store.configFile, remote: selectedRemote(store, flag(args, "--remote")) ?? undefined });
         report.blockers.push(...setupBlockers(plan));
         const waiting = setupWaiting(plan);                         // a normal waiting state (approval, merge, work in progress) is reported as WAITING, never as a blocker
         const monitorPlan = planStatusline(store.ctx.repoRoot);                       // read-only: the live monitor's proposal (only the user-level statusLine entry)
-        print(json ? JSON.stringify({ ...report, ready: setupReady(plan) && !report.blockers.length, waiting, setup: { state: plan.state, id: plan.built.id, items: plan.built.a?.items ?? [], scope: plan.built.scope, steps: plan.steps, blockers: plan.built.blockers }, cleanup: cleaned, monitor: monitorPlan }, null, 2)
-          : `${formatReport(report)}\n\n${cleaned.action === "cleaned" || cleaned.action === "kept" && cleaned.detail.includes("merged") ? `${cleaned.detail}\n\n` : ""}${formatSetupPlan(plan)}${waiting ? `\n\nWAITING (this is not an error): ${waiting.message}. An exit code of 0 only means no problem was found; readiness is the state line above.` : ""}\n\n${formatStatuslinePlan(monitorPlan)}`);
+        const launcher = assessLauncher(store.ctx.repoRoot);                          // read-only: what is bundled, what VS Code reports installed, whether the launcher is running here. Never throws, never installs.
+        const launcherText = formatLauncher(launcher, plan.built.id, { repoNeedsApproval: plan.state === "awaiting-approval" || plan.optional.length > 0 }).join("\n");
+        print(json ? JSON.stringify({ ...report, ready: setupReady(plan) && !report.blockers.length, waiting, setup: { state: plan.state, id: plan.built.id, items: plan.built.a?.items ?? [], scope: plan.built.scope, steps: plan.steps, blockers: plan.built.blockers }, cleanup: cleaned, monitor: monitorPlan, launcher: { action: launcher.action, reason: launcher.reason, bundled: launcher.bundle ? { version: launcher.bundle.version, sha256: launcher.bundle.sha256 } : null, installed: launcher.installed, host: launcher.code ? { path: launcher.code.path, kind: launcher.code.kind } : null, connection: launcher.connection, activation: launcher.activation, manual: launcher.manual } }, null, 2)
+          : `${formatReport(report)}\n\n${cleaned.action === "cleaned" || cleaned.action === "kept" && cleaned.detail.includes("merged") ? `${cleaned.detail}\n\n` : ""}${formatSetupPlan(plan)}\n\n${launcherText}${waiting ? `\n\nWAITING (this is not an error): ${waiting.message}. An exit code of 0 only means no problem was found; readiness is the state line above.` : ""}\n\n${formatStatuslinePlan(monitorPlan)}`);
         if (apply) {
           const driftNote = driftMessage(store.read().repo);                                 // revalidating a moved remote is exactly what apply does, so that one note is not a reason to stop
           if (report.blockers.some((b) => b !== driftNote)) { print("\nNot saving: blockers must be resolved first."); return 2; }
@@ -216,12 +229,15 @@ export function main(argv: string[]): number {
           store.mutate((s) => { if (s.repo) s.repo.validatedAt = new Date().toISOString(); });
           print(`\nSaved non-secret repository metadata (${meta.provider}, target ${meta.targetRef}). No remote changes were made.`);
           try { print(`\n${setupStatusline(store.ctx.repoRoot)}`); } catch (e) { print(`\nLive workflow monitor not enabled: ${(e as Error).message}`); }    // covered by the same typed setup request; never blocks setup
+          // The launcher: installed only when the request that was just used NAMED this exact package (its id carries the version and checksum). No pull request, no commit, nothing outside VS Code's own extension folder.
+          const launcherNote = launcherApplyText(store.ctx.repoRoot, launcher, { id: plan.built.id, repoId: plan.built.repoId }, usedFlags);
+          if (launcherNote) print(`\n${launcherNote}`);
         }
         return report.blockers.length ? 2 : 0;
       }
       case "setup-prepare": {
         const r = prepareSetup(store, "full");
-        print(json ? JSON.stringify(r, null, 2) : [`Setup ${r.resumed ? "resumed" : "prepared"} in ${r.worktree} (branch ${r.branch}, from the committed target ${r.baseSha.slice(0, 8)}). Approved scope ${r.id}.`, "", r.done ? "No agent steps are needed: run  esspi setup-finish" : r.brief].join("\n"));
+        print(json ? JSON.stringify(r, null, 2) : [`Setup ${r.resumed ? "resumed" : "prepared"} in ${r.worktree} (branch ${r.branch}, from the committed target ${r.baseSha.slice(0, 8)}). Approved scope ${r.id}.`, ...(r.launcher ? ["", r.launcher] : []), "", r.done ? "No agent steps are needed: run  esspi setup-finish" : r.brief].join("\n"));
         return 0;
       }
       case "setup-finish": {
@@ -278,24 +294,31 @@ export function main(argv: string[]): number {
         if (sub === "start") {
           const remote = flag(args, "--remote"); const target = flag(args, "--target"); const id = flag(args, "--id"); const title = flag(args, "--title"); const mt = flag(args, "--max-teams");
           const r = startTicket(store, { file: args[0] ?? "", id, title, remote, target, ...(mt !== undefined ? { maxTeams: /^\d+$/.test(mt) ? Number(mt) : NaN } : {}) }); ensureWatcher(store);
-          print(json ? JSON.stringify({ lead: r.lead.team, task: r.lead.id, ticket: r.ticketId, upgraded: r.upgraded }, null, 2) : [`Ticket ${r.ticketId}: lead ${r.lead.team} claimed task ${r.lead.id}`, `Branch:   ${r.lead.branch}`, `Worktree: ${r.lead.worktree}`, `Ticket text (copied, read-only reference): ${r.lead.ticket?.ticketFile}`, `Workers: at most ${Math.min(store.config().ticket.maxTeams, r.lead.ticket?.maxTeams ?? store.config().ticket.maxTeams)} (one worker is not a delegation: the lead does the work itself, as an ordinary team would)`, r.upgraded ? "Collaborative state (schema 2) was activated; your independent teams are unchanged." : "", r.registered, r.messaging.level === "unverified" ? `Native messaging: THIS session is not restricted (${r.messaging.why}). Planning is unaffected, but workers are not started until it is. Before activating, restart this same conversation with the policy (nothing else changes; close this session yourself with /exit first):\n  esspi ticket lead-launch ${r.lead.team}    [VS Code opens the terminal; --manual prints the one command]\n(or deny SendMessage and ListAgents once in your Claude Code settings).` : `Native messaging: this session is restricted (${r.messaging.level}).`, "", "The lead analyses the ticket and writes a plan and delegation.json in its run folder. After YOU approve that plan: esspi ticket activate " + r.lead.team].filter(Boolean).join("\n"));
+          print(json ? JSON.stringify({ lead: r.lead.team, task: r.lead.id, ticket: r.ticketId, upgraded: r.upgraded }, null, 2) : [`Ticket ${r.ticketId}: lead ${r.lead.team} claimed task ${r.lead.id}`, `Branch:   ${r.lead.branch}`, `Worktree: ${r.lead.worktree}`, `Ticket text (copied, read-only reference): ${r.lead.ticket?.ticketFile}`, `Workers: at most ${Math.min(store.config().ticket.maxTeams, r.lead.ticket?.maxTeams ?? store.config().ticket.maxTeams)} (one worker is not a delegation: the lead does the work itself, as an ordinary team would)`, r.upgraded ? "Collaborative state (schema 3) was activated; your independent teams are unchanged. Beta.14 sessions can no longer open this repository's ticket data." : "", r.registered, "", "The lead analyses the ticket and writes a plan and delegation.json in its run folder. After YOU approve that plan: esspi ticket activate " + r.lead.team].filter(Boolean).join("\n"));
           return 0;
         }
-        if (sub === "activate") { const r = activateTicket(store, args[0] ?? ""); ensureWatcher(store); print(json ? JSON.stringify(r, null, 2) : [`Ticket ${r.lead}: ${r.reissued ? "authority re-issued" : "workers created"} for split ${shortHash(r.proposalHash)}`, ...r.children.map((c) => `  [${c.key}] team ${c.team} ${c.state} — ${c.branch}`), ...r.launches.map((l) => `  team ${l.team}: ${l.skipped ? `NOT launched (${l.skipped})` : `launch requested (${l.requestId}); the ESSPI VS Code launcher opens the session. No launcher? esspi ticket launch ${r.lead} team${l.team} --manual`}`), `${messagingLines(store, store.activeTask(store.read(), r.lead), messagingRestriction(store.ctx.repoRoot)).join("\n")}`].join("\n")); return 0; }
+        if (sub === "activate") { const r = activateTicket(store, args[0] ?? ""); ensureWatcher(store); print(json ? JSON.stringify(r, null, 2) : [`Ticket ${r.lead}: ${r.reissued ? "authority re-issued" : "workers created"} for split ${shortHash(r.proposalHash)}`, ...r.children.map((c) => `  [${c.key}] team ${c.team} ${c.state} — ${c.branch}`), ...r.launches.map((l) => `  team ${l.team}: ${l.skipped ? `NOT launched (${l.skipped})` : `launch requested (${l.requestId}); the ESSPI VS Code launcher opens the session. No launcher? esspi ticket launch ${r.lead} team${l.team} --manual`}`), "Workers coordinate with the lead through Claude Code's own messaging (SendMessage / ListAgents). ESSPI state, not a message, decides what is allowed."].join("\n")); return 0; }
         if (sub === "handoff") { const r = handoffChild(store, args[0] ?? ""); print(`Team ${r.team} handed off ${r.commits} commit(s) (${r.changed.length} file(s)) at ${shortHash(r.head)}. The ticket lead integrates it; Blueprint's /complete is NOT run by workers.`); return 0; }
-        if (sub === "integrate") { const r = integrateChild(store, args[0] ?? "", args[1] ?? ""); print(`Team ${r.team} integrated into the ticket branch (${shortHash(r.parentBefore)} -> ${shortHash(r.parentAfter)})${r.already ? " [already in Git; recorded]" : ""}.${r.started.length ? ` Started: ${r.started.length} waiting worker(s).` : ""}`); return 0; }
+        if (sub === "integrate") { const r = integrateChild(store, args[0] ?? "", args[1] ?? ""); print(`Team ${r.team} integrated into the ticket branch (${shortHash(r.parentBefore)} -> ${shortHash(r.parentAfter)})${r.already ? " [already in Git; recorded]" : ""}.${r.started.length ? ` Started: ${r.started.length} waiting worker(s).` : ""}${r.waiting.length ? `\n${integrateRelay(store, args[0] ?? "", r.waiting)}` : ""}`); return 0; }
         if (sub === "sync-child") { const r = syncChild(store, args[0] ?? ""); print(r.merged ? `Team ${r.team} brought up to date with the ticket branch (${shortHash(r.head)}). Verify again before handing off.` : `Team ${r.team} already contains the ticket branch.`); return 0; }
-        if (sub === "status") { print(ticketStatusText(store, args[0], { refresh: true })); return 0; }
-        if (sub === "lead-command") { print(`Restart the ticket lead's conversation with the messaging policy (it resumes this conversation; session options are not kept across a resume, so they are given again):\n  ${leadCommand(store, args[0] ?? "")}\nEasier: close this session yourself (/exit), then run  esspi ticket lead-launch ${args[0] ?? "T<n>"}  (VS Code opens the terminal; --manual prints one validated command).`); return 0; }
-        // The lead's own restart with the messaging policy (Phase 8). A developer's command: it never ends a session and a live one refuses it.
-        if (sub === "lead-launch") {
-          const manual = has(args, "--manual"); const fresh = has(args, "--fresh"); const rest = args.filter((a) => !a.startsWith("--"));
-          const r = launchLead(store, rest[0], { manual, fresh });
+        if (sub === "status") { print(ticketStatusText(store, args[0], { refresh: true, native: true })); return 0; }
+        // Native messaging as ESSPI can see it: detected from the version and the settings, never from a delivery. Read-only.
+        if (sub === "messaging") { const r = nativeReport(store.ctx.repoRoot); print(json ? JSON.stringify(r, null, 2) : nativeText(r)); return 0; }
+        // The developer's own note that a message was seen to arrive. A note, not proof; nothing in ESSPI reads it for a decision (the guard refuses this verb to Claude sessions).
+        if (sub === "messaging-record") {
+          const note = validateNote(flag(args, "--note")); const r = nativeReport(store.ctx.repoRoot);
+          const a = recordAttestation({ claudeVersion: r.claudeVersion, platform: r.platform, note });
+          print(`Recorded: you saw a message arrive between two sessions on ${a.at.slice(0, 10)} with Claude Code ${a.claudeVersion ?? "unknown"} (${a.platform}). This is your note, not a test result, and it grants nothing; it is shown as "recorded by the developer" and is marked "not re-verified" if Claude Code is updated.`);
+          return 0;
+        }
+        // Beta.15: moves an unfinished Beta.14 ticket to schema 3. A developer's command (the guard refuses it to Claude sessions); every Beta.14 session must be closed first.
+        if (sub === "migrate-beta15") {
+          const r = migrateBeta14Tickets(store);
           print(json ? JSON.stringify(r, null, 2) : [
-            `Ticket lead ${r.team}: ${r.reused ? "restart already requested" : "restart requested"} (${r.mode === "resume" ? `resumes the conversation ${r.sessionId}` : "a NEW conversation: the earlier one is not continued, the ticket state is"}; messaging policy on; no prompt, so nothing is spent until you type).`,
-            r.command ? `Run this in a terminal of your own:\n  ${r.command}` : "The ESSPI VS Code launcher opens the terminal. Not installed? Use: esspi ticket lead-launch " + r.team + " --manual",
-            "Resume keeps the session id as documented by Claude Code, but ESSPI checks it when the session starts and records whether it was preserved (esspi ticket status). The plan and its approval are not asked for again.",
-          ].join("\n"));
+            r.moved ? "Ticket data moved to schema 3 (Beta.15). A byte-exact backup of the earlier state was kept." : "Ticket data is already schema 3; nothing to move.",
+            r.restored.length ? `Workers that Beta.14 had paused only for its messaging policy are un-paused: ${r.restored.join(", ")}. Restart each with: esspi ticket resume T<n> team<N>` : "",
+            r.legacyMessages ? `${r.legacyMessages} old Beta.14 mailbox message(s) are kept as history in the state file. They are not delivered and their text is not shown.` : "",
+          ].filter(Boolean).join("\n"));
           return 0;
         }
         // Interactive sessions for the workers. `launch-spec` and `launch-report` are the fixed commands of the VS Code launcher (a program, not a Claude session).
@@ -308,23 +331,11 @@ export function main(argv: string[]): number {
         }
         if (sub === "launch-spec") { const id = flag(args, "--request") ?? ""; print(JSON.stringify(issueSpec(store, id))); return 0; }
         if (sub === "launch-report") { const id = flag(args, "--request") ?? ""; const res = flag(args, "--result") ?? ""; const why = flag(args, "--reason"); print(JSON.stringify(reportLaunch(store, id, res, why))); return 0; }
-        throw new EsspiError("BAD_COMMAND", "esspi ticket start <ticket-file> [--id KEY] [--max-teams N] [--title T] [--target BRANCH] | activate T<n> | handoff team<n> | integrate T<n> team<n> | sync-child team<n> | lead-command T<n> | lead-launch [T<n>] [--manual] [--fresh] | launch T<n> [team<n>] [--manual] | resume T<n> team<n> [--manual] | status [T<n>]");
+        throw new EsspiError("BAD_COMMAND", "esspi ticket start <ticket-file> [--id KEY] [--max-teams N] [--title T] [--target BRANCH] | activate T<n> | handoff team<n> | integrate T<n> team<n> | sync-child team<n> | migrate-beta15 | launch T<n> [team<n>] [--manual] | resume T<n> team<n> [--manual] | status [T<n>] | messaging | messaging-record [--note TEXT]");
       }
       case "mail": {
-        // The ticket mailbox (Beta.14). The sender is the ticket member whose worktree this command runs in; there is no way to name one. Message text is data, never an instruction.
-        const sub = args.shift() ?? "status";
-        if (sub === "send") {
-          const kind = flag(args, "--kind"); const replyTo = flag(args, "--reply-to"); let body = flag(args, "--body");
-          if (has(args, "--stdin")) body = readFileSync(0, "utf8");
-          const to = args.find((a) => !a.startsWith("--")) ?? "";
-          const r = sendMail(store, process.cwd(), { to, kind: kind ?? "", body: body ?? "", replyTo });
-          print(`${r.duplicate ? "Already queued" : "Queued"} ${r.id} for team ${r.to} (${r.actionable ? "actionable: it may wake the recipient once" : "routine: shown at the recipient's next interaction"}); ${r.queued} waiting for them.`);
-          return 0;
-        }
-        if (sub === "inbox") { let shown = false; const text = inboxText(store, process.cwd(), (t) => { shown = true; print(t); }); if (!shown) print(text); return 0; }
-        if (sub === "ack") { const r = ackMail(store, process.cwd(), args.filter((a) => !a.startsWith("--"))); print(`Acknowledged: ${r.acked.join(", ") || "none"}${r.already.length ? `; already done: ${r.already.join(", ")}` : ""}.`); return 0; }
-        if (sub === "status") { print(mailStatusText(store, args.find((a) => !a.startsWith("--")))); return 0; }
-        throw new EsspiError("BAD_COMMAND", "esspi mail send <team<N>|T<n>> --kind <kind> --body \"text\" [--reply-to <id>] | inbox | ack <id> [...] | status [T<n>]");
+        // Beta.14's ticket mailbox is gone. This stub only explains that; it reads and writes nothing.
+        throw new EsspiError("MAILBOX_REMOVED", "The ESSPI mailbox was removed in Beta.15. Members of a ticket talk through Claude Code's own messaging: use ListAgents to find a session (your brief lists the exact names and working folders of this ticket's members) and SendMessage to write to it. A message is only a note: facts come from `esspi ticket status`; `esspi ticket messaging` shows what ESSPI can tell about native messaging here.");
       }
       case "workflow-text": {
         // Prints one of the plugin's own workflow skills (the text the skill system would load), so a skill can say "follow the team workflow from section N" without copying it.
@@ -351,8 +362,12 @@ export function main(argv: string[]): number {
       }
       case "pending": {
         const tasks = scopeTasks(store, args[0] ?? "all"); const lines: string[] = [];
-        if (json) { print(JSON.stringify(tasks.map((t) => ({ team: t.team, taskId: t.id, state: t.state, pending: pendingKind(t) })), null, 2)); return 0; }
-        for (const t of tasks) { const p = describePending(t); if (p) lines.push(`team${t.team} (${t.id}): ${p.what}${p.how.length ? "\n  " + p.how.join("\n  ") : ""}`); }
+        if (json) { print(JSON.stringify(tasks.map((t) => ({ team: t.team, taskId: t.id, state: t.state, pending: pendingKind(t), awaiting: awaitingApproval(t) })), null, 2)); return 0; }
+        for (const t of tasks) {
+          const p = describePending(t); const aw = awaitingApproval(t);
+          if (aw) lines.push(`team${t.team} (${t.id}): ${AWAITING_DETAILED}: ${aw.label}\n  Reason: ${aw.reason}${p ? `\n  ${p.what}` : ""}\n  Type one of:\n    ${[aw.command, ...aw.alternatives].join("\n    ")}`);
+          else if (p) lines.push(`team${t.team} (${t.id}): ${p.what}${p.how.length ? "\n  " + p.how.join("\n  ") : ""}`);
+        }
         print(lines.join("\n\n") || "Nothing is waiting for you."); return 0;
       }
       case "logs": {
@@ -445,9 +460,9 @@ export function main(argv: string[]): number {
         if (has(args, "--final")) { print(finalReportText(store, args[0] ?? "")); return 0; }
         print(reportText(store, args[0] ?? "all")); return 0;
       }
-      case "stop": { const t = stop(store, args[0] ?? ""); print(`Team ${t.team} paused at a safe point. Progress and files are preserved. Resume with: /esspi-ai-dev:coordinator team${t.team} resume`); return 0; }
-      case "resume": { const t = resume(store, args[0] ?? ""); print(`Team ${t.team} resumed at ${t.state}.`); return 0; }
-      case "cancel": { const r = cancel(store, args[0] ?? ""); print(`Team ${r.task.team} task cancelled; the team is free. Worktree and branch were kept${r.dirty ? " (it has uncommitted changes, preserved)" : ""}: ${r.task.worktree}`); return 0; }
+      case "stop": { const t = stop(store, args[0] ?? ""); print([`Team ${t.team} paused at a safe point. Progress and files are preserved. Resume with: /esspi-ai-dev:coordinator team${t.team} resume`, memberRelay(store, t.id, "paused")].filter(Boolean).join("\n")); return 0; }
+      case "resume": { const t = resume(store, args[0] ?? ""); print([`Team ${t.team} resumed at ${t.state}.`, memberRelay(store, t.id, "resumed")].filter(Boolean).join("\n")); return 0; }
+      case "cancel": { const r = cancel(store, args[0] ?? ""); print([`Team ${r.task.team} task cancelled; the team is free. Worktree and branch were kept${r.dirty ? " (it has uncommitted changes, preserved)" : ""}: ${r.task.worktree}`, memberRelay(store, r.task.id, "cancelled")].filter(Boolean).join("\n")); return 0; }
       case "advance": {
         const before = store.activeTask(store.read(), teamKey(args[0] ?? "")).state;
         const t = advance(store, args[0] ?? "", (args[1] ?? "") as TaskState);

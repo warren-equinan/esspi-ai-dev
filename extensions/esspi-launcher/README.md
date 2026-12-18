@@ -1,29 +1,24 @@
 # ESSPI Launcher (VS Code)
 
-A deliberately small extension (one file, no dependencies, no network) that opens the interactive Claude Code terminals of an ESSPI collaborative ticket's workers, and, on your command, restarts the ticket lead's session with the messaging policy. **It decides nothing.** Authorization, validation and orchestration are done by the ESSPI engine (`esspi ticket ...`).
+A deliberately small extension (one file, no dependencies, no network) that opens the interactive Claude Code terminals of an ESSPI collaborative ticket's workers. **It decides nothing.** Authorization, validation and orchestration are done by the ESSPI engine (`esspi ticket ...`).
 
-The extension is optional. Independent teams (`/esspi-ai-dev:team`) never need it, and a collaborative ticket works without it too: `esspi ticket launch T<n> --manual` and `esspi ticket lead-launch T<n> --manual` print the same validated command for you to run in a terminal of your own.
+Since ESSPI Beta.15 the extension is **installed for you by `/esspi-ai-dev:setup`**: the plugin carries the verified package (`launcher/` inside the plugin folder), setup shows the version and checksum in its proposal, and installs it after you approve that proposal. Decline with `--without-launcher`. You never need to download or locate the `.vsix`; the manual commands below are the fallback.
+
+The extension is optional. Independent teams (`/esspi-ai-dev:team`) never need it, and a collaborative ticket works without it too: `esspi ticket launch T<n> --manual` prints the same validated command for you to run in a terminal of your own.
 
 ## What it does
 
 1. Watches the launch inbox (`~/.esspi-ai-dev/launch/inbox`, or `$ESSPI_STATE_HOME/launch/inbox`) for request files the engine wrote.
 2. For a request that belongs to a folder of **this** VS Code window, runs the fixed command `esspi ticket launch-spec --request <id>`. The engine checks the single-use nonce, the approved plan and the worker's delegation, that the worktree is in place, and that **no session is already running** for that worker or in its worktree. It answers with the exact command line.
 3. Checks the answer against a strict allow-list: a `claude` executable with an absolute path, working directory inside the repository, and exactly
-   - worker: `--session-id|--resume <uuid> --name "ESSPI <ticket> team <n>" [--settings '{"permissions":{"deny":["SendMessage","ListAgents"]}}'] "<fixed prompt naming the task id>"`
-   - lead restart: `--session-id|--resume <uuid> --name "ESSPI <ticket> lead T<n>" --settings '{"permissions":{"deny":["SendMessage","ListAgents"]}}'` (the policy is mandatory and there is **no prompt**)
-
-   The settings value is compared byte for byte; any other option is refused.
+   `--session-id|--resume <uuid> --name "ESSPI <ticket>.<tag> team <n>" [--settings '{"isolatePeerMachines":true}'] "<fixed prompt naming the task id>"`.
+   The settings value is compared byte for byte; any other option is refused. `isolatePeerMachines` only makes Claude Code ask before a message reaches **another machine**; it restricts nothing on this one.
 4. Opens one terminal with `createTerminal({ shellPath, shellArgs, cwd })` and reports the result with `esspi ticket launch-report`.
+5. Writes `launcher-heartbeat.json` in ESSPI's state folder every 30 seconds: its version, its process, and the folders of this window. Setup reads it only to tell "installed" from "running for this repository"; nothing is decided from it.
 
-The session starts in its own worktree, in **your** permission mode (no permission flag and no `--plugin-dir` is ever passed; the one addition is `--settings` with a fixed, session-only deny rule for Claude Code's native `SendMessage` and `ListAgents`, which Claude Code merges with your rules and which can never weaken them), with the installed ESSPI plugin. Claude Code's own repository trust applies exactly as if you had started the session by hand; the launcher never edits any Claude file or setting. A worker's brief reaches its session through ESSPI's `SessionStart` hook.
+The session starts in its own worktree, in **your** permission mode (no permission flag and no `--plugin-dir` is ever passed), with the installed ESSPI plugin. Claude Code's own repository trust applies exactly as if you had started the session by hand; the launcher never edits any Claude file or setting. A worker's brief reaches its session through ESSPI's `SessionStart` hook. Workers and the lead talk through Claude Code's own `SendMessage` / `ListAgents`; this extension has no part in that.
 
-## The command "ESSPI: Restart ticket lead"
-
-Claude Code reads `--settings` when a session starts, so a lead session that was started without the messaging policy can only get it from a **new process that resumes the same conversation**. Close the old lead session yourself (`/exit`; the conversation is kept), then run *ESSPI: Restart ticket lead* from the Command Palette. It runs the one fixed command `esspi ticket lead-launch` in your repository folder (with several open tickets it asks which, from the engine's own list) and the resulting request goes through the four steps above.
-
-- The engine refuses while the lead's session is still running, when it cannot tell, and when it has no session id it observed itself plus that conversation on disk. It never ends a session and never guesses (`--continue` is not used). `esspi ticket lead-launch T<n> --fresh` starts a new conversation instead (the ticket, plan and approvals stay).
-- The plan, its approval and the ticket state are not touched, so no plan is approved again.
-- Whether the resumed session really keeps its session id is **recorded when it starts** (`identity: preserved` or `changed` in `esspi ticket status`); it is not assumed. This is still to be confirmed live on your machine before the feature is called validated.
+**Removed in 0.3.0:** the command *ESSPI: Restart ticket lead* and the messaging deny policy. The lead is your own Claude Code session.
 
 ## What it never does
 
@@ -40,7 +35,7 @@ Turn automatic launching off with the setting `esspi.autoLaunch`.
 - **Linux or WSL2** (collaborative tickets are not available on native Windows or macOS in this release).
 - **VS Code on Windows must use Remote-WSL** (open the project from inside WSL, with *WSL: Reopen Folder in WSL* or `code .` run in the WSL terminal). The extension is a *workspace* extension: it is installed and runs on the WSL side, where the ESSPI state folder, `esspi` and `claude` live. Installing it only on the Windows side does nothing.
 - The `code` command available in your **WSL** terminal (it is VS Code's remote CLI, added when you open a WSL window; `which code` should print a path under `~/.vscode-server/`).
-- Claude Code installed in WSL (`claude --version`) and the ESSPI plugin Beta.14 (`claude plugin list`).
+- Claude Code installed in WSL (`claude --version`) and the ESSPI plugin Beta.15 (`claude plugin list`).
 - The workspace folder **trusted** in VS Code (Workspace Trust). The extension does nothing in an untrusted workspace.
 - No Marketplace account and no internet access are needed for the extension itself.
 
@@ -54,7 +49,7 @@ node extensions/esspi-launcher/scripts/build-vsix.mjs        # writes extensions
 
 The build is reproducible (explicit file list, fixed order and timestamps, stored entries): the same sources give the same bytes and the same sha256, which the command prints.
 
-**Install** (in a terminal of your own; with VS Code Remote-WSL run it **inside the WSL distribution**, where `code` is the remote CLI; the extension declares `extensionKind: workspace`, so it is installed on the WSL side where the state folder and `claude` are):
+**Install by hand** (setup does this for you; in a terminal of your own; with VS Code Remote-WSL run it **inside the WSL distribution**, where `code` is the remote CLI; the extension declares `extensionKind: workspace`, so it is installed on the WSL side where the state folder and `claude` are):
 
 ```bash
 code --install-extension /path/to/esspi-launcher-<version>.vsix
@@ -90,7 +85,6 @@ Everything the extension does can be done by hand, and a ticket never depends on
 
 ```bash
 esspi ticket launch T1 --manual        # prints the exact, validated command for each ready worker
-esspi ticket lead-launch T1 --manual   # prints the lead's restricted-restart command
 ```
 
 Run each printed command in a terminal of your own (one terminal per worker, started from a shell where your SSH agent is loaded). The engine applies the same checks (single use, nonce, no second session for the same worker); only the terminal opening is manual. Independent teams (`/esspi-ai-dev:team`) never need the extension.
@@ -106,7 +100,7 @@ Run each printed command in a terminal of your own (one terminal per worker, sta
 | A second click does nothing | Intended: the engine refuses a second session for the same worker (duplicate-launch prevention) |
 | The terminal opens but `claude` asks to trust the folder | Claude Code's own repository-trust dialog; answer it yourself. The extension never edits Claude's files or settings |
 | After an update the old behaviour remains | Same version number? Reinstall with `--force`, then *Developer: Reload Window* |
-| "launcher.json does not name an 'esspi' command" or the engine cannot be started | The extension runs the absolute `esspi` path that the engine records in `launcher.json` (in ESSPI's state folder, written with the first launch request, owner-only). After moving or reinstalling the plugin, the next `esspi ticket activate` or `lead-launch` rewrites it; until then use the manual fallback |
+| "launcher.json does not name an 'esspi' command" or the engine cannot be started | The extension runs the absolute `esspi` path that the engine records in `launcher.json` (in ESSPI's state folder, written with the first launch request, owner-only). After moving or reinstalling the plugin, the next `esspi ticket activate` rewrites it; until then use the manual fallback |
 
 ## Platforms
 

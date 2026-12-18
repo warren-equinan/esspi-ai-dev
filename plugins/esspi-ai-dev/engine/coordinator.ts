@@ -928,7 +928,6 @@ export function resume(store: Store, teamArg: string): Task {
     if (task.state !== "PAUSED" && task.state !== "BLOCKED") throw new EsspiError("NOT_PAUSED", `Task is ${task.state}; only PAUSED or BLOCKED tasks can be resumed.`);
     needWorktree(task);
     if (task.ticket?.role === "child") {                                                                 // a ticket worker is un-paused by the engine's own rules, not by a command it can type for itself
-      if (task.ticket.policyPaused) throw new EsspiError("POLICY_PAUSED", `Team ${task.team} was paused because its session is not restricted from native cross-session messaging. It continues when a restricted session starts for it (esspi ticket resume <lead> team${task.team}), not by this command.`);
       const v = verifyDelegation(store, s, task.id);
       if (!v.ok) throw new EsspiError("DELEGATION_INVALID", `Team ${task.team} has no valid delegation (${v.reason}), so it is not resumed. The ticket lead re-issues authority (esspi ticket activate) or the plan is re-approved.`);
     }

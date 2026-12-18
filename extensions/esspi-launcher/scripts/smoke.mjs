@@ -83,7 +83,7 @@ export function runSmoke(o = {}) {
     const info = JSON.parse(readFileSync(join(home, "launcher.json"), "utf8")); const st = statSync(join(home, "launcher.json"));
     const okOwner = (typeof process.getuid !== "function" || st.uid === process.getuid()) && (st.mode & 0o022) === 0;
     const caps = Array.isArray(info.capabilities) ? info.capabilities : [];
-    const need = ["launch1", "lead-launch1"].filter((c) => !caps.includes(c));
+    const need = ["launch1"].filter((c) => !caps.includes(c));
     add("launcher.json", okOwner && !need.length && String(info.esspi ?? "").endsWith("esspi") ? PASS : FAIL, !okOwner ? "launcher.json is not owned by you or is writable by others" : need.length ? `the engine does not list ${need.join(", ")}: update the plugin` : `protocol ${info.protocol}, capabilities ${caps.join(", ")}`);
   } catch { add("launcher.json", SKIP, "not written yet: the engine writes it with the first launch request (Stage A creates one without any model call)"); }
   return { results, ok: !results.some((r) => r.status === FAIL), id, version, vsix };

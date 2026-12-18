@@ -11,10 +11,10 @@ import { activateTicket, handoffChild, integrateChild, startTicket, syncChild, t
 import { git, proposal, refused, reset, ticket } from "./ticket-helpers.ts";
 
 // ------------------------------------------------------------------------------------------------------------------ start
-test("ticket start: a lead identity, the ticket copied and hashed, schema 2 activated, this session registered, independent teams untouched", () => {
+test("ticket start: a lead identity, the ticket copied and hashed, schema 3 activated, this session registered, independent teams untouched", () => {
   try {
     const w = ticket({ independent: 2 }); const s = w.store.read();
-    assert.equal(w.lead.team, "T1"); assert.equal(s.schema, 2); assert.ok(s.migration); assert.equal(w.started.ticketId, "ABC-123");
+    assert.equal(w.lead.team, "T1"); assert.equal(s.schema, 3); assert.ok(s.migration); assert.equal(w.started.ticketId, "ABC-123");
     assert.equal(w.lead.ticket!.role, "parent"); assert.match(w.lead.ticket!.ticketSha256!, /^[0-9a-f]{64}$/); assert.ok(readFileSync(w.lead.ticket!.ticketFile!, "utf8").includes("checkout form"));
     assert.match(w.lead.worktree, /ticketT1-/); assert.equal(existsSync(w.lead.worktree), true); assert.equal(s.teams.T1!.activeTaskId, w.lead.id);
     assert.deepEqual(Object.keys(s.teams).sort(), ["1", "2", "T1"], "the lead is a separate identity beside the numbered teams");

@@ -11,6 +11,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { atomicWrite, LockBusyError, withLock } from "./fsx.ts";
 import { consumeAuthorization } from "./authorize.ts";
+import { approvalIdFor, installApproved } from "./launchersetup.ts";
+import { AWAITING_DETAILED } from "./awaiting.ts";
 import { CONFIG_PATH, MANIFEST_PATH, MIN_BLUEPRINT, PINNED_BLUEPRINT, filesAtRef, filesInDir, judge, mergeLanding, versionOk, type PolicyReport } from "./blueprint.ts";
 import { assertRemoteWorkAllowed, connectRepo, providerOf, repoRef } from "./coordinator.ts";
 import { blockedMessage, detectHosting, driftMessage } from "./hosting.ts";
@@ -32,7 +34,11 @@ const isEmpty = (s: SetupScope): boolean => !s.install && !s.update && !s.config
 
 export interface Built {
   mode: SetupMode; target: string; remote: string; baseSha: string; fetched: boolean; blockers: string[];
-  a: Assessment | null; policy: PolicyReport; scope: SetupScope; id: string; empty: boolean;
+  a: Assessment | null; policy: PolicyReport; scope: SetupScope; empty: boolean;
+  /** The id the developer types to approve: the repository scope id, with the bundled launcher package (id, version, sha-256) mixed in when the launcher is part of setup (Beta.15). */
+  id: string;
+  /** The repository-only scope id: what finish and resume compare, so declining the launcher or a plugin update never invalidates a prepared setup. */
+  repoId: string;
   /** The provider hosting the remote and how people name it in messages (Beta.12). */
   provider: ProviderId; noun: string;
   openPr?: { number: number; url?: string; state: string };
@@ -43,7 +49,7 @@ const NO_SCOPE: SetupScope = { install: false, update: false, config: false, ado
 export function build(store: Store, mode: SetupMode): Built {
   const root = store.ctx.repoRoot;
   const t = peekTarget(store);
-  const blank: Built = { mode, target: t?.target ?? "(unknown)", remote: t?.remote ?? "", baseSha: "", fetched: false, blockers: [], a: null, policy: { ok: false, featurePrefix: "feature/", problems: [] }, scope: NO_SCOPE, id: "", empty: false, provider: "unknown", noun: "the Git host" };
+  const blank: Built = { mode, target: t?.target ?? "(unknown)", remote: t?.remote ?? "", baseSha: "", fetched: false, blockers: [], a: null, policy: { ok: false, featurePrefix: "feature/", problems: [] }, scope: NO_SCOPE, id: "", repoId: "", empty: false, provider: "unknown", noun: "the Git host" };
   if (!t) return { ...blank, blockers: ["no remote or target branch to check; connect a remote first"] };
   const f = fetchRemote(root, t.remote);
   const sha = revParse(root, t.target);
@@ -54,7 +60,7 @@ export function build(store: Store, mode: SetupMode): Built {
   const hosting = { id: connected && connected !== "unknown" ? connected : detectHosting(store, t.remote).id };
   const a = assessCommitted(committedAt(root, t.target), sha, hosting.id);
   const scope = restrict(a.scope, mode);
-  const b: Built = { ...blank, provider: hosting.id, noun: nounFor(hosting.id), baseSha: sha, fetched: f.ok, a, policy, scope, id: scopeId(scope), empty: isEmpty(scope) };
+  const b: Built = { ...blank, provider: hosting.id, noun: nounFor(hosting.id), baseSha: sha, fetched: f.ok, a, policy, scope, id: approvalIdFor(scopeId(scope)), repoId: scopeId(scope), empty: isEmpty(scope) };
   if (repoMeta?.drift) b.blockers.push(driftMessage(repoMeta)!);
   if (!f.ok) b.blockers.push(`cannot verify the remote (${f.err}); the policy is not treated as landed`);
   if (a.installed && a.configProblem) b.blockers.push(`${a.configProblem}; fix it yourself, ESSPI will not rewrite a malformed config`);
@@ -109,7 +115,7 @@ export const landingBlockers = (p: LandingPlan): string[] =>
 export interface SetupPlan { built: Built; state: Readiness; steps: string[]; requiredMissing: string[]; warnings: string[]; record?: SetupLanding; optional: string[] }
 
 const STATE_TEXT: Record<Readiness, string> = {
-  ready: "READY", warning: "READY (with warnings)", "setup-required": "SETUP REQUIRED (setup is in progress)", "awaiting-approval": "AWAITING YOUR APPROVAL",
+  ready: "READY", warning: "READY (with warnings)", "setup-required": "SETUP REQUIRED (setup is in progress)", "awaiting-approval": `${AWAITING_DETAILED} (Setup Approval)`,
   "awaiting-merge": "AWAITING PR MERGE", blocked: "BLOCKED",
 };
 
@@ -157,7 +163,7 @@ export const setupReady = (p: SetupPlan): boolean => p.state === "ready" || p.st
  * is reported as WAITING (exit code 5 for --apply, 0 for the plain check) and never as an error.
  */
 export function setupWaiting(p: SetupPlan): { state: "awaiting-approval" | "awaiting-merge" | "setup-required"; message: string } | null {
-  if (p.state === "awaiting-approval") return { state: p.state, message: `setup is waiting for your approval: type /esspi-ai-dev:setup approve ${p.built.id} to approve exactly the proposal above` };
+  if (p.state === "awaiting-approval") return { state: p.state, message: `${AWAITING_DETAILED}: Setup Approval. Type /esspi-ai-dev:setup approve ${p.built.id} to approve exactly the proposal above` };
   if (p.state === "awaiting-merge") return { state: p.state, message: `setup is waiting for its pull request to be merged in ${p.built.noun}${p.built.openPr?.url ? ` (${p.built.openPr.url})` : ""}` };
   if (p.state === "setup-required") return { state: p.state, message: `setup is in progress${p.record?.worktree ? ` in ${p.record.worktree}` : ""}: finish the remaining steps there, then run esspi setup-finish` };
   return null;
@@ -165,7 +171,9 @@ export function setupWaiting(p: SetupPlan): { state: "awaiting-approval" | "awai
 
 // ---- prepare ----------------------------------------------------------------------------------------------------------------------------------------------
 
-export interface PrepareResult { resumed: boolean; worktree: string; branch: string; baseSha: string; id: string; scope: SetupScope; done: boolean; steps: string[]; brief: string }
+export interface PrepareResult { resumed: boolean; worktree: string; branch: string; baseSha: string; id: string; scope: SetupScope; done: boolean; steps: string[]; brief: string;
+  /** What happened to the ESSPI Launcher under the same approval (installed, already current, kept, or why not and what to do by hand). Absent on a resumed run. */
+  launcher?: string }
 
 function lockedSetup<T>(store: Store, fn: () => T): T {
   try { return withLock(store.lockPath("setup"), fn, { timeoutMs: Number(process.env.ESSPI_SETUP_LOCK_WAIT_MS) || 30_000, leaseMs: 120_000 }); }
@@ -288,9 +296,14 @@ function prepareLocked(store: Store, mode: SetupMode): PrepareResult {
   if (plan.empty) throw new EsspiError("NOTHING_TO_DO", "The committed baseline already carries everything setup needs; nothing to change.");
   if (plan.openPr?.state === "OPEN") throw new EsspiError("PR_EXISTS", `Setup PR #${plan.openPr.number} is already open${plan.openPr.url ? ` (${plan.openPr.url})` : ""}. Merge it in the Git host; no second PR is created.`);
   const live = rec?.flow === "consolidated" && rec.phase === "prepared" ? rec : undefined;
+  let approvedNow = false;                                                              // true only when THIS run used up a typed approval (a resumed run uses none)
   if (live) {
-    if (live.approvedId !== plan.id) needApproval(store, plan.id, `The scope of the setup changed since you approved ${live.approvedId} (the committed ${plan.target} is different now), so it`);
-  } else needApproval(store, plan.id, "This publishes a setup branch and pull request, so it");
+    if (live.approvedId !== plan.repoId) { needApproval(store, plan.id, `The scope of the setup changed since you approved ${live.approvedId} (the committed ${plan.target} is different now), so it`); approvedNow = true; }
+  } else { needApproval(store, plan.id, "This publishes a setup branch and pull request, so it"); approvedNow = true; }
+  // The launcher is part of the SAME approval (its package is mixed into the id). It is installed right after the approval is used, before the repository work, so a launcher problem can never
+  // block the setup pull request and a repository problem can never lose the install. installApproved never throws and never installs a package the approval did not name.
+  const launcher = approvedNow ? installApproved(store.ctx.repoRoot, plan.repoId, plan.id) : undefined;
+  if (launcher) store.event("setup-launcher", { action: launcher.assessment.action, ok: launcher.outcome.ok, attempted: launcher.outcome.attempted, installed: launcher.outcome.installed });
   const meta = connectRepo(store);
   assertRemoteWorkAllowed(store, meta);                                                 // a re-pointed remote is revalidated first (setup-check --apply), never published to
   const prov = providerOf(meta); const ref = repoRef(meta);
@@ -300,7 +313,7 @@ function prepareLocked(store: Store, mode: SetupMode): PrepareResult {
 
   const wt = setupWorktree(store);
   store.mutate((s) => {                                                              // record BEFORE creating anything: an interruption can then always be resumed
-    s.setup = { ...(live ?? {}), hash: plan.id, branch: SETUP_BRANCH, worktree: wt, baseSha: live?.baseSha ?? plan.baseSha, preparedAt: live?.preparedAt ?? now(), flow: "consolidated", phase: "prepared", approvedId: plan.id, scope: plan.scope, target: plan.target, mode };
+    s.setup = { ...(live ?? {}), hash: plan.repoId, branch: SETUP_BRANCH, worktree: wt, baseSha: live?.baseSha ?? plan.baseSha, preparedAt: live?.preparedAt ?? now(), flow: "consolidated", phase: "prepared", approvedId: plan.repoId, scope: plan.scope, target: plan.target, mode };
   });
   const { wt: dir, reused, refreshed } = ensureWorktree(store, plan, live);
   const done: string[] = [];
@@ -308,7 +321,7 @@ function prepareLocked(store: Store, mode: SetupMode): PrepareResult {
   deterministicSteps(dir, plan.scope, done);
   store.event("setup-prepared", { id: plan.id, resumed: reused, mode });
   const agentSteps = Boolean(plan.scope.adoption || plan.scope.overview || plan.scope.verify);
-  return { resumed: reused, worktree: dir, branch: SETUP_BRANCH, baseSha: plan.baseSha, id: plan.id, scope: plan.scope, done: !agentSteps, steps: describeScope(plan.scope, plan.a), brief: mode === "full" ? buildBrief(plan.a, plan.scope, dir, done) : "" };
+  return { resumed: reused, worktree: dir, branch: SETUP_BRANCH, baseSha: plan.baseSha, id: plan.id, scope: plan.scope, done: !agentSteps, steps: describeScope(plan.scope, plan.a), brief: mode === "full" ? buildBrief(plan.a, plan.scope, dir, done) : "", launcher: launcher?.text };
 }
 
 /** The Setup Agent records the one documented exception through this (never by hand-editing JSON). */
@@ -398,9 +411,9 @@ function finishLocked(store: Store): FinishResult {
   // 1. Revalidate against the committed target as it is NOW. Same scope: carry on from the new base. Different scope: the developer must approve the new proposal.
   const plan = build(store, mode);
   if (!plan.a || plan.blockers.length) throw new EsspiError("CANNOT_APPLY", `Cannot finish the setup: ${plan.blockers.join("; ") || "target unknown"}`);
-  if (plan.id !== rec.approvedId) {
-    needApproval(store, plan.id, `The committed ${plan.target} changed what setup has to do (approved ${rec.approvedId}, now ${plan.id}), so finishing it`);
-    store.mutate((s) => { if (s.setup) { s.setup.approvedId = plan.id; s.setup.scope = plan.scope; s.setup.hash = plan.id; } });
+  if (plan.repoId !== rec.approvedId) {
+    needApproval(store, plan.id, `The committed ${plan.target} changed what setup has to do (approved ${rec.approvedId}, now ${plan.repoId}), so finishing it`);
+    store.mutate((s) => { if (s.setup) { s.setup.approvedId = plan.repoId; s.setup.scope = plan.scope; s.setup.hash = plan.repoId; } });
   }
 
   // 2. Allow-list and the developer's own files.

@@ -8,13 +8,12 @@ import { test } from "node:test";
 import { computeMetrics } from "../plugins/esspi-ai-dev/engine/metrics.ts";
 import { reportPrepare, advance } from "../plugins/esspi-ai-dev/engine/coordinator.ts";
 import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
-import { ackMail, armWaiter, confirmWake, deliver, sendMail, waitStep } from "../plugins/esspi-ai-dev/engine/mailbox.ts";
 import { activateTicket, handoffChild, integrateChild, syncChild } from "../plugins/esspi-ai-dev/engine/ticket.ts";
 import { computeTicketMetrics, formatTicketMetrics, lengthOf, maxOverlap, stayIntervals, unionOf } from "../plugins/esspi-ai-dev/engine/ticketmetrics.ts";
 import { collectTicketReport, ticketReportText } from "../plugins/esspi-ai-dev/engine/ticketreport.ts";
 import type { State, TaskState } from "../plugins/esspi-ai-dev/engine/types.ts";
 import { commitIn } from "./helpers.ts";
-import { live, sec } from "./mail-helpers.ts";
+import { live } from "./ticket-helpers.ts";
 import { git, refused, reset, ticket } from "./ticket-helpers.ts";
 
 const T0 = Date.parse("2026-12-17T00:00:00.000Z"); const min = (n: number): number => T0 + n * 60_000; const iso = (n: number): string => new Date(min(n)).toISOString();
@@ -78,20 +77,11 @@ test("a worker that waits for another is dependency waiting, not execution; a wo
 });
 
 // ------------------------------------------------------------------------------------------------------------------ metrics: messages, wake-ups, integration events
-test("message, wake-up and rate-limit counts come from the mailbox; handed-to-Claude-Code is not model receipt; acknowledged counts only actionable messages the recipient acknowledged", () => {
+test("messages are not measured: ESSPI neither carries nor records Claude Code's native messages, so the metrics say so and invent no message count; Beta.14 history is not counted either", () => {
   try {
-    const w = live(); const to = `team${w.ui.team}`; const post = (kind: string, body: string): string => sendMail(w.store, w.api.worktree, { to, kind, body }).id;
-    const now = Date.now(); const token = armWaiter(w.store, w.ui.id, "sess", sec(3600));
-    const b1 = post("blocker", "first blocker"); const st = waitStep(w.store, w.ui.id, token, now); assert.equal(st.kind, "deliver"); if (st.kind === "deliver") confirmWake(w.store, w.ui.id, st.token);
-    const b2 = post("blocker", "second blocker, inside the wake-up interval"); const st2 = waitStep(w.store, w.ui.id, token, now + sec(10)); assert.equal(st2.kind, "wait", "held back by the rate limit; the message stays queued");
-    post("progress", "routine"); deliver(w.store, w.ui.id, "tool"); ackMail(w.store, w.ui.worktree, [b1]);
-    const m = metrics(w);
-    assert.equal(m.messages.total, 3); assert.deepEqual(m.messages.byKind, { blocker: 2, progress: 1 }); assert.equal(m.messages.actionable, 2);
-    assert.equal(m.messages.automaticWakeUps, 1, "exactly the wake-up that was delivered and confirmed"); assert.equal(m.messages.rateLimitedWakeUps, 1, "the second blocker was held back once"); void b2;
-    assert.equal(m.messages.acknowledged, 1, "b1 was acknowledged by its recipient; b2 was not"); assert.ok(m.messages.handedToClaudeCode >= 1);
-    const again = metrics(w); assert.equal(again.messages.rateLimitedWakeUps, 1, "asking again does not count the same held-back message twice");
-    for (let i = 0; i < 3; i++) waitStep(w.store, w.ui.id, token, now + sec(20 + i)); assert.equal(metrics(w).messages.rateLimitedWakeUps, 1, "a waiter polling the same held-back message is not a new event");
-    const text = formatTicketMetrics(m); assert.match(text, /handed to Claude Code \(hook output written; NOT proof that a model read it\)/); assert.doesNotMatch(text, /exactly[- ]once|guaranteed|received by the model/i);
+    const w = live(); w.store.mutate((s) => { (s as unknown as Record<string, unknown>).mailbox = { messages: [{ id: "M-1", ticketId: "ABC-123", kind: "blocker", body: "old", status: "queued", actionable: true, deliveries: 1 }], wake: { x: { count: 4 } } }; });
+    const m = metrics(w) as unknown as Record<string, unknown>; assert.equal(m.messages, undefined);
+    const text = formatTicketMetrics(metrics(w)); assert.match(text, /messages: not measured[\s\S]*neither carries nor records/); assert.doesNotMatch(text, /wake-ups?:|mail:|handed to Claude Code/i);
   } finally { reset(); }
 });
 
@@ -107,7 +97,7 @@ test("integration retries, conflicts and refusals are counted from the engine's 
     const m = metrics(w, new Date().toISOString());
     assert.equal(m.integration.integrations, 2); assert.equal(m.integration.refusedByCode.ORDER, 1); assert.equal(m.integration.refusedByCode.NEEDS_SYNC, 1);
     assert.ok(m.integration.retries >= 1, "NEEDS_SYNC and the sync that followed are the retry"); assert.equal(m.integration.conflicts, 0); assert.equal(m.integration.scopeViolations, 0);
-    // a conflict the engine recorded is counted as one (the mailbox kind and the refusal code both count)
+    // a conflict the engine recorded is counted as one (by its refusal code)
     w.store.event("integration-refused", { team: "T1", task: ui.id, ticket: "ABC-123", code: "SYNC_CONFLICT" });
     assert.equal(metrics(w, new Date().toISOString()).integration.conflicts, 1);
     // scope violations at hand-off or integration are counted by what was refused, not by what a worker claimed
@@ -127,8 +117,7 @@ test("session records: starts, resumes, pauses and unexpected ends are counted f
     const m = metrics(w); const a = m.workers.perWorker.find((x) => x.key === "api")!;
     assert.equal(a.sessionStarts, 1); assert.equal(a.sessionResumes, 1); assert.equal(a.unexpectedSessionEnds, 1); assert.equal(a.pausedTransitions, 1);
     assert.equal(m.sessions.starts >= 1 && m.sessions.resumes === 1 && m.sessions.pausedTransitions === 1 && m.sessions.unexpectedEnds === 1, true);
-    // the engine's own pause for an unrestricted session is a separate, named count
-    w.store.event("session-unrestricted", { task: w.ui.id, team: w.ui.team, why: "test" }); assert.equal(metrics(w).sessions.unrestrictedPauses, 1);
+    assert.equal((m.sessions as Record<string, unknown>).unrestrictedPauses, undefined, "there is no messaging policy to pause for any more");
   } finally { reset(); }
 });
 
@@ -186,18 +175,18 @@ test("scope is re-checked from Git when the report is written: a commit the work
   } finally { reset(); }
 });
 
-test("the lead's lock violations, stale integrated verification and a missing approval are all in the report; mail text and other tickets' data are not", () => {
+test("the lead's lock violations, stale integrated verification and a missing approval are all in the report; old mailbox text and other tickets' data are not", () => {
   try {
-    const w = live(); const MARK = "ZZ-SECRET-MARKER-9f3a"; sendMail(w.store, w.api.worktree, { to: `team${w.ui.team}`, kind: "blocker", body: `please do not leak ${MARK}` });
+    const w = live(); const MARK = "ZZ-SECRET-MARKER-9f3a"; w.store.mutate((s) => { (s as unknown as Record<string, unknown>).mailbox = { messages: [{ id: "M-1", ticketId: "ABC-123", kind: "blocker", body: `please do not leak ${MARK}`, status: "queued", to: { taskId: w.ui.id }, from: { taskId: w.api.id } }], wake: {} }; });
     commitIn(w.lead.worktree, "src/ui/lead.ts", "x");
     const text = ticketReportText(w.store, "T1"); assert.match(text, /violations found in Git: commit [0-9a-f]+: src\/ui\/lead\.ts/); assert.ok(!text.includes(MARK)); assert.ok(!ticketReportText(w.store, "T1", { json: true }).includes(MARK), "message bodies are never reproduced");
-    assert.match(text, /mail sent \d+, received \d+, unread \d+/, "only counts");
+    assert.match(text, /Claude Code's own messaging[\s\S]*neither carries nor records/, "the report says messages are not part of the evidence"); assert.match(text, /1 old Beta\.14 mailbox message\(s\) as history \(not delivered, not shown\)/, "only a count of the history");
     const r = collectTicketReport(w.store, w.store.read().tasks[w.lead.id]!); assert.equal(r.integrated.lockViolations.length, 1); assert.equal(r.integrated.lockedAreas, 2);
     assert.match(ticketReportText(w.store, "T9"), /not a ticket lead/); assert.match(ticketReportText(w.store, "team1"), /not a ticket lead/);
   } finally { reset(); }
 });
 
-test("the worker report: one worker's stages, checks, scope, sessions and mail counts; by team number, key or task id; an unknown worker lists the real ones", () => {
+test("the worker report: one worker's stages, checks, scope and sessions; by team number, key or task id; an unknown worker lists the real ones", () => {
   try {
     const w = live(); w.work("api", { "src/api/a.ts": "1" });
     for (const id of [`team${w.api.team}`, w.api.team, "api", w.api.id]) { const t = ticketReportText(w.store, "T1", { worker: id }); assert.match(t, /# Worker report: team \d+ \[api\] of ticket ABC-123/, id); assert.match(t, /check \[passed\] \(required\) unit tests/); assert.match(t, /scope check/); assert.doesNotMatch(t, /\[ui\]/); }
@@ -219,15 +208,15 @@ test("the lead's FINAL report (report-prepare) carries the 'Collaborative ticket
 });
 
 // ------------------------------------------------------------------------------------------------------------------ who may ask
-test("the shell guard: the lead and the developer may run report/metrics for a ticket and print the lead's restart command; workers and independent teams may not", () => {
+test("the shell guard: the lead and the developer may run report/metrics for a ticket; workers and independent teams may not", () => {
   try {
     const w = live({ independent: 1 }); const ind = w.independent[0]!; const root = w.f.work;
-    for (const c of ["esspi report T1", "esspi report T1 --json", "esspi report T1 --worker api", "esspi metrics T1", "esspi ticket lead-command T1"]) {
+    for (const c of ["esspi report T1", "esspi report T1 --json", "esspi report T1 --worker api", "esspi metrics T1"]) {
       assert.equal(sh(w.lead.worktree, c), "allow", `lead: ${c}`); assert.equal(sh(root, c), "allow", `developer: ${c}`);
       assert.equal(sh(w.api.worktree, c), "deny", `worker: ${c}`); assert.equal(sh(ind.worktree, c), "deny", `independent team: ${c}`);
     }
     // unchanged for everyone else's own things
     assert.equal(sh(ind.worktree, "esspi metrics team" + ind.team), "allow"); assert.equal(sh(ind.worktree, "esspi report team" + ind.team), "allow"); assert.equal(sh(w.api.worktree, "esspi ticket status"), "allow");
-    assert.equal(sh(w.lead.worktree, "esspi ticket lead-command T9"), "deny", "another ticket's lead is not this lead");
+    assert.equal(sh(w.lead.worktree, "esspi report T9"), "deny", "another ticket's lead is not this lead");
   } finally { reset(); }
 });

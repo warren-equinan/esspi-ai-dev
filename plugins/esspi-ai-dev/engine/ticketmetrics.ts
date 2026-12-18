@@ -47,7 +47,7 @@ function ticketEvents(store: Store, ticketId: string, taskIds: Set<string>): Eve
   const out: EventRow[] = []; if (!existsSync(store.eventsFile)) return out;
   let text = ""; try { text = readFileSync(store.eventsFile, "utf8"); } catch { return out; }
   for (const line of text.split("\n")) {
-    if (!line) continue; if (!/"kind":"(integration-refused|sync-refused|handoff-refused|sync-child|handoff|integrated|session-unrestricted|session-restricted-resume|mail-wake)"/.test(line)) continue;
+    if (!line) continue; if (!/"kind":"(integration-refused|sync-refused|handoff-refused|sync-child|handoff|integrated)"/.test(line)) continue;
     try { const e = JSON.parse(line) as EventRow; if (e.ticket === ticketId || (e.task && taskIds.has(e.task))) out.push(e); } catch { /* skip a damaged line */ }
   }
   return out;
@@ -65,8 +65,7 @@ export interface TicketMetrics {
   /** Summed over workers; the lead's time is never in here. */
   cumulative: { workerExecutionSeconds: number; workerVerificationSeconds: number; dependencyWaitSeconds: number; handoffToIntegratedSeconds: number; parallelism: number | null };
   workers: { assigned: number; maxConcurrent: number; integrated: number; cancelled: number; perWorker: WorkerMetrics[] };
-  sessions: { starts: number; resumes: number; pausedTransitions: number; unexpectedEnds: number; unrestrictedPauses: number };
-  messages: { total: number; byKind: Record<string, number>; actionable: number; handedToClaudeCode: number; acknowledged: number; stillQueued: number; automaticWakeUps: number; rateLimitedWakeUps: number; sessionsOutOfWakeUps: number };
+  sessions: { starts: number; resumes: number; pausedTransitions: number; unexpectedEnds: number };
   integration: { integrations: number; retries: number; conflicts: number; refusedByCode: Record<string, number>; scopeViolations: number };
   outcome: { leadState: TaskState; blueprintCompletion: string; pullRequest: { number?: number; state?: string; url?: string } | null };
   tokens: { measured: boolean; complete: boolean; total: TokenTotals | null; byTask: Array<{ taskId: string; team: string; role: string; total: TokenTotals | null; sessionsLinked: number }>; note: string };
@@ -115,17 +114,12 @@ export function computeTicketMetrics(store: Store, lead: Task, nowIso = new Date
   const spans: Interval[][] = kids.map((k) => { const ex = stayIntervals(k, ["DEVELOPING", "REVISING", "VERIFYING", "ADVANCED_REVIEW", "PROPOSING_REVISIONS", "WAITING_REVISION_APPROVAL"], endOf(k)); return ex.length ? [{ from: ex[0]!.from, to: ex[ex.length - 1]!.to }] : []; });
   const wallExec = lengthOf(unionOf(execSets.flat())), wallVer = lengthOf(unionOf(verSets.flat())), wallHand = lengthOf(unionOf(handSets.flat()));
 
-  // ---- the mailbox
-  const msgs = (s.mailbox?.messages ?? []).filter((m) => m.ticketId === tk.ticketId); const byKind: Record<string, number> = {};
-  for (const m of msgs) byKind[m.kind] = (byKind[m.kind] ?? 0) + 1;
-  const wakes = [...ids].map((id) => s.mailbox?.wake[id]).filter((w): w is NonNullable<typeof w> => !!w);
-
   // ---- integration (facts from the engine's own refusals and records)
   const refusedByCode: Record<string, number> = {};
   for (const e of events) if ((e.kind === "integration-refused" || e.kind === "sync-refused" || e.kind === "handoff-refused") && e.code) refusedByCode[e.code] = (refusedByCode[e.code] ?? 0) + 1;
   const syncs = events.filter((e) => e.kind === "sync-child" && e.merged).length;
   const retries = syncs + (refusedByCode.NEEDS_SYNC ?? 0) + (refusedByCode.MOVED ?? 0) + (refusedByCode.PARENT_DIRTY ?? 0) + (refusedByCode.STALE_VERIFICATION ?? 0);
-  const conflicts = (refusedByCode.SYNC_CONFLICT ?? 0) + (byKind.conflict ?? 0);
+  const conflicts = refusedByCode.SYNC_CONFLICT ?? 0;
 
   // ---- tokens: real transcripts only; a transcript linked to two tasks is counted once
   const seen = new Set<string>(); const byTask: TicketMetrics["tokens"]["byTask"] = []; let total = zero(); let measured = false; let complete = true;
@@ -144,11 +138,7 @@ export function computeTicketMetrics(store: Store, lead: Task, nowIso = new Date
     wallClock: { totalSeconds: Math.max(0, (leadEnd - m.startedMs) / 1000), planningSeconds: planning, humanApprovalWaitSeconds: approval, externalWaitSeconds: external, workerExecutionSeconds: wallExec, workerVerificationSeconds: wallVer, integratedVerificationSeconds: integratedVerification, handoffToIntegratedSeconds: wallHand },
     cumulative: { workerExecutionSeconds: cumExec, workerVerificationSeconds: cumVer, dependencyWaitSeconds: cumDep, handoffToIntegratedSeconds: cumHand, parallelism: wallExec > 0 ? cumExec / wallExec : null },
     workers: { assigned: kids.length, maxConcurrent: maxOverlap(spans), integrated: kids.filter((k) => k.state === "INTEGRATED").length, cancelled: kids.filter((k) => k.state === "CANCELLED").length, perWorker },
-    sessions: { starts: perWorker.reduce((n, w) => n + w.sessionStarts, 0), resumes: perWorker.reduce((n, w) => n + w.sessionResumes, 0), pausedTransitions: perWorker.reduce((n, w) => n + w.pausedTransitions, 0), unexpectedEnds: perWorker.reduce((n, w) => n + w.unexpectedSessionEnds, 0), unrestrictedPauses: events.filter((e) => e.kind === "session-unrestricted").length },
-    messages: {
-      total: msgs.length, byKind, actionable: msgs.filter((x) => x.actionable).length, handedToClaudeCode: msgs.filter((x) => x.deliveries > 0).length, acknowledged: msgs.filter((x) => x.actionable && x.status === "acked").length,
-      stillQueued: msgs.filter((x) => x.status === "queued" || x.status === "delivered").length, automaticWakeUps: wakes.reduce((n, w) => n + w.count, 0), rateLimitedWakeUps: wakes.reduce((n, w) => n + (w.limited?.length ?? 0), 0), sessionsOutOfWakeUps: wakes.filter((w) => w.exhausted).length,
-    },
+    sessions: { starts: perWorker.reduce((n, w) => n + w.sessionStarts, 0), resumes: perWorker.reduce((n, w) => n + w.sessionResumes, 0), pausedTransitions: perWorker.reduce((n, w) => n + w.pausedTransitions, 0), unexpectedEnds: perWorker.reduce((n, w) => n + w.unexpectedSessionEnds, 0) },
     integration: { integrations: tk.integrations?.length ?? 0, retries, conflicts, refusedByCode, scopeViolations: refusedByCode.OUT_OF_SCOPE ?? 0 },
     outcome: { leadState: lead.state, blueprintCompletion: lead.completion ? `${lead.completion.state}${lead.completion.failure ? ` (failed: ${lead.completion.failure.reason.slice(0, 80)})` : ""}` : lead.state === "COMPLETING" ? "running" : "not started", pullRequest: lead.pr ? { number: lead.pr.number, state: lead.pr.state, url: lead.pr.url } : null },
     tokens: { measured, complete: measured && complete, total: measured ? total : null, byTask, note },
@@ -170,9 +160,8 @@ export function formatTicketMetrics(m: TicketMetrics): string {
     `  CUMULATIVE (summed over workers; the lead's time is never in here): execution ${fmtT(c.workerExecutionSeconds)} | verification ${fmtT(c.workerVerificationSeconds)} | waiting on dependencies ${fmtT(c.dependencyWaitSeconds)}${c.parallelism === null ? "" : ` | parallelism ${c.parallelism.toFixed(2)}x (cumulative execution / wall-clock execution)`}`,
     `  workers: ${m.workers.assigned} assigned, at most ${m.workers.maxConcurrent} working at once, ${m.workers.integrated} integrated${m.workers.cancelled ? `, ${m.workers.cancelled} cancelled` : ""}`,
     ...m.workers.perWorker.map((x) => `    team ${x.team} [${x.key}] ${x.state}: execution ${fmtT(x.executionSeconds)}, verification ${fmtT(x.verificationSeconds)}${x.dependsOn.length ? `, waited on ${x.dependsOn.join("+")} ${fmtT(x.dependencyWaitSeconds)}` : ""}${x.handoffToIntegratedSeconds !== null ? `, handed off to integrated ${fmtT(x.handoffToIntegratedSeconds)}` : ""}; sessions started ${x.sessionStarts}, resumed ${x.sessionResumes}, paused ${x.pausedTransitions}x, unexpected ends ${x.unexpectedSessionEnds}`),
-    `  sessions: ${m.sessions.starts} started, ${m.sessions.resumes} resumed, ${m.sessions.pausedTransitions} pause(s), ${m.sessions.unexpectedEnds} unexpected end(s)${m.sessions.unrestrictedPauses ? `, ${m.sessions.unrestrictedPauses} paused because the session was not restricted from native messaging` : ""}`,
-    `  mail: ${m.messages.total} message(s) [${Object.entries(m.messages.byKind).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}]; ${m.messages.actionable} actionable; ${m.messages.handedToClaudeCode} handed to Claude Code (hook output written; NOT proof that a model read it); ${m.messages.acknowledged} actionable acknowledged by the recipient; ${m.messages.stillQueued} not yet acknowledged or shown`,
-    `  wake-ups: ${m.messages.automaticWakeUps} automatic, ${m.messages.rateLimitedWakeUps} held back by the rate limit (still delivered later), ${m.messages.sessionsOutOfWakeUps} session(s) used up their budget`,
+    `  sessions: ${m.sessions.starts} started, ${m.sessions.resumes} resumed, ${m.sessions.pausedTransitions} pause(s), ${m.sessions.unexpectedEnds} unexpected end(s)`,
+    `  messages: not measured (members use Claude Code's own messaging; ESSPI neither carries nor records it).`,
     `  integration: ${m.integration.integrations} integrated, ${m.integration.retries} retr${m.integration.retries === 1 ? "y" : "ies"} (syncs and refused-then-repeated), ${m.integration.conflicts} conflict event(s), ${m.integration.scopeViolations} scope violation(s) refused${Object.keys(m.integration.refusedByCode).length ? `; refusals by code: ${Object.entries(m.integration.refusedByCode).map(([k, v]) => `${k} ${v}`).join(", ")}` : ""}`,
     `  outcome: lead ${m.outcome.leadState}; Blueprint completion ${m.outcome.blueprintCompletion}; pull request ${m.outcome.pullRequest ? `${m.outcome.pullRequest.number !== undefined ? `#${m.outcome.pullRequest.number} ` : ""}${m.outcome.pullRequest.state ?? "unknown"}` : "none yet"}`,
   ];

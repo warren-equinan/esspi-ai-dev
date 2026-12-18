@@ -27,7 +27,7 @@ const proposal = (): any => ({
 const sha256 = (s: string): string => createHash("sha256").update(s).digest("hex");
 const refused = (fn: () => unknown, re: RegExp, code?: string): void => assert.throws(fn, (e: any) => (code ? e.code === code : true) && re.test(String(e.message)), `expected a refusal matching ${re}`);
 
-/** Team 1 is an INDEPENDENT team. Teams 2 and 3 become ticket children. T1 is the ticket lead. The state is already schema 2. */
+/** Team 1 is an INDEPENDENT team. Teams 2 and 3 become ticket children. T1 is the ticket lead. The state is already schema 3. */
 function scene(opts: { schema2?: boolean } = {}) {
   const f = makeFixture(); const store = openStore(f.work);
   const t1 = startTeam(store, { team: "1", title: "Independent" }); const c2 = startTeam(store, { team: "2", title: "Api" }); const c3 = startTeam(store, { team: "3", title: "Ui" });
@@ -97,7 +97,7 @@ test("issue is idempotent for the same plan and split, and refuses a different s
 // ------------------------------------------------------------------------------------------------------------------ nothing is issued without a person, on schema 1, or with an invalid split
 test("no delegation without the collaborative state: schema 1 is refused, and issuing never migrates by itself", () => {
   const w = scene({ schema2: false }); w.submitPlan(); w.approve();
-  refused(() => w.issue(), /schema 2/, "SCHEMA_NOT_ACTIVE");
+  refused(() => w.issue(), /collaborative ticket state/, "SCHEMA_NOT_ACTIVE");
   assert.equal(w.store.read().schema, 1, "still schema 1: activation is a separate, checked step"); assert.equal(w.store.read().delegations, undefined);
 });
 

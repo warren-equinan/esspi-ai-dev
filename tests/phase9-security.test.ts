@@ -200,11 +200,11 @@ test("a lead session is recorded only for the process that started the hook, in 
   const t = ticket(); t.submit(); t.approve();
   try {
     const sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-    ticketSessionStart(t.store, t.lead.worktree, { session_id: sid }, undefined, sessionIn(t.f.work));                              // a session somewhere else claims the lead's worktree
+    ticketSessionStart(t.store, t.lead.worktree, { session_id: sid }, sessionIn(t.f.work));                              // a session somewhere else claims the lead's worktree
     assert.equal(t.store.read().tasks[t.lead.id]!.ticket!.leadSession?.pid, undefined);
-    ticketSessionStart(t.store, t.lead.worktree, { session_id: sid }, undefined, sessionIn(t.lead.worktree, [], { argv: ["claude", "-p"] }));   // print mode
+    ticketSessionStart(t.store, t.lead.worktree, { session_id: sid }, sessionIn(t.lead.worktree, [], { argv: ["claude", "-p"] }));   // print mode
     assert.equal(t.store.read().tasks[t.lead.id]!.ticket!.leadSession?.pid, undefined);
-    ticketSessionStart(t.store, t.lead.worktree, { session_id: sid }, undefined, sessionIn(t.lead.worktree));
+    ticketSessionStart(t.store, t.lead.worktree, { session_id: sid }, sessionIn(t.lead.worktree));
     assert.equal(t.store.read().tasks[t.lead.id]!.ticket!.leadSession?.pid, 9001);
   } finally { reset(); }
 });
@@ -225,15 +225,12 @@ test("ATTACK: worker impersonation: a worker session cannot act for another work
   try {
     const mine = c.as(c.api.worktree);
     c.call(mine, c.api.worktree, "ticket", "handoff", `team${c.api.team}`);                                                  // its own: allowed
-    c.call(mine, c.api.worktree, "mail", "inbox");
     refused(() => c.call(mine, c.ui.worktree, "ticket", "handoff", `team${c.ui.team}`), REFUSED, /belongs to ticket worker team/);   // `cd ../ui` first
-    refused(() => c.call(mine, c.ui.worktree, "mail", "send", c.t.lead.team, "--kind", "status", "--body", "x"), REFUSED, /belongs to ticket worker team/);
     refused(() => c.call(mine, c.api.worktree, "ticket", "handoff", `team${c.ui.team}`), REFUSED);                           // from its own directory, naming the other worker
     refused(() => c.call(mine, c.api.worktree, "ticket", "sync-child", `team${c.ui.team}`), REFUSED);
     refused(() => c.call(mine, c.api.worktree, "ticket", "integrate", c.t.lead.team, `team${c.api.team}`), REFUSED, /lead's operations/);
     refused(() => c.call(mine, c.api.worktree, "ticket", "activate", c.t.lead.team), REFUSED);
     refused(() => c.call(mine, c.t.lead.worktree, "ticket", "integrate", c.t.lead.team, `team${c.api.team}`), REFUSED);       // worker session, lead's directory
-    refused(() => c.call(mine, c.t.lead.worktree, "mail", "send", c.ui.team, "--kind", "status", "--body", "x"), REFUSED);     // posing as the lead to write to the other worker
     refused(() => c.call(mine, c.api.worktree, "complete-begin", c.t.lead.team), /not available to a ticket worker/);       // the ticket's one /complete is the lead's (the worker-specific refusal comes first)
   } finally { reset(); }
 });
@@ -256,7 +253,6 @@ test("ATTACK: unauthorized direct engine commands: no session, an unregistered s
   const c = crew();
   try {
     refused(() => c.call(c.none(c.api.worktree), c.api.worktree, "ticket", "handoff", `team${c.api.team}`), REFUSED, /not started by one|detached or scripted/);     // a detached process in the worker's directory
-    refused(() => c.call(c.none(c.api.worktree), c.api.worktree, "mail", "send", c.t.lead.team, "--kind", "status", "--body", "x"), REFUSED);
     refused(() => c.call(c.none(c.api.worktree), c.api.worktree, "ticket", "integrate", c.t.lead.team, `team${c.api.team}`), REFUSED);                                      // not a developer in the main checkout: it sits in a worker's directory
     try { unlinkSync(join(sessionsDir(c.t.store), "9001.json")); } catch { /* none yet */ }                                  // (starting the ticket registered the fake session)
     const unregistered = c.as(c.api.worktree, { register: false });
@@ -270,14 +266,14 @@ test("ATTACK: unauthorized direct engine commands: no session, an unregistered s
     // revoked / terminated: the task ended, the session still open in its worktree has no authority
     c.t.store.mutate((s) => { s.tasks[c.api.id]!.state = "CANCELLED" as never; });
     refused(() => c.call(live, c.api.worktree, "ticket", "handoff", `team${c.api.team}`), REFUSED, /has ended/);
-    refused(() => c.call(live, c.api.worktree, "mail", "inbox"), REFUSED, /has ended/);
+    refused(() => c.call(live, c.api.worktree, "ticket", "sync-child", `team${c.api.team}`), REFUSED, /has ended/);
   } finally { reset(); }
 });
 
 test("a real `esspi` process run from a worker's worktree (no Claude Code session binds it to that worker) is refused by the engine itself, not only by the shell guard", () => {
   const c = crew();
   try {
-    for (const argv of [["ticket", "handoff", `team${c.api.team}`], ["ticket", "integrate", c.t.lead.team, `team${c.api.team}`], ["mail", "send", c.t.lead.team, "--kind", "status", "--body", "x"], ["mail", "inbox"]]) {
+    for (const argv of [["ticket", "handoff", `team${c.api.team}`], ["ticket", "integrate", c.t.lead.team, `team${c.api.team}`]]) {
       const r = spawnSync(process.execPath, [BIN, ...argv], { cwd: c.api.worktree, encoding: "utf8", env: { ...process.env, ESSPI_STATE_HOME: c.t.f.stateHome } });
       assert.notEqual(r.status, 0, argv.join(" "));
       assert.match(`${r.stdout}${r.stderr}`, /Nothing was changed|CALLER_NOT_AUTHENTICATED/, argv.join(" "));
@@ -295,7 +291,6 @@ test("independent teams: their own per-team operations still work (from their ow
     refused(() => c.call(mine, team1.worktree, "plan-submit", "team2"), /may not act on team 2|belongs to team 1/);          // another team, by number
     refused(() => c.call(mine, team1.worktree, "ticket", "integrate", c.t.lead.team, `team${c.api.team}`), REFUSED, /independent team/);
     refused(() => c.call(mine, team1.worktree, "ticket", "handoff", "team1"), REFUSED);
-    refused(() => c.call(mine, team1.worktree, "mail", "send", c.t.lead.team, "--kind", "status", "--body", "x"), REFUSED, /independent team|no ticket mailbox/);
     c.call(mine, c.t.f.work, "ticket", "status");                                                                            // read-only commands are open
     c.call(c.none(c.t.f.work), c.t.f.work, "status");
     assert.equal(need("history", []).need, "none"); assert.equal(need("recover", ["team1"]).need, "none");
@@ -311,16 +306,16 @@ test("authorized deterministic operations still work: the lead integrates a work
     const r = integrateChild(c.t.store, c.t.lead.team, `team${c.api.team}`); assert.equal(r.team, c.api.team);
     c.call(c.none(c.t.f.work), c.t.f.work, "ticket", "integrate", c.t.lead.team, `team${c.ui.team}`);                        // the developer, no session, main checkout
     c.call(c.none(c.t.f.work), c.t.f.work, "ticket", "launch", c.t.lead.team);
-    c.call(c.none(c.t.f.work), c.t.f.work, "ticket", "lead-launch", c.t.lead.team);
-    refused(() => c.call(lead, c.t.lead.worktree, "ticket", "lead-launch", c.t.lead.team), REFUSED, /developer's operation/);   // a task-bound (AI) session never restarts the lead
-    refused(() => c.call(c.none(c.api.worktree), c.api.worktree, "ticket", "lead-launch", c.t.lead.team), REFUSED);
+    c.call(c.none(c.t.f.work), c.t.f.work, "ticket", "migrate-beta15");
+    refused(() => c.call(lead, c.t.lead.worktree, "ticket", "migrate-beta15"), REFUSED, /developer's operation/);   // a task-bound (AI) session never moves a Beta.14 ticket
+    refused(() => c.call(c.none(c.api.worktree), c.api.worktree, "ticket", "migrate-beta15"), REFUSED);
     refused(() => c.call(lead, c.t.lead.worktree, "ticket", "launch-spec", "--request", "L-x"), REFUSED, /launcher/);           // the launcher's own commands are never run by a task session
     c.call(c.none(c.t.f.work), c.t.f.work, "ticket", "launch-spec", "--request", "L-x");
   } finally { reset(); }
 });
 
-test("the caller table: every ticket and mailbox verb names who may run it, and unknown or read-only verbs need nothing", () => {
-  for (const [argv, n] of [[["ticket", "status"], "none"], [["ticket", "start", "f.md"], "developer"], [["ticket", "lead-launch"], "developer"], [["ticket", "launch-spec"], "launcher"], [["ticket", "activate", "T1"], "lead-or-developer"], [["ticket", "integrate", "T1", "team2"], "lead-or-developer"], [["ticket", "handoff", "team2"], "worker-self"], [["ticket", "sync-child", "team2"], "worker-self"], [["mail", "send", "T1"], "member"], [["mail", "inbox"], "member"], [["mail", "ack", "M1"], "member"], [["mail", "status"], "none"], [["publish", "team1"], "bound"], [["verify-record", "team1"], "bound"], [["complete-begin", "team1"], "bound"], [["status"], "none"]] as Array<[string[], string]>) assert.equal(need(argv[0]!, argv.slice(1)).need, n, argv.join(" "));
+test("the caller table: every ticket verb names who may run it, and unknown or read-only verbs need nothing", () => {
+  for (const [argv, n] of [[["ticket", "status"], "none"], [["ticket", "start", "f.md"], "developer"], [["ticket", "migrate-beta15"], "developer"], [["ticket", "launch-spec"], "launcher"], [["ticket", "activate", "T1"], "lead-or-developer"], [["ticket", "integrate", "T1", "team2"], "lead-or-developer"], [["ticket", "handoff", "team2"], "worker-self"], [["ticket", "sync-child", "team2"], "worker-self"], [["mail", "send", "T1"], "none"], [["publish", "team1"], "bound"], [["verify-record", "team1"], "bound"], [["complete-begin", "team1"], "bound"], [["status"], "none"]] as Array<[string[], string]>) assert.equal(need(argv[0]!, argv.slice(1)).need, n, argv.join(" "));
 });
 
 // ------------------------------------------------------------------------------------------------------------------ the benchmark harness

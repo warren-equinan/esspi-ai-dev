@@ -10,7 +10,7 @@
 // PR stamp, the target moved, or the settled interval passed, which is how a pipeline rerun on the same commit is noticed), and every request is counted in a shared hourly budget
 // (rateBudgetPerHour, default 800). At 80% of it the scheduled PR reads slow down smoothly and the monitor says so; at 100% they pause. git fetch and local conflict detection are never slowed.
 import { refreshLiveness } from "./launch.ts";
-import { maintainMailbox } from "./mailbox.ts";
+import { beta14TicketProblem } from "./compat.ts";
 import { isChild } from "./role.ts";
 import { existsSync } from "node:fs";
 import { fetchRemote, git, headSha, isAncestor, revParse } from "./git.ts";
@@ -72,15 +72,17 @@ export function tick(store: Store, opts: TickOptions = {}): TickReport {
   return r;
 }
 
-/** Collaborative tickets only (a no-op for every repository without one): refresh each worker session's liveness verdict and look after the mailbox. Throttled, never throws, never calls a model. */
+/**
+ * Collaborative tickets only (a no-op for every repository without one): refresh each worker session's liveness verdict. Throttled, never throws, never calls a model. A ticket that
+ * Beta.14 still works (state schema 2 with an unfinished ticket) is left alone: this engine does not operate on it.
+ */
 let lastTicketCheck = 0;
 function maintainTickets(store: Store): void {
   try {
     if (Date.now() - lastTicketCheck < 5_000) return;
     lastTicketCheck = Date.now();
-    const s = store.read(); if (s.schema !== 2) return;
+    const s = store.read(); if (s.schema !== 3 || beta14TicketProblem(s)) return;
     for (const p of Object.values(s.tasks)) if (p.ticket?.role === "parent" && !isTerminal(p.state)) refreshLiveness(store, p.id);
-    maintainMailbox(store);
   } catch { /* the monitor must never affect the workflow */ }
 }
 

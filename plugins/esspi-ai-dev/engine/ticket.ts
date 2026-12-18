@@ -1,7 +1,7 @@
 // The collaborative ticket lifecycle: deterministic, no model calls. A ticket file is analysed by the existing team (the lead, `T<n>`), which PROPOSES a split in
 // delegation.json; everything below validates and carries it out.
 //
-//   start        the lead's task, the ticket text copied and hashed, this session registered, schema 2 activated (only after the pre-flight check)
+//   start        the lead's task, the ticket text copied and hashed, this session registered, schema 3 activated (only after the pre-flight check)
 //   activate     after a person approved the lead's plan, and that plan names this exact proposal (its sha-256): in ONE state write, free numbered slots are reserved,
 //                the workers' task records are created, and one engine-signed delegation per worker is issued. Worktrees are created afterwards, idempotently.
 //   handoff      a worker's internal "I am finished": scope checked against Git, clean tree, verified code, committed. State DONE_CHILD. This is NOT Blueprint's /complete.
@@ -13,7 +13,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { releaseSlot } from "./approval.ts";
-import { upgradeForTickets } from "./compat.ts";
+import { assertTicketOperable, beta14TicketProblem, upgradeForTickets } from "./compat.ts";
 import { enforceSpecContract, startLeadTask } from "./coordinator.ts";
 import { validateProposal } from "./delegation.ts";
 import { claimChildSlot, issueIn, pickChildSlots, verifyDelegation, type ChildSpec } from "./delegate.ts";
@@ -28,21 +28,20 @@ import type { Store } from "./state.ts";
 import { prepareRunDir } from "./rundir.ts";
 import { excludeLocally } from "./git.ts";
 import { checkWorkerScope } from "./workerscope.ts";
-import { engineMail, maintainMailbox, memberMail } from "./mailbox.ts";
 import { refreshLiveness, requestReadyLaunches, type LaunchOutcome } from "./launch.ts";
-import { messagingRestriction, type MessagingStatus, type SessionRestriction } from "./messaging.ts";
-import { assertLeadRestricted, leadCommandText, observedSessionId, runningSessionRestriction } from "./sessionpolicy.ts";
+import { legacyNotice } from "./legacy.ts";
+import { nativeLine, nativeReport, ticketTag, workerSessionName } from "./native.ts";
 import { ticketCeiling } from "./ticketconfig.ts";
 import { transition } from "./workflow.ts";
 import { lockedAreas, parentLockViolations } from "./parentlock.ts";
-import { teamKey, type State, type Task } from "./types.ts";
+import { hasTicketSchema, teamKey, type State, type Task } from "./types.ts";
 import { EsspiError, newId, now, sha256, shortHash, slugify } from "./util.ts";
 import { isChild, isParent } from "./role.ts";
 
 const TICKET_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_TICKET_BYTES = 1_000_000, MAX_PROPOSAL_BYTES = 256_000;
 const ENDED = ["COMPLETED", "CANCELLED", "FAILED", "INTEGRATED"];
-const PLUGIN_VERSION = "0.1.0-beta.14";
+const PLUGIN_VERSION = "0.1.0-beta.15";
 const ticketLock = (store: Store, parentId: string): string => store.lockPath(`ticket-${parentId}`);
 
 const parentOf = (s: State, child: Task): Task => {
@@ -51,6 +50,7 @@ const parentOf = (s: State, child: Task): Task => {
   return p;
 };
 function leadTask(store: Store, s: State, arg: string): Task {
+  assertTicketOperable(s);                                                          // a Beta.15 engine never operates on a ticket that Beta.14 is still working (compat.ts)
   const key = teamKey(arg);
   if (!isLeadId(key)) throw new EsspiError("NOT_A_LEAD", `'${arg}' is not a ticket lead. A lead is named T<number>, for example T1.`);
   const t = store.activeTask(s, key);
@@ -58,6 +58,7 @@ function leadTask(store: Store, s: State, arg: string): Task {
   return t;
 }
 function workerTask(store: Store, s: State, arg: string): Task {
+  assertTicketOperable(s);
   const key = teamKey(arg);
   if (!isDevTeamKey(key)) throw new EsspiError("NOT_A_WORKER", `'${arg}' is not a numbered development team.`);
   const t = store.activeTask(s, key);
@@ -71,11 +72,12 @@ const taken = (s: State, key: string): boolean => { const slot = s.teams[key]; r
 export const nextLeadKey = (s: State): string => { for (let n = 1; n <= 64; n++) if (!taken(s, `T${n}`)) return `T${n}`; throw new EsspiError("NO_LEAD_SLOT", "Sixty-four tickets are already open."); };
 
 export interface StartTicketArgs { file: string; id?: string; title?: string; remote?: string; target?: string; maxTeams?: number }
-export interface StartTicketResult { lead: Task; ticketId: string; upgraded: boolean; registered: string; /** What this (lead) session is, messaging-wise, and the command that restarts it with the policy when it is not restricted. */ messaging: SessionRestriction & { command?: string } }
+export interface StartTicketResult { lead: Task; ticketId: string; upgraded: boolean; registered: string }
 
 export function startTicket(store: Store, a: StartTicketArgs): StartTicketResult {
   const platform = currentPlatform();
   if (!platform.supported) throw new EsspiError("TICKET_UNAVAILABLE", platform.diagnostic());
+  assertTicketOperable(store.read());                                               // before anything is written: an unfinished Beta.14 ticket is not moved by starting another
   if (a.maxTeams !== undefined && (!Number.isInteger(a.maxTeams) || a.maxTeams < 1)) throw new EsspiError("BAD_ARGS", "--max-teams must be a whole number of 1 or more (the repository's ticket.maxTeams is the upper limit).");
   const file = realish(resolve(a.file));
   if (!existsSync(file) || !statSync(file).isFile()) throw new EsspiError("NO_FILE", `Ticket file not found: ${a.file}`);
@@ -100,11 +102,8 @@ export function startTicket(store: Store, a: StartTicketArgs): StartTicketResult
   const copy = join(lead!.runDir, "ticket.md"); atomicWrite(copy, text);
   store.mutate((s) => { const tk = s.tasks[lead!.id]!.ticket!; tk.ticketFile = copy; if (leadSession) tk.leadSession = { ...leadSession, at: now() }; if (a.maxTeams !== undefined) tk.maxTeams = Math.min(a.maxTeams, store.config().ticket.maxTeams); });
   store.event("ticket-start", { task: lead!.id, lead: lead!.team, ticket: ticketId, sha: hash.slice(0, 12), upgraded });
-  // The lead is the developer's own running session: say now (not at activation) whether it carries the messaging policy. Nothing is refused here; planning needs no workers.
-  const m = runningSessionRestriction(store, platform); const require = store.config().ticket.requireMessagingDeny;
-  store.mutate((s) => { const tk = s.tasks[lead!.id]!.ticket!; tk.messaging = { level: m.level, at: now(), why: m.why }; tk.policy = { requireMessagingDeny: require, at: now() }; });
   const l2 = store.read().tasks[lead!.id]!;
-  return { lead: l2, ticketId, upgraded, registered: reg.registered ? `session ${reg.pid} registered` : `this session is not registered (${reg.why})`, messaging: { ...m, ...(m.level === "unverified" ? { command: leadCommandText(store.read(), l2, observedSessionId(store, l2.id)) } : {}) } };
+  return { lead: l2, ticketId, upgraded, registered: reg.registered ? `session ${reg.pid} registered` : `this session is not registered (${reg.why})` };
 }
 
 // ------------------------------------------------------------------------------------------------------------------ activate
@@ -120,13 +119,12 @@ function readProposal(parent: Task): unknown {
 /** Reserve slots, create worker records and issue delegations in ONE state write; then build worktrees. Safe to repeat: it finishes whatever a crash left undone. */
 export function activateTicket(store: Store, leadArg: string): ActivateResult {
   const first = leadTask(store, store.read(), leadArg);
-  readProposal(first);                                                              // no split means nothing to activate (NO_PROPOSAL): said before any question about the lead's messaging, which only matters when workers will exist
-  assertLeadRestricted(store, first.id);                                            // the lead's own session carries the communication policy (or the explicit opt-out is on)
+  readProposal(first);                                                              // no split means nothing to activate (NO_PROPOSAL)
   return withLock(ticketLock(store, first.id), () => {
     const raw = readProposal(first);
     let reissued = false; let proposalHash = "";
     store.mutate((s) => {
-      if (s.schema !== 2) throw new EsspiError("SCHEMA_NOT_ACTIVE", "Ticket mode is not active for this repository (start the ticket with 'esspi ticket start').");
+      if (!hasTicketSchema(s)) throw new EsspiError("SCHEMA_NOT_ACTIVE", "Ticket mode is not active for this repository (start the ticket with 'esspi ticket start').");
       const parent = s.tasks[first.id]!;
       if (parent.state !== "DEVELOPING") throw new EsspiError("NOT_APPROVED", `The ticket lead is ${parent.state}. Workers start only after the person approved the lead's plan (state DEVELOPING).`);
       if (!parent.plan) throw new EsspiError("NO_PLAN", "The ticket lead has no approved plan.");
@@ -198,7 +196,7 @@ function resumeAfterReissue(store: Store, parentId: string): void {
   store.mutate((s) => {
     for (const id of s.tasks[parentId]?.ticket?.children ?? []) {
       const t = s.tasks[id]; if (!t || t.state !== "PAUSED" || !t.resumeTo) continue;
-      if (verifyDelegation(store, s, t.id).ok) { transition(s, t, t.resumeTo, { store }); engineMail(s, t.ticket!.ticketId, t, "resume", "ESSPI re-issued your delegation after the ticket plan was approved again. You may continue where you stopped, inside the same scope."); }
+      if (verifyDelegation(store, s, t.id).ok) transition(s, t, t.resumeTo, { store });
     }
   });
 }
@@ -242,8 +240,6 @@ function handoffChildInner(store: Store, teamArg: string): HandoffResult {
       if (!verifyDelegation(store, x, c.id).ok) throw new EsspiError("DELEGATION_INVALID", "The delegation ended during hand-off; nothing was changed.");
       c.ticket!.verifiedHead = head; c.ticket!.syncedHead = isAncestor(t.worktree, parentHead, head) ? parentHead : undefined;
       transition(x, c, "DONE_CHILD", { store });
-      // The lead is told by the ENGINE, in the same write (no model call, nothing a worker has to remember to send): its next step is to integrate.
-      const lead = x.tasks[parent.id]; if (lead) engineMail(x, c.ticket!.ticketId, lead, "handoff-notice", `Team ${c.team} [${c.ticket!.key}] handed off ${scope.commits} commit(s), ${scope.changed.length} file(s), at ${head.slice(0, 8)}. When its dependencies are integrated, integrate it: esspi ticket integrate ${lead.team} team${c.team}`);
       store.event("handoff", { task: c.id, team: c.team, head: head.slice(0, 12), commits: scope.commits, files: scope.changed.length });
     });
     return { team: t.team, head, commits: scope.commits, changed: scope.changed };
@@ -287,7 +283,7 @@ function syncChildInner(store: Store, teamArg: string): { team: string; merged: 
 }
 
 // ------------------------------------------------------------------------------------------------------------------ integrate
-export interface IntegrateResult { team: string; childHead: string; parentBefore: string; parentAfter: string; already: boolean; started: string[]; launches: LaunchOutcome[] }
+export interface IntegrateResult { team: string; childHead: string; parentBefore: string; parentAfter: string; already: boolean; started: string[]; launches: LaunchOutcome[]; /** Teams whose workers were waiting for this one (the lead may tell them; their own checks do not depend on it). */ waiting: string[] }
 
 /**
  * Take a handed-off worker's commits into the ticket branch. Fast-forward only: if the ticket branch moved on and the worker does not contain it, the answer is
@@ -337,16 +333,17 @@ function integrateChildInner(store: Store, leadArg: string, childArg: string): I
       p.ticket!.lastIntegratedHead = parentAfter; (p.ticket!.integrations ??= []).push({ child: c.id, childHead, parentBefore: parentHead, parentAfter, at: now() });
       store.event("integrated", { ticket: p.ticket!.ticketId, child: c.id, team: c.team, parentBefore: parentHead.slice(0, 12), parentAfter: parentAfter.slice(0, 12), already });
     });
-    store.mutate((x) => {                                                                                    // tell the workers that were waiting for this one (a fact checked in Git, not a claim)
-      for (const id of x.tasks[parent.id]?.ticket?.children ?? []) {
-        const w = x.tasks[id]; if (!w || ENDED.includes(w.state)) continue;
-        const dep = (x.delegations ?? []).filter((y) => y.childTaskId === id && y.status === "active").pop();
-        if (dep?.dependsOn.includes(d.childKey)) engineMail(x, parent.ticket!.ticketId, w, "dependency-satisfied", `Worker ${d.childKey} (team ${t.team}) was integrated into the ticket branch at ${shortHash(parentAfter)}. Everything you depended on from it is in Git now. Bring yourself up to date if ESSPI has not already (esspi ticket sync-child team${w.team}).`);
-      }
-    });
     const started = startReadyChildren(store, parent.id);
     const launches = requestReadyLaunches(store, parent.id);
-    return { team: t.team, childHead, parentBefore: parentHead, parentAfter, already, started, launches };
+    // The workers that were waiting for this one: the lead may tell them over native messaging (a courtesy that saves them a wait). The FACT is in Git and in ESSPI's state, and each of
+    // them re-checks it from there at its own checkpoints (session start, `esspi ticket status`, hand-off, sync); a message that never arrives changes nothing they are allowed to do.
+    const s2 = store.read(); const waiting: string[] = [];
+    for (const id of s2.tasks[parent.id]?.ticket?.children ?? []) {
+      const w = s2.tasks[id]; if (!w || ENDED.includes(w.state)) continue;
+      const dep = (s2.delegations ?? []).filter((y) => y.childTaskId === id && y.status === "active").pop();
+      if (dep?.dependsOn.includes(d.childKey)) waiting.push(w.team);
+    }
+    return { team: t.team, childHead, parentBefore: parentHead, parentAfter, already, started, launches, waiting };
   });
 }
 
@@ -362,50 +359,71 @@ export const handoffChild = (store: Store, teamArg: string): HandoffResult => no
 export const syncChild = (store: Store, teamArg: string): { team: string; merged: boolean; head: string } => noting(store, "sync-refused", { team: teamKey(teamArg) }, () => syncChildInner(store, teamArg));
 export const integrateChild = (store: Store, leadArg: string, childArg: string): IntegrateResult => noting(store, "integration-refused", { lead: teamKey(leadArg), team: teamKey(childArg) }, () => integrateChildInner(store, leadArg, childArg));
 
-// ------------------------------------------------------------------------------------------------------------------ view
-export function ticketStatusText(store: Store, leadArg?: string, opts: { refresh?: boolean } = {}): string {
-  const lead0 = store.read();
-  if (opts.refresh && lead0.schema === 2) {                                         // one process-table read and one mailbox upkeep, both deterministic
-    for (const p of Object.values(lead0.tasks)) if (isParent(p) && !["COMPLETED", "CANCELLED"].includes(p.state)) { try { refreshLiveness(store, p.id); } catch { /* liveness is advisory here */ } }
-    try { maintainMailbox(store); } catch { /* the mailbox is repaired at the next hook event */ }
+// ------------------------------------------------------------------------------------------------------------------ what the lead may relay
+/**
+ * Text for the lead (or the developer) after the engine changed something that other ticket members care about: who to tell over Claude Code's own messaging, by exact name and
+ * working folder. It is only advice. The change is already in ESSPI's state; every member re-reads it at its own checkpoints, so a message that is late, lost or twice changes nothing.
+ */
+function relayTo(store: Store, s: State, lead: Task, teams: string[], what: string): string {
+  const tid = lead.ticket?.ticketId ?? lead.id; const tag = ticketTag(store.ctx.repoRoot, lead.id);
+  const who = teams.map((team) => { const w = (lead.ticket?.children ?? []).map((id) => s.tasks[id]).find((c) => c?.team === team); return w ? `team ${team} ("${workerSessionName(tid, tag, team)}", working in ${w.worktree})` : ""; }).filter(Boolean);
+  if (!who.length) return "";
+  return `Tell ${who.join("; ")} ${what} (SendMessage; that is a courtesy). ESSPI's state already holds the fact and each worker re-checks it at its own checkpoints; a message that does not arrive changes nothing they are allowed to do. No reply is needed.`;
+}
+/** After `integrate`: the workers that were waiting for this one. */
+export function integrateRelay(store: Store, leadArg: string, teams: string[]): string {
+  const s = store.read(); const lead = Object.values(s.tasks).find((t) => isParent(t) && t.team === teamKey(leadArg) && !["COMPLETED", "CANCELLED", "FAILED"].includes(t.state));
+  return lead && teams.length ? relayTo(store, s, lead, teams, "that the worker they were waiting for is integrated, and they may continue") : "";
+}
+/** After `stop`, `resume` or `cancel` of a ticket member: the workers it concerns (the worker itself, and the workers that wait for it; every worker when a lead is stopped). */
+export function memberRelay(store: Store, taskId: string, what: "paused" | "resumed" | "cancelled"): string {
+  const s = store.read(); const t = s.tasks[taskId]; if (!t?.ticket || !hasTicketSchema(s)) return "";
+  const lead = isParent(t) ? t : t.ticket.parent ? s.tasks[t.ticket.parent] : undefined; if (!lead?.ticket) return "";
+  let teams: string[];
+  if (isParent(t)) teams = (lead.ticket.children ?? []).map((id) => s.tasks[id]).filter((c): c is Task => !!c && !ENDED.includes(c.state)).map((c) => c.team);
+  else {
+    teams = [t.team];
+    for (const id of lead.ticket.children ?? []) {
+      const w = s.tasks[id]; if (!w || w.id === t.id || ENDED.includes(w.state)) continue;
+      const dep = (s.delegations ?? []).filter((y) => y.childTaskId === id && y.status === "active").pop();
+      if (t.ticket.key && dep?.dependsOn.includes(t.ticket.key)) teams.push(w.team);
+    }
   }
-  const s = store.read(); const cfg = store.config().mailbox;
+  const text = what === "paused" ? "that this work is paused and they should stop at a safe point until it is resumed" : what === "resumed" ? "that this work was resumed" : "that this work was cancelled and what depends on it may need a new plan";
+  return relayTo(store, s, lead, teams, text);
+}
+
+// ------------------------------------------------------------------------------------------------------------------ view
+/**
+ * The ticket view everyone may read (leads, workers, the developer). It states FACTS from ESSPI's own state: each worker's state, authority, session and pause reason. It is also
+ * where a worker re-checks that a message it received was true. Beta.14's old mailbox is only counted here, never shown.
+ */
+export function ticketStatusText(store: Store, leadArg?: string, opts: { refresh?: boolean; native?: boolean } = {}): string {
+  const lead0 = store.read(); const blocked = beta14TicketProblem(lead0);
+  if (opts.refresh && hasTicketSchema(lead0) && !blocked) {                         // one process-table read, deterministic; never on a ticket that Beta.14 still works
+    for (const p of Object.values(lead0.tasks)) if (isParent(p) && !["COMPLETED", "CANCELLED"].includes(p.state)) { try { refreshLiveness(store, p.id); } catch { /* liveness is advisory here */ } }
+  }
+  const s = store.read();
   const leads = Object.values(s.tasks).filter((t) => isParent(t) && (!leadArg || t.team === teamKey(leadArg)) && !["COMPLETED", "CANCELLED"].includes(t.state));
   if (!leads.length) return "No open tickets.";
   const out: string[] = [];
+  if (blocked) out.push(`NOT OPERATED BY BETA.15: ${blocked}`, "");
   for (const p of leads) {
-    const pm = memberMail(s, cfg, p);
-    out.push(`Ticket ${p.ticket!.ticketId} — lead ${p.team} (${p.state}), branch ${p.branch}${pm.unread ? ` — ${pm.unread} unread message${pm.unread === 1 ? "" : "s"} for the lead` : ""}`);
+    out.push(`Ticket ${p.ticket!.ticketId} — lead ${p.team} (${p.state}), branch ${p.branch}`);
     for (const id of p.ticket!.children ?? []) {
       const c = s.tasks[id]; if (!c) { out.push(`  (missing worker ${id})`); continue; }
       const d = (s.delegations ?? []).filter((x) => x.childTaskId === id).pop();
-      const L = s.launches?.[id]?.current; const m = memberMail(s, cfg, c);
+      const L = s.launches?.[id]?.current;
       const session = L ? `session ${L.liveness?.class ?? L.status}${L.liveness?.class === "recoverable" ? " (resume: esspi ticket resume " + p.team + " team" + c.team + ")" : ""}${L.status === "failed" ? ` (${L.reason ?? "failed"})` : ""}` : "no session yet";
-      out.push(`  team ${c.team} [${c.ticket?.key}] ${c.state}${c.ticket?.pending ? " (worktree pending)" : ""} — authority: ${d ? d.status : "none"} — ${session} — ${msgWord(c)} — mail: ${m.unread} unread, wake ${m.wake} [${m.wakesUsed}/${m.wakesMax}]${c.blockedReason ? ` — ${c.blockedReason}` : ""}`);
+      out.push(`  team ${c.team} [${c.ticket?.key}] ${c.state}${c.ticket?.pending ? " (worktree pending)" : ""} — authority: ${d ? d.status : "none"} — ${session}${c.blockedReason ? ` — ${c.blockedReason}` : ""}`);
     }
-    out.push(...messagingLines(store, p, messagingRestriction(store.ctx.repoRoot)));
     { const areas = lockedAreas(s, p); if (areas.length) { const v = parentLockViolations(s, p); out.push(`  lead edit lock: ${areas.length} worker area(s) frozen until integrated${v.length ? ` | VIOLATION${v.length === 1 ? "" : "S"}: ${v.slice(0, 3).join("; ")}` : " | no violation in Git"}`); } }
     if (!(p.ticket!.children ?? []).length) out.push("  no workers yet (a person approves the lead's plan, then: esspi ticket activate " + p.team + ")");
+    else out.push(`  If a message to or from a member does not arrive or is doubtful, this view is the record. A worker whose session ended: esspi ticket resume ${p.team} team<N>. The lead's own session is the developer's: start claude in ${p.worktree}.`);
   }
+  if (opts.native && !blocked) { try { out.push("", nativeLine(nativeReport(store.ctx.repoRoot))); } catch { /* advice only */ } }
+  const legacy = legacyNotice(s); if (legacy) out.push("", legacy);
+  const obsolete = store.obsoleteConfigKeys();
+  if (obsolete.length) out.push("", `  Ignored Beta.14 setting${obsolete.length === 1 ? "" : "s"} in this repository's ESSPI config: ${obsolete.join(", ")}. Beta.15 has no mailbox and no messaging deny policy, so they do nothing; you may remove them.`);
   return out.join("\n");
-}
-
-// ------------------------------------------------------------------------------------------------------------------ communication policy, as shown
-const msgWord = (c: Task): string => { const m = c.ticket?.messaging; return m ? (m.level === "unverified" ? `native messaging UNRESTRICTED${c.ticket?.policyPaused ? " (paused)" : ""}` : `native messaging restricted (${m.level})`) : "native messaging not yet seen"; };
-
-/** How the communication policy stands for one ticket, in words a person can act on. Facts only: the repository level, this lead's own session, the opt-out. */
-export function messagingLines(store: Store, lead: Task, m: MessagingStatus): string[] {
-  const require = store.config().ticket.requireMessagingDeny; const out: string[] = [];
-  const level = m.level === "session" ? "session-only deny rule (claude --settings) on every ticket session, checked against each session's real command line" : m.level === "settings" ? "denied by your own Claude Code settings" : m.level === "hook" ? "ESSPI's guard only (not verified that Claude Code runs it for these tools)" : "NOT RESTRICTED";
-  out.push(`  native messaging (SendMessage/ListAgents): ${level}${m.level === "none" ? ": workers will not be launched" : ""}`);
-  const lm = lead.ticket?.messaging;
-  out.push(`  lead session: ${lm ? (lm.level === "unverified" ? `NOT RESTRICTED (${lm.why ?? "unverified"}); restart it with: esspi ticket lead-command ${lead.team}` : `restricted (${lm.level})`) : "not checked yet (checked at start and at activation)"}`);
-  if (!require) out.push("  WARNING: ticket.requireMessagingDeny is OFF (guard-only opt-out). Sessions that are not restricted are NOT paused and native cross-session messaging may reach other tickets or sessions. Turn it back on by removing the setting.");
-  return out;
-}
-
-/** `esspi ticket lead-command T<n>`: the exact command that restarts the lead's conversation with the messaging policy. */
-export function leadCommand(store: Store, leadArg: string): string {
-  const lead = leadTask(store, store.read(), leadArg);
-  return leadCommandText(store.read(), lead, observedSessionId(store, lead.id));
 }

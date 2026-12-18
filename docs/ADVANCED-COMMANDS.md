@@ -1,6 +1,6 @@
 # Advanced: full command reference
 
-> The beginner command list is in the [README](../README.md) ("Available commands"). This page keeps everything else: ticket and mailbox terminal commands, internal engine commands, conflict jobs, recovery and completion commands.
+> The beginner command list is in the [README](../README.md) ("Available commands"). This page keeps everything else: ticket terminal commands, internal engine commands, conflict jobs, recovery and completion commands.
 >
 > **Where `esspi ...` commands run.** The `esspi` command is on the PATH **inside Claude Code sessions** while the plugin is enabled (it is the plugin's `bin/esspi`). A normal terminal does not have it. The agents run these commands for you. To run one yourself, ask Claude Code to run it for you in your session. As an alternative, in a normal terminal call the plugin's file by its full path: `~/.claude/plugins/cache/esspi-marketplace/esspi-ai-dev/<version>/bin/esspi` (this needs Node.js 22.18 or newer). Some commands refuse to run unless they come from the session that owns the task; that is by design.
 
@@ -18,11 +18,10 @@ Run slash commands inside Claude Code. Replace `team1` with the intended team an
 | `/esspi-ai-dev:coordinator <team\|T<n>\|all> <verb>` | Status, approvals (`approve\|revise\|reject plan\|revisions\|pr\|conflicts`), `stop`, `resume`, `cancel`, `sync`, `preview`, `history`, `repair completion`, `monitor`, `workspace` (below) |
 | `/esspi-ai-dev:monitor enable\|disable\|status\|compact\|detailed` | The Live Workflow Monitor status line |
 | `/esspi-ai-dev:review` | Independent review of a team's work |
-| VS Code: **ESSPI: Restart ticket lead** | Restart the ticket lead's session with the messaging policy (needs the extension; same as `esspi ticket lead-launch`) |
 
 **Approvals are only recorded when you type them** in your own Claude Code session. `approve plan` and `approve pr` for a ticket are typed with the lead identity, for example `/esspi-ai-dev:coordinator T1 approve plan`. A decision typed where ESSPI cannot show a person typed it (a print-mode run, a script, a sub-agent) is refused with "NOTHING WAS RECORDED".
 
-### Ticket and mailbox commands (`esspi ...`)
+### Ticket commands (`esspi ...`)
 
 Normally run by the ticket lead or a worker session as the skills instruct; you can run the **developer** ones yourself. Every one is checked by the engine for *who is calling* (see the [security model](SECURITY-MODEL.md)).
 
@@ -31,13 +30,28 @@ Normally run by the ticket lead or a worker session as the skills instruct; you 
 | `esspi ticket start <file> [--id KEY] [--max-teams N] [--title T] [--target BRANCH]` | developer (not from a task session) | Claim lead `T<n>`, create its worktree. Linux/WSL only |
 | `esspi ticket activate T1` | the ticket's own lead (or developer) | After plan approval: reserve free slots, create worker worktrees, issue delegations, request launches |
 | `esspi ticket launch T1 [--manual]` / `esspi ticket resume T1 [team2] [--manual]` | lead or developer | Launch / re-launch worker sessions; `--manual` prints the command instead of asking the extension |
-| `esspi ticket lead-launch [T1] [--manual] [--fresh]` | developer only | Restart the ticket lead's session with the messaging policy (never ends a session) |
+| `esspi ticket messaging` | anyone | Read-only: what ESSPI can tell about Claude Code's native messaging here (version, settings). Never a delivery test |
+| `esspi ticket messaging-record [--note TEXT]` | developer only | Records **your** note that you saw a message arrive between two sessions. A note, not a test: it grants nothing |
+| `esspi ticket migrate-beta15` | developer only (every Beta.14 session closed) | Move unfinished Beta.14 ticket data to schema 3 with a byte-exact backup; un-pauses workers Beta.14 had paused for its messaging policy |
 | `esspi ticket integrate T1 team2` | the ticket's own lead | Fast-forward a handed-off worker into the ticket branch |
 | `esspi ticket handoff team2` / `esspi ticket sync-child team2` | that worker's own session | Internal hand-off to the lead (**not** Blueprint's `/complete`); bring the worker's branch up to date |
-| `esspi ticket status [T1]` | anyone | Ticket, workers, delegations, launches, messaging level |
-| `esspi mail send <team\|T1> --kind K --body "..."` / `inbox` / `ack <id>` / `status` | members of one ticket (status: anyone) | The ticket-scoped mailbox. Not available to independent teams |
+| `esspi ticket status [T1]` | anyone | Ticket, workers, delegations, launches, messaging availability |
 | `esspi report T1 [--worker team2] [--json]`, `esspi metrics T1` | anyone | Ticket and worker reports and metrics |
 | `esspi cancel T1` (also `stop`, `resume`) | the ticket lead's own session | Cancel the ticket and its workers (work is kept). A plain terminal without a Claude session of the ticket is refused for ticket operations |
+
+**Removed in Beta.15:** `esspi mail send|inbox|ack|status` (the command now only explains that the mailbox was removed and points to `ListAgents` / `SendMessage`), `esspi ticket lead-launch`, and the VS Code command *ESSPI: Restart ticket lead*. See the [migration guide](MIGRATION-BETA15.md).
+
+### Setup and launcher commands
+
+| Command | Who | Purpose |
+| --- | --- | --- |
+| `esspi setup-check` | anyone (read-only) | Readiness, the one setup proposal and the **ESSPI Launcher** section (bundled package, installed version, installed vs activated, the exact approval line) |
+| `esspi setup-check --json` | anyone | The same, machine-readable, including a `launcher` object |
+| `esspi setup-check --apply` | the developer, after typing `/esspi-ai-dev:setup` | Save the repository metadata and set up the monitor; installs or updates the launcher only if the typed request named the exact package (`/esspi-ai-dev:setup approve <id>`). No PR, branch or commit for a launcher-only change |
+| `esspi setup-check --without-launcher` / `--with-launcher` | developer only | Decline / allow the launcher offer (kept in ESSPI's state folder; never both) |
+| `esspi pending` | anyone | What waits for you: **Awaiting Developer Approval**, with the reason and the exact commands |
+
+If automatic installation fails, ESSPI changes nothing else; install the bundled `launcher/esspi-launcher-<version>.vsix` yourself (see the [launcher README](../extensions/esspi-launcher/README.md)) or use `esspi ticket launch T1 --manual`.
 
 ### Internal engine commands
 
@@ -154,4 +168,4 @@ esspi deps-prepare team1                              # frozen install of what t
 esspi report team1 --final                            # the team's current, redacted final report
 ```
 
-Recovery does not grant approval, publish changes or restore deleted uncommitted work. Do not manually edit coordinator state. An idle **independent-team** session cannot be woken automatically; it processes pending information when resumed or at its next checkpoint (ticket members are woken by the mailbox, see Automatic Ticket Delegation).
+Recovery does not grant approval, publish changes or restore deleted uncommitted work. Do not manually edit coordinator state. An idle **independent-team** session cannot be woken automatically; it processes pending information when resumed or at its next checkpoint (Beta.15 has no ESSPI wake-up for ticket members either: they use Claude Code's native messaging, which does not wake an idle session).

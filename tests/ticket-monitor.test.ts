@@ -6,13 +6,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { cancel, openStore, startTeam } from "../plugins/esspi-ai-dev/engine/coordinator.ts";
 import { viewDirOf } from "../plugins/esspi-ai-dev/engine/livemon.ts";
-import { deliver, sendMail, waitStep, armWaiter } from "../plugins/esspi-ai-dev/engine/mailbox.ts";
 import { buildTicketView, type TicketView } from "../plugins/esspi-ai-dev/engine/ticketview.ts";
 import { startTicket } from "../plugins/esspi-ai-dev/engine/ticket.ts";
 import { layout } from "../plugins/esspi-ai-dev/statusline/esspi-statusline.mjs";
 import { makeFixture } from "./helpers.ts";
 import { reset } from "./ticket-helpers.ts";
-import { live, sec, setConfig } from "./mail-helpers.ts";
+import { live } from "./ticket-helpers.ts";
 
 type W = ReturnType<typeof live>;
 const NOW = Date.parse("2026-12-09T10:03:28.000Z");
@@ -22,7 +21,7 @@ const tv = (w: W, taskId: string): TicketView & { sig?: string } => JSON.parse(r
 const MARK = "ZXQ-UNIQUE-BODY-MARKER-7731";
 
 // ------------------------------------------------------------------------------------------------------------------ the projection
-test("the lead's view lists every worker with stage, session, dependency and mail state; a worker's view carries its own mail and the same ticket's rows", () => {
+test("the lead's view lists every worker with stage, session and dependency state; a worker's view carries the same ticket's rows", () => {
   try {
     const w = live({ dependsOn: ["api"] });
     const lead = tv(w, w.lead.id);
@@ -40,33 +39,21 @@ test("the lead's view lists every worker with stage, session, dependency and mai
   } finally { reset(); }
 });
 
-test("unread and actionable counts, the pending wake-up state and an exhausted wake budget reach the view; routine mail counts but is not actionable", () => {
+/** Beta.14 history in the state: a queued mailbox message whose text must never reach a view. */
+function seedLegacy(w: W): void { w.store.mutate((s) => { (s as unknown as Record<string, unknown>).mailbox = { messages: [{ id: "M-1", ticketId: "ABC-123", kind: "finding", body: `${MARK} password=hunter2 token sk-abcdefghijklmnop`, status: "queued", to: { taskId: w.ui.id }, from: { taskId: w.api.id } }], wake: {} }; }); }
+
+test("the view has no mail, unread or wake fields (Beta.15 has no ESSPI mailbox), even when Beta.14 history is in the state", () => {
   try {
-    const w = live(); setConfig(w.store, { mailbox: { maxWakesPerSession: 1, wakeIntervalSeconds: 30 } });
-    const row = (who: "lead" | "ui") => tv(w, who === "lead" ? w.lead.id : w.ui.id);
-    sendMail(w.store, w.api.worktree, { to: `team${w.ui.team}`, kind: "progress", body: "Endpoint skeleton done." });
-    assert.equal(row("ui").mail.unread, 1); assert.equal(row("ui").mail.actionable, 0); assert.equal(row("ui").mail.wake, "idle");
-    sendMail(w.store, w.api.worktree, { to: `team${w.ui.team}`, kind: "blocker", body: "I need your type." });
-    assert.equal(row("ui").mail.actionable, 1); assert.equal(row("ui").mail.wake, "idle", "nobody is waiting yet");
-    armWaiter(w.store, w.ui.id, "s0", sec(3600)); assert.equal(row("ui").mail.wake, "armed", "a waiter is armed: the session is covered by a wake-up");
-    assert.equal(row("lead").workers.find((r) => r.key === "ui")!.wake, "armed");
-    const lead = row("lead"); const uiRow = lead.workers.find((r) => r.key === "ui")!;
-    assert.equal(uiRow.unread, 2); assert.equal(uiRow.actionable, 1); assert.equal(lead.mail.unread, 0, "the lead's own mailbox is its own: it did not receive this");
-    // use the budget, then queue another actionable message: the monitor says the wake-ups are used up and the message is still unread
-    const T0 = Date.now(); const token = armWaiter(w.store, w.ui.id, "s", sec(3600));   // a newer waiter replaces the first
-    assert.equal(waitStep(w.store, w.ui.id, token, T0).kind, "deliver");
-    sendMail(w.store, w.api.worktree, { to: `team${w.ui.team}`, kind: "conflict", body: "Another one." });
-    waitStep(w.store, w.ui.id, token, T0 + sec(100));
-    const after = row("ui").mail; assert.equal(after.wake, "exhausted"); assert.equal(after.wakesUsed, 1); assert.equal(after.wakesMax, 1); assert.ok(after.actionable >= 1);
-    assert.equal(row("lead").workers.find((r) => r.key === "ui")!.wake, "exhausted");
+    const w = live(); seedLegacy(w);
+    for (const id of [w.lead.id, w.ui.id]) { const v = tv(w, id) as unknown as Record<string, unknown>; assert.equal(v.mail, undefined); for (const r of (v.workers as Array<Record<string, unknown>>)) for (const k of ["unread", "actionable", "wake", "wakesUsed", "wakesMax"]) assert.equal(r[k], undefined, `${k} is gone`); }
+    const built = buildTicketView(w.store, w.store.read(), w.store.read().tasks[w.lead.id]!) as unknown as Record<string, unknown>; assert.equal(built.mail, undefined);
   } finally { reset(); }
 });
 
 test("the view holds states and counts only: no message text anywhere in the monitor folder, no other ticket's data, no path or credential", () => {
   try {
     const w = live();
-    sendMail(w.store, w.api.worktree, { to: `team${w.ui.team}`, kind: "finding", body: `${MARK} password=hunter2 token sk-abcdefghijklmnop` });
-    deliver(w.store, w.ui.id, "tool");
+    seedLegacy(w); w.store.mutate(() => { /* a commit, so every view is rebuilt with the history present */ });
     const two = startTicket(w.store, { file: (() => { const f = join(w.f.root, "ABC-124.md"); writeFileSync(f, "# Second ticket\nUnrelated.\n"); return f; })(), id: "ABC-124", title: "Second" }).lead;
     for (const id of [w.lead.id, w.api.id, w.ui.id, two.id]) {
       const dir = viewDirOf(w.store.ctx.stateDir, id); if (!existsSync(dir)) continue;
@@ -106,28 +93,27 @@ const stagesFile = (team: string) => ({
     stage("verify", "Verification Agent", "pending", { detail: "Pending" }), stage("advanced", "Advanced Review", "conditional", { detail: "Conditional" }), stage("preview", "Local Preview", "pending", { detail: "Pending" }),
     stage("prApproval", "PR Creation Approval", "pending", { detail: "Pending" }), stage("prCreate", "PR Creation", "pending", { detail: "Pending" }), stage("merge", "Awaiting Merge", "pending", { detail: "Pending" }), stage("complete", "Task Completion", "pending", { detail: "Pending" })],
 });
-const row = (key: string, over: object = {}) => ({ team: "2", key, title: `Worker ${key}`, stage: "DEVELOPING", status: "running", session: "running", unread: 0, actionable: 0, wake: "idle", wakesUsed: 0, wakesMax: 6, deps: [], integrated: false, ...over });
+const row = (key: string, over: object = {}) => ({ team: "2", key, title: `Worker ${key}`, stage: "DEVELOPING", status: "running", session: "running", deps: [], integrated: false, ...over });
 const ticketView = (role: "lead" | "worker", over: object = {}) => ({
   v: 1, ticketId: "ABC-123", role, self: { team: role === "lead" ? "T1" : "2", ...(role === "worker" ? { key: "api" } : {}) }, lead: { team: "T1", state: "DEVELOPING" }, progress: { integrated: 1, total: 3 }, handedOff: 1,
-  mail: { unread: 0, actionable: 0, wake: "idle", wakesUsed: 0, wakesMax: 6 },
-  workers: [row("api", { integrated: true, status: "integrated", session: "none" }), row("ui", { unread: 2, actionable: 1, wake: "armed" }), row("docs", { status: "waiting", session: "none", deps: [{ key: "ui", state: "DEVELOPING" }] })], ...over,
+  workers: [row("api", { integrated: true, status: "integrated", session: "none" }), row("ui"), row("docs", { status: "waiting", session: "none", deps: [{ key: "ui", state: "DEVELOPING" }] })], ...over,
 });
 const view = (ticket?: object) => ({ stages: stagesFile("1"), activity: { text: "Editing Form.tsx", at: "2026-12-09T10:03:25.000Z" }, tokens: { task: { input: 2000, cacheRead: 20000, cacheCreate: 1000, output: 1820 } }, ...(ticket ? { ticket } : {}), input: {} });
 const draw = (v: object, o: { width?: number; height?: number; mode?: "detailed" | "compact" } = {}) => layout(v as never, { width: o.width ?? 110, height: o.height ?? 45, mode: o.mode ?? "detailed", now: NOW, color: false });
 
-test("renderer: the ticket header, progress, dependency waits, unread badges and the unread-with-wake-pending state are drawn from ticket.json", () => {
+test("renderer: the ticket header, progress and dependency waits are drawn from ticket.json, with no mail badge", () => {
   const lead = strip(draw(view(ticketView("lead"))).join("\n"));
   assert.match(lead, /ESSPI AI-DEV \| TICKET 1/); assert.match(lead, /1\/3 integrated/);
   for (const k of ["api", "ui", "docs"]) assert.ok(lead.includes(k), k);
-  assert.match(lead, /✉ 2 \(1 act\)/); assert.match(lead, /waiting for dependencies \(ui\)/);
+  assert.doesNotMatch(lead, /✉|wake/i, "no mail badge: there is no ESSPI mailbox"); assert.match(lead, /waiting for dependencies \(ui\)/);
   const worker = strip(draw(view(ticketView("worker"))).join("\n"));
   assert.match(worker, /TEAM 1 · ticket ABC-123/); assert.match(worker, /lead T1/);
 });
 
-test("renderer: wake-ups used up is shown for the worker that has no automatic wake-up left, and an interrupted session is labelled", () => {
-  const t = ticketView("lead", { workers: [row("api", { unread: 3, actionable: 3, wake: "exhausted", wakesUsed: 6, wakesMax: 6 }), row("ui", { status: "interrupted", session: "recoverable", note: "session ended before the work was handed off" })] });
+test("renderer: an interrupted session is labelled, and a view written by Beta.14 (with its mail fields) draws without any mail badge", () => {
+  const t = ticketView("lead", { mail: { unread: 5, actionable: 2, wake: "exhausted", wakesUsed: 6, wakesMax: 6 }, workers: [row("api", { unread: 3, actionable: 3, wake: "exhausted", wakesUsed: 6, wakesMax: 6 }), row("ui", { status: "interrupted", session: "recoverable", note: "session ended before the work was handed off" })] });
   const text = strip(draw(view(t)).join("\n"));
-  assert.match(text, /wakes used up 6\/6/); assert.match(text, /interrupted/i);
+  assert.match(text, /interrupted/i); assert.doesNotMatch(text, /wakes used up|✉/);
 });
 
 test("renderer: every height up to the terminal's fits (never more lines than rows, never wider than asked), in both modes", () => {

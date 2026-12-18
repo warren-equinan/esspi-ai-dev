@@ -392,7 +392,8 @@ test("live monitor: Blueprint Completion sits between PR Creation Approval and P
   assert.equal(byId("prApproval").status, "done"); assert.equal(byId("blueprint").status, "running"); assert.equal(byId("prCreate").status, "pending");
   const a = beginCompletion(h.store, "1");
   completeFail(h.store, "1", a.token, "Verify failed", false);
-  assert.equal(byId("blueprint").status, "failed"); assert.equal(byId("blueprint").detail, "Blocked");
+  // Beta.15 (Phase 3): a failed, never-published completion with repairs left waits for the developer's repair request, which the monitor shows as Awaiting Developer Approval (it was "failed / Blocked" before).
+  assert.equal(byId("blueprint").status, "awaiting"); assert.equal(byId("blueprint").detail, "Awaiting Developer Approval");
   const b = beginCompletion(h.store, "1", { retry: true }); simulateComplete(h); recordCompletion(h.store, "1", b.token);
   assert.equal(byId("blueprint").status, "done"); assert.equal(byId("blueprint").detail, "Validated"); assert.equal(byId("prCreate").status, "running");
   publish(h.store, "1");

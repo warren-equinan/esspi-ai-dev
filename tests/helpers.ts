@@ -11,6 +11,7 @@ Object.assign(process.env, { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_
 
 // Tests never start the background watcher by accident (it has its own explicit tests).
 process.env.ESSPI_NO_WATCHER = "1";
+process.env.ESSPI_LAUNCHER_CODE = "";                                                   // no test may ever reach a real VS Code: launcher setup finds no `code` unless a test names a fake one
 
 export const PLUGIN = join(import.meta.dirname, "..", "plugins", "esspi-ai-dev");
 export const BIN = join(PLUGIN, "bin", "esspi");

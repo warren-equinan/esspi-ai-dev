@@ -124,11 +124,8 @@ export function decide(input: HookInput): Verdict {
     if (lock && !(tool === "Bash" && /^\s*esspi\s/.test(String(ti.command ?? "")))) return deny(lock);
   }
 
-  // A ticket member talks to its ticket through the ticket mailbox only. Claude Code's native cross-session messaging is not scoped to a ticket (it could reach another ticket, an
-  // independent team or the developer's own session), so for ticket members it is refused; every other session keeps it. (Whether Claude Code runs this hook for these tools is not
-  // verified; if it does not, nothing changes and the mailbox rules above still hold for everything that goes through ESSPI.)
-  // A ticket with no workers (the single-worker path: the lead works alone as an ordinary team) has nobody to message and no collaboration to protect, so nothing extra is restricted.
-  if ((tool === "SendMessage" || tool === "ListAgents") && session?.ticket && (session.ticket.role === "child" || (session.ticket.children?.length ?? 0) > 0)) return deny("A ticket member communicates through the ticket mailbox: esspi mail send <team<N>|T<n>> --kind <kind> --body \"...\". Native session messaging is not scoped to your ticket.");
+  // Claude Code's native cross-session messaging (SendMessage, ListAgents) is NOT restricted here (Beta.15). ESSPI neither adds nor removes a rule for it: the developer's own and the
+  // organisation's permission settings decide, exactly as for every other tool. A message is untrusted text and approves nothing; the engine never reads one.
 
   // A ticket worker has ONE procedure: its brief and the ticket-worker skill. Blueprint's lifecycle skills (/feature, /implement, /complete, ...) would tick the ticket lead's spec,
   // update its bookkeeping or archive it, so they are refused for the worker and for every sub-agent working in its worktree. (They are also refused indirectly: the worker's file
@@ -169,7 +166,7 @@ export function decide(input: HookInput): Verdict {
     }
     if (!raw) return allow;
     const target = realish(resolve(cwd, expandHome(raw)));
-    if (isInside(target, ctx.stateDir) || isStatePath(target, ctx)) return deny("ESSPI's state folder (every repository's state, the launch inbox, ticket records and the mailbox) is private; use the 'esspi' command instead.");
+    if (isInside(target, ctx.stateDir) || isStatePath(target, ctx)) return deny("ESSPI's state folder (every repository's state, the launch inbox and ticket records, including Beta.14's old mailbox history) is private; use the 'esspi' command instead.");
     if (!isRead && isTranscriptTree(target)) return deny("Claude Code's own session transcripts are the record ESSPI checks a developer's typed decision against; no tool may write them.");
     if (isCredentialPath(target, store.config().protectedPaths)) return deny("That location holds credentials or ESSPI's own monitor configuration; agents may not read, search or write it. Authentication is the developer's own.");
     if (session && userClaudeSettings().some((f) => isInside(target, f))) return deny("A team session may not read or change the developer's own Claude Code settings.");
@@ -223,7 +220,7 @@ export function decide(input: HookInput): Verdict {
       if (isParent(owner) && WRITE_STATES.includes(owner.state)) {
         const rel = relative(owner.worktree, target).split(/[\\/]/).join("/");
         const why = pathLockProblem(lockedAreas(state, owner), rel);
-        if (why) return deny(refusal({ blocked: "this edit", rule: "the ticket lead does not change what its workers are still working on", state: owner.state, team: owner.team, why, instead: `wait for the worker's hand-off and integrate it (esspi ticket integrate ${owner.team} team<N>), or message the worker (esspi mail send team<N> --kind contract --body "...")`, noApprovalCommand: true }));
+        if (why) return deny(refusal({ blocked: "this edit", rule: "the ticket lead does not change what its workers are still working on", state: owner.state, team: owner.team, why, instead: `wait for the worker's hand-off and integrate it (esspi ticket integrate ${owner.team} team<N>), or ask the worker to make the change (SendMessage to its session)`, noApprovalCommand: true }));
       }
       // A revision cycle opened WITHOUT Revision Approval (the developer's own minor change request, or a routine repair) may touch only what a minor change may touch.
       if (owner.state === "REVISING" && owner.autoRevision) {

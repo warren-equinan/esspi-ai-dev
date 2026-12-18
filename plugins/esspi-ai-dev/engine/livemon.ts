@@ -21,6 +21,7 @@ import type { State, Task, TaskState } from "./types.ts";
 import { sha256 } from "./util.ts";
 import { writeOutcome } from "./outcome.ts";
 import { buildTicketView } from "./ticketview.ts";
+import { AWAITING_DETAILED, awaitingApproval } from "./awaiting.ts";
 
 // ---- locations ---------------------------------------------------------------------------------------------------------------------------------------
 export const indexFile = (): string => join(stateHome(), "monitor-index.json");
@@ -50,7 +51,7 @@ export interface StageView {
 export interface StagesFile {
   v: 1; taskId: string; team: string; title: string; branch: string; state: TaskState;
   createdAt: string; endedAt?: string; stages: StageView[];
-  pending?: { label: string; cmd: string };      // the approval waiting for the developer
+  pending?: { label: string; cmd: string; reason?: string; kind?: string };      // the developer approval this task is waiting for (see awaiting.ts); absent when it is not waiting on the developer
   final?: { ok: boolean; text: string };         // set once the task is over
   sig: string;
 }
@@ -160,7 +161,7 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
   // Plan Approval
   {
     const v = add({ id: "planApproval", label: "Plan Approval", status: "pending", detail: "Pending" });
-    if (live === "WAITING_PLAN_APPROVAL") active(v, { awaiting: "Awaiting you" });
+    if (live === "WAITING_PLAN_APPROVAL") active(v, { awaiting: AWAITING_DETAILED });
     else if (cur > 3) { v.status = "done"; v.detail = "Approved"; }
   }
   // Development Agent (also the revision loop)
@@ -168,7 +169,7 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
     const v = add({ id: "dev", label: "Development Agent", status: "pending", detail: "Pending" });
     const a = agentTime(agents, "development");
     if (cur === 4) {
-      if (live === "WAITING_REVISION_APPROVAL") { active(v, { awaiting: "Revision approval" }); }
+      if (live === "WAITING_REVISION_APPROVAL") { active(v, { awaiting: AWAITING_DETAILED }); }
       else { active(v, { interrupted: a?.interrupted }); timeOf(v, "development", ["DEVELOPING", "REVISING", "PROPOSING_REVISIONS"]); if (inRevisionLoop && v.status === "running") v.label = "Development Agent (revision)"; }
     } else if (cur > 4) { v.status = "done"; timeOf(v, "development", ["DEVELOPING", "REVISING", "PROPOSING_REVISIONS"]); }
   }
@@ -206,7 +207,7 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
   // PR Creation Approval
   {
     const v = add({ id: "prApproval", label: "PR Creation Approval", status: "pending", detail: "Pending" });
-    if (live === "WAITING_PR_CREATION_APPROVAL") active(v, { awaiting: "Awaiting you" });
+    if (live === "WAITING_PR_CREATION_APPROVAL") active(v, { awaiting: AWAITING_DETAILED });
     else if (cur > 8) { v.status = "done"; v.detail = "Approved"; }
   }
   // Blueprint Completion: Blueprint's /complete, authorized by the PR Creation Approval just given and validated by the engine before anything is pushed
@@ -214,7 +215,10 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
     const v = add({ id: "blueprint", label: "Blueprint Completion", status: "pending", detail: "Pending" });
     const rec = task.completion;
     if (live === "COMPLETING") {
-      if (rec?.failure && !failedNow && !stoppedNow) { v.status = "failed"; v.detail = rec.failure.kind === "material" ? "Changed code" : "Blocked"; }
+      if (rec?.failure && !failedNow && !stoppedNow) {
+        if (awaitingApproval(task)?.kind === "completion-repair") { v.status = "awaiting"; v.detail = AWAITING_DETAILED; }            // a failed, never-published completion waits for the developer's repair request
+        else { v.status = "failed"; v.detail = rec.failure.kind === "material" ? "Changed code" : "Blocked"; }
+      }
       else active(v);
     } else if (cur > 9) {
       if (!task.plan?.specContract) { v.status = "skipped"; v.detail = "No spec"; }
@@ -230,7 +234,8 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
   // Awaiting Merge
   {
     const v = add({ id: "merge", label: "Awaiting Merge", status: "pending", detail: "Pending" });
-    if (cur === 11) active(v, { awaiting: `${live === "WAITING_CI" ? "Awaiting CI" : live === "WAITING_HUMAN_REVIEW" ? "Awaiting review" : "Awaiting merge"}${prPace ? ` (${prPace})` : ""}` });
+    if (cur === 11 && awaitingApproval(task)?.kind === "conflict") active(v, { awaiting: AWAITING_DETAILED });             // a conflict-resolution proposal is waiting for the developer: that is NOT the external review wait
+    else if (cur === 11) active(v, { awaiting: `${live === "WAITING_CI" ? "Awaiting CI" : live === "WAITING_HUMAN_REVIEW" ? "Awaiting review" : "Awaiting merge"}${prPace ? ` (${prPace})` : ""}` });
     else if (state === "COMPLETED") { v.status = "done"; v.detail = "Merged"; }
   }
   // Task Completion
@@ -245,12 +250,8 @@ export function deriveStages(task: Task, agents: AgentRec[], tokensByRole: Recor
 
 /** The approval the developer owes, with the exact way to give it. */
 function pendingOf(task: Task): StagesFile["pending"] {
-  const t = `team${task.team}`;
-  if (task.state === "WAITING_PLAN_APPROVAL") return { label: "Plan Approval", cmd: `/esspi-ai-dev:coordinator ${t} approve plan` };
-  if (task.state === "WAITING_REVISION_APPROVAL") return { label: "Revision Approval", cmd: `/esspi-ai-dev:coordinator ${t} approve revisions` };
-  if (task.state === "WAITING_PR_CREATION_APPROVAL") return { label: "PR Creation Approval", cmd: `/esspi-ai-dev:coordinator ${t} approve pr` };
-  if (task.state === "PLANNING" && task.planFeedback?.startsWith("Fresh Plan Approval needed:")) return { label: "Spec check", cmd: `esspi spec-recover ${t}` };
-  return undefined;
+  const a = awaitingApproval(task);
+  return a ? { label: a.label, cmd: a.command, reason: clean(a.reason, 160), kind: a.kind } : undefined;
 }
 
 // ---- reading and writing the view --------------------------------------------------------------------------------------------------------------------

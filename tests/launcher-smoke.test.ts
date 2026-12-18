@@ -10,7 +10,7 @@ import { plan } from "../extensions/esspi-launcher/scripts/build-vsix.mjs";
 import { buildVsix } from "../extensions/esspi-launcher/scripts/build-vsix.mjs";
 import { PLUGIN } from "./helpers.ts";
 
-const ext = createRequire(import.meta.url)("../extensions/esspi-launcher/extension.js") as { writeHeartbeat: (fs: unknown, home: string, version: string) => boolean };
+const ext = createRequire(import.meta.url)("../extensions/esspi-launcher/extension.js") as { writeHeartbeat: (fs: unknown, home: string, version: string, workspaces?: unknown[]) => boolean };
 const m = plan();
 const ID = `${m.publisher}.${m.name}`;
 const fakeCode = (out: string, status = 0) => ({ run: (cmd: string, args: string[], opts?: Record<string, unknown>) => cmd === "fake-code" ? { status, stdout: out, stderr: "" } : (require_("node:child_process") as typeof import("node:child_process")).spawnSync(cmd, args, { encoding: "utf8", ...opts }) });
@@ -24,11 +24,12 @@ const status = (r: ReturnType<typeof runSmoke>, name: string): string => r.resul
 
 test("the activation heartbeat is written owner-only and atomically, and a failure to write it never throws", () => {
   const w = world(); const fs = require_("node:fs");
-  assert.equal(ext.writeHeartbeat(fs, w.home, "9.9.9"), true);
+  assert.equal(ext.writeHeartbeat(fs, w.home, "9.9.9", [w.root, 42, "/second/folder"]), true);
   const hb = JSON.parse(readFileSync(join(w.home, "launcher-heartbeat.json"), "utf8")); assert.equal(hb.extension, ID); assert.equal(hb.version, "9.9.9"); assert.equal(hb.pid, process.pid);
+  assert.deepEqual(hb.workspaces, [w.root, "/second/folder"], "0.3.0 reports the folders of its window (strings only), so setup can tell whether it is running for THIS repository");
   assert.equal(statSync(join(w.home, "launcher-heartbeat.json")).mode & 0o077, 0, "closed to other users");
   assert.equal(ext.writeHeartbeat(fs, join(w.home, "launcher-heartbeat.json", "nope"), "1"), false, "an unwritable folder is not an error");
-  assert.match(readFileSync(join(process.cwd(), "extensions", "esspi-launcher", "extension.js"), "utf8"), /return writeHeartbeat\(fs, home, version\)[\s\S]*setInterval\(beat, 30_000\)/, "activate() beats at activation and on a timer");
+  assert.match(readFileSync(join(process.cwd(), "extensions", "esspi-launcher", "extension.js"), "utf8"), /writeHeartbeat\(fs, home, version, workspaces\)[\s\S]*setInterval\(beat, 30_000\)/, "activate() beats at activation and on a timer");
 });
 
 test("smoke: everything in place passes; a stale package, an old version, a dead extension and a missing command are each reported for what they are", () => {
@@ -54,10 +55,10 @@ test("smoke: everything in place passes; a stale package, an old version, a dead
 
 test("smoke: the file the launcher trusts is judged (owner, capabilities); nothing is reported PASS that was not checked", () => {
   const w = world(); const f = join(w.home, "launcher.json");
-  writeFileSync(f, JSON.stringify({ v: 1, protocol: 1, capabilities: ["launch1", "lead-launch1"], esspi: join(PLUGIN, "bin", "esspi") })); chmodSync(f, 0o600);
+  writeFileSync(f, JSON.stringify({ v: 1, protocol: 1, capabilities: ["launch1"], esspi: join(PLUGIN, "bin", "esspi") })); chmodSync(f, 0o600);
   const base = { vsix: w.vsix, home: w.home, code: "no-such-command-xyz", extensionsDirs: [] as string[], esspi: join(PLUGIN, "bin", "esspi") };
   assert.equal(status(runSmoke(base), "launcher.json"), "PASS");
-  writeFileSync(f, JSON.stringify({ v: 1, protocol: 1, capabilities: ["launch1"], esspi: join(PLUGIN, "bin", "esspi") })); assert.equal(status(runSmoke(base), "launcher.json"), "FAIL");
-  writeFileSync(f, JSON.stringify({ v: 1, protocol: 1, capabilities: ["launch1", "lead-launch1"], esspi: join(PLUGIN, "bin", "esspi") })); chmodSync(f, 0o666); assert.equal(status(runSmoke(base), "launcher.json"), "FAIL", "writable by others");
+  writeFileSync(f, JSON.stringify({ v: 1, protocol: 1, capabilities: ["lead-launch1"], esspi: join(PLUGIN, "bin", "esspi") })); assert.equal(status(runSmoke(base), "launcher.json"), "FAIL", "an engine that does not offer launch1 cannot drive this launcher");
+  writeFileSync(f, JSON.stringify({ v: 1, protocol: 1, capabilities: ["launch1"], esspi: join(PLUGIN, "bin", "esspi") })); chmodSync(f, 0o666); assert.equal(status(runSmoke(base), "launcher.json"), "FAIL", "writable by others");
   assert.equal(status(runSmoke({ ...base, esspi: join(w.root, "missing") }), "engine"), "FAIL");
 });

@@ -128,7 +128,7 @@ Detailed mode is the default. The monitor uses local coordinator state, Claude C
 
 The display relies on Claude Code's terminal status line; a standalone terminal monitor or custom graphical VS Code extension display is not documented as supported in this version. The background PR monitor is a separate feature.
 
-**Ticket views (Beta.14).** For a collaborative ticket the lead's status line shows the **parent view**: the ticket, each worker with its state and progress, integration and verification stages, and unread mailbox messages (including sessions that used up their automatic wake-ups). A worker's status line shows its own **child view** (its slice, delegation state, hand-off). Independent teams keep the view above. These are counts and states from ESSPI's own records; they make no model calls.
+**Ticket views.** For a collaborative ticket the lead's status line shows the **parent view**: the ticket, each worker with its state and progress, integration and verification stages, and which worker is **Awaiting Developer Approval** (compact: `AWAITING DEV APPROVAL`, with the approval's name, the reason and the exact command; a display of an existing wait, not a new state). A worker's status line shows its own **child view** (its slice, delegation state, hand-off). Independent teams keep the view above. These are counts and states from ESSPI's own records; they make no model calls.
 
 
 ## Setup: details

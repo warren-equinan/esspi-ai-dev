@@ -29,7 +29,7 @@ Your project uses Bitbucket Cloud instead? Use [BITBUCKET-SETUP.md](BITBUCKET-SE
 | SSH key, SSH agent and `gh` login | Works with the PowerShell commands in this guide. |
 | Running ESSPI independent teams | **Not validated** by the maintainers. |
 | Automatic Ticket Delegation | **Not supported.** It works on **Linux and WSL2 only**. |
-| VS Code companion extension | **Not supported** on native Windows. Use VS Code with Remote-WSL. |
+| VS Code launcher (installed by `/esspi-ai-dev:setup`) | **Not supported** on native Windows. Use VS Code with Remote-WSL. |
 
 **Windows developers: the best choice is WSL2.** Install Claude Code inside WSL and follow the Bash commands in WSL. More in the [platform table](../README.md#platform-support).
 
@@ -287,7 +287,7 @@ Expected result:
 
 ## Step 10. Install ESSPI AI-Dev from a marketplace
 
-Skip this step if `claude plugin list` already shows `esspi-ai-dev` at version `0.1.0-beta.14` or newer.
+Skip this step if `claude plugin list` already shows `esspi-ai-dev` at version `0.1.0-beta.15` or newer.
 
 **Choose ONE marketplace source.** Both contain the same code and use the same marketplace name (`esspi-marketplace`), so only one can be configured at a time. Use the source your team tells you to use. If a source is private, you need your own Git access to it.
 
@@ -307,7 +307,7 @@ claude plugin install esspi-ai-dev@esspi-marketplace
 claude plugin list
 ```
 
-Expected result of `claude plugin list`: an entry `esspi-ai-dev@esspi-marketplace` with `Version: 0.1.0-beta.14` and `Status: ✔ enabled`.
+Expected result of `claude plugin list`: an entry `esspi-ai-dev@esspi-marketplace` with `Version: 0.1.0-beta.15` and `Status: ✔ enabled`.
 
 To switch sources later: `claude plugin marketplace remove esspi-marketplace`, then add the other one. Check the current source with `claude plugin marketplace list`.
 
@@ -326,7 +326,7 @@ Then, **inside Claude Code**, type:
 /esspi-ai-dev:setup
 ```
 
-Expected result: a read-only report that names your host (**GitHub**), your `gh` login, the repository, and a readiness state such as `READY`, `READY with warnings` or `AWAITING YOUR APPROVAL`.
+Expected result: a read-only report that names your host (**GitHub**), your `gh` login, the repository, and a readiness state such as `READY`, `READY with warnings` or `Awaiting Developer Approval (Setup Approval)`.
 
 If a setup proposal is shown, approve exactly that proposal by typing its ID yourself:
 
@@ -336,6 +336,8 @@ If a setup proposal is shown, approve exactly that proposal by typing its ID you
 
 ESSPI then opens **one setup pull request** on GitHub. Review it and merge it yourself. ESSPI never merges. After the merge, run `/esspi-ai-dev:setup` again until it reports `READY`.
 
+**The ESSPI VS Code Launcher.** The setup report also has an **ESSPI Launcher** section. The launcher is the VS Code extension that opens the worker terminals of Automatic Ticket Delegation (Linux and WSL2). It is bundled in the plugin, so there is nothing to download. If it is missing or outdated, the section names the exact package (version and SHA-256 checksum) and the same `/esspi-ai-dev:setup approve <proposal-id>` line approves it together with the rest of setup. No pull request, branch or commit is involved for the launcher, and your VS Code settings are never changed. After it is installed, reload the VS Code window and open the project in it. To skip it, run `esspi setup-check --without-launcher` yourself; independent teams never need it. If installation fails or `code` is not found, see the [README](../README.md#vs-code-launcher) for the manual fallback. Automatic installation has not yet been validated in a real VS Code.
+
 ## Step 12. Confirm the project is ready, then start development
 
 The project is **ready** when `/esspi-ai-dev:setup` says `READY`, or `READY with warnings` (a missing CI workflow is only a warning).
@@ -344,7 +346,7 @@ If it says anything else, it is not ready yet:
 
 | Report says | What to do |
 | --- | --- |
-| `AWAITING YOUR APPROVAL` | Read the proposal, then type `/esspi-ai-dev:setup approve <proposal-id>` yourself. |
+| `Awaiting Developer Approval (Setup Approval)` | Read the proposal, then type `/esspi-ai-dev:setup approve <proposal-id>` yourself. |
 | `AWAITING PR MERGE` or `SETUP REQUIRED (in progress)` | Merge the setup pull request on GitHub, then run `/esspi-ai-dev:setup` again. |
 | `BLOCKED` | Read the reason. It names what is missing, for example a `gh` login (Steps 7 and 8). |
 
@@ -354,7 +356,7 @@ When the project is ready, start your first task inside Claude Code:
 /esspi-ai-dev:team 1 "Implement a search feature"
 ```
 
-ESSPI writes a plan and waits for your approval. The full walk-through is in [the README, section 7](../README.md#option-a--independent-teams). For tickets with several workers (Linux and WSL2 only) see [section 8](../README.md#option-b--automatic-ticket-delegation-beta14).
+ESSPI writes a plan and waits for your approval. The full walk-through is in [the README](../README.md#option-a--independent-teams). For tickets with several workers (Linux and WSL2 only) see [the README](../README.md#option-b--automatic-ticket-delegation).
 
 ---
 
@@ -372,7 +374,7 @@ Tick every line. If one is not true, go back to the step in brackets.
 - [ ] `git remote -v` shows `git@github.com:<owner>/<repo>.git` for `origin` (Step 9)
 - [ ] `git ls-remote git@github.com:<owner>/<repo>.git HEAD` prints a commit hash (Step 9)
 - [ ] `gh repo view <owner>/<repo> --json nameWithOwner,viewerPermission` shows `WRITE`, `MAINTAIN` or `ADMIN` (Step 9)
-- [ ] `claude plugin list` shows `esspi-ai-dev@esspi-marketplace`, version `0.1.0-beta.14`, enabled (Step 10)
+- [ ] `claude plugin list` shows `esspi-ai-dev@esspi-marketplace`, version `0.1.0-beta.15`, enabled (Step 10)
 - [ ] I started `claude` from my project folder, in the terminal with the loaded key (Step 11)
 - [ ] `/esspi-ai-dev:setup` reports `READY` or `READY with warnings`, and any setup pull request is merged (Steps 11 and 12)
 

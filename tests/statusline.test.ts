@@ -220,7 +220,18 @@ test("renderer: a running stage's timer advances with the clock; completed task 
 test("renderer: pending approval shows the exact command; unknown tokens say n/a, never a number", () => {
   const v = sampleView({ pending: { label: "Plan Approval", cmd: "/esspi-ai-dev:coordinator team1 approve plan" } }); v.tokens = undefined as never;
   const t = layout(v, { width: 120, height: 45, mode: "detailed", now: NOW, color: false }).join("\n");
-  assert.match(t, /Waiting for you: Plan Approval\s+→\s+\/esspi-ai-dev:coordinator team1 approve plan/); assert.match(t, /Tokens: n\/a/);
+  assert.match(t, /Awaiting Developer Approval: Plan Approval\s+→\s+\/esspi-ai-dev:coordinator team1 approve plan/); assert.match(t, /Tokens: n\/a/);
+  assert.doesNotMatch(t, /Waiting for you|AWAITING DEV APPROVAL/, "the detailed monitor uses the detailed wording only");
+  // Beta.15: the reason is shown beside the approval, detailed; compact uses the short wording on one, two and three lines, always with the exact command.
+  const w = sampleView({ pending: { label: "Revision Approval", cmd: "/esspi-ai-dev:coordinator team2 approve revisions", reason: "a proposal to revise the implementation (v2) is ready for your decision" } });
+  assert.match(layout(w, { width: 140, height: 45, mode: "detailed", now: NOW, color: false }).join("\n"), /Awaiting Developer Approval: Revision Approval\s+→\s+\/esspi-ai-dev:coordinator team2 approve revisions\nReason: a proposal to revise the implementation \(v2\) is ready for your decision/);
+  for (const height of [12, 14, 16, 45]) {
+    const c = layout(w, { width: 140, height, mode: "compact", now: NOW, color: false }); assert.ok(c.length >= 1 && c.length <= 3, `${height}: ${c.length} lines`);
+    assert.match(c.join("\n"), /AWAITING DEV APPROVAL: Revision Approval → \/esspi-ai-dev:coordinator team2 approve revisions/, `compact at height ${height}`);
+    assert.doesNotMatch(c.join("\n"), /Awaiting Developer Approval|Waiting for you/);
+  }
+  const none = layout(sampleView({ pending: undefined }), { width: 140, height: 14, mode: "compact", now: NOW, color: false }).join("\n");
+  assert.doesNotMatch(none, /AWAITING DEV APPROVAL/, "a task that is not waiting on the developer never says so");
 });
 
 test("renderer sanitizes: title, branch and activity can carry no escape sequences or control characters", () => {

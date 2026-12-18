@@ -7,7 +7,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { hashOf } from "../plugins/esspi-ai-dev/engine/delegation.ts";
 import { tick } from "../plugins/esspi-ai-dev/engine/monitor.ts";
-import { ackMail, inboxText, sendMail } from "../plugins/esspi-ai-dev/engine/mailbox.ts";
 import { collectTicketReport, ticketReportText } from "../plugins/esspi-ai-dev/engine/ticketreport.ts";
 import { computeTicketMetrics, formatTicketMetrics } from "../plugins/esspi-ai-dev/engine/ticketmetrics.ts";
 import { activateTicket, ticketStatusText } from "../plugins/esspi-ai-dev/engine/ticket.ts";
@@ -42,15 +41,13 @@ for (const kind of ["github", "bitbucket"] as const) {
       const briefs = startSessions(sc); assert.deepEqual(Object.keys(briefs).sort(), ["api", "ui"]);
       assert.match(briefs.api!, /ESSPI TICKET WORKER BRIEF[\s\S]*MAY change only these paths:\n  - src\/api\/\*\*/); assert.match(briefs.ui!, /src\/ui\/\*\*[\s\S]*tests\/ui\/\*\*/); assert.doesNotMatch(briefs.api!, /checkout form/, "no ticket text in a brief");
       assert.deepEqual(Object.values(store.read().launches!).map((l) => l.current.status), ["confirmed", "confirmed"]);
-      // 11-12. simulated development and verification; a ticket-scoped mailbox message and its acknowledgement
-      const api = sc.child("api"), ui = sc.child("ui");
-      const m = sendMail(store, api.worktree, { to: `team${ui.team}`, kind: "contract", body: "The endpoint returns {ok:boolean}." }); assert.ok(m.id);
-      assert.match(inboxText(store, ui.worktree), /returns \{ok:boolean\}/); ackMail(store, ui.worktree, [m.id]);
+      // 11-12. simulated development and verification (members talk through Claude Code's own messaging, which ESSPI neither carries nor records)
       develop(sc, "api"); develop(sc, "ui");
       // 13-14. hand-off, and the scope judged from real Git
       for (const c of sc.kids()) { assert.equal(c.state, "DONE_CHILD"); assert.equal(c.ticket!.verifiedHead, sh(c.worktree, "rev-parse", "HEAD")); }
       const rep = collectTicketReport(store, lead()); assert.ok(rep.workers.every((w) => w.scope.checked && w.scope.ok === true && w.handoff), "scope re-checked from Git for both workers");
-      assert.ok((store.read().mailbox!.messages).some((x) => x.to.taskId === lead().id && x.kind === "handoff-notice"), "the engine told the lead; nobody polled");
+      assert.equal((store.read() as unknown as Record<string, unknown>).mailbox, undefined, "no mailbox exists: the hand-off is a state and a Git fact the lead reads with `esspi ticket status`, nothing was sent");
+      assert.match(ticketStatusText(store, "T1"), /DONE_CHILD|handed off/i);
       // 15-16. integrate verified commits in order; integrated verification of the whole
       integrateAll(sc, ["api", "ui"]); assert.deepEqual(sc.kids().map((c) => c.state), ["INTEGRATED", "INTEGRATED"]); assert.equal(lead().ticket!.integrations!.length, 2);
       assert.deepEqual(store.read().delegations!.filter((x) => x.status === "active"), [], "an integrated worker's authority ended");

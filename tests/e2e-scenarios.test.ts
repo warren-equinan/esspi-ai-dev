@@ -22,7 +22,7 @@ const stoppers: Array<() => void> = [];
 after(() => { for (const c of children) c.kill(); for (const s of stoppers.splice(0)) s(); });
 
 // ------------------------------------------------------------------------------------------------------------------ B. single worker
-test("B. a ticket that needs no split is an ordinary team's work: no delegation, no children, no launches, no mailbox, no messaging restriction, one lifecycle and one PR", () => {
+test("B. a ticket that needs no split is an ordinary team's work: no delegation, no children, no launches, no messaging rule of ours, one lifecycle and one PR", () => {
   try {
     const sc = scene("github"); const { store, f } = sc; const lead = sc.lead;
     setPlatformOverride(sessionIn(f.work, [], { argv: ["claude"] }));                                          // the developer's own session, never restarted with any messaging option
@@ -30,7 +30,7 @@ test("B. a ticket that needs no split is an ordinary team's work: no delegation,
     planSubmit(store, "T1", join(lead().runDir, "plan.md"), ["src/**", "tests/**"]);                          // no delegation.json: an ordinary Beta.13 plan
     assert.equal(lead().ticket!.proposalHash, undefined); humanApprove(sc, "T1", "plan"); assert.equal(lead().state, "DEVELOPING");
     refused(() => activateTicket(store, "T1"), "NO_PROPOSAL");
-    assert.deepEqual(lead().ticket!.children ?? [], []); assert.equal((store.read().delegations ?? []).length, 0); assert.equal(store.read().launches, undefined, "no worker session was ever requested"); assert.equal(store.read().mailbox?.messages?.length ?? 0, 0);
+    assert.deepEqual(lead().ticket!.children ?? [], []); assert.equal((store.read().delegations ?? []).length, 0); assert.equal(store.read().launches, undefined, "no worker session was ever requested");
     for (const tool of ["SendMessage", "ListAgents"]) assert.equal(decide({ tool_name: tool, tool_input: {}, cwd: lead().worktree } as never).decision, "allow", `${tool}: nothing is restricted when there is nobody to message`);
     commitIn(lead().worktree, "src/checkout/form.ts", "export const form = 1;\n");                              // the lead develops, verifies, reports under the Beta.13 gates
     const rp = toPrApproval(sc); assert.ok(rp.hash);
@@ -106,13 +106,13 @@ test("Bitbucket Cloud (the REAL provider code, a fake API): one ticket, ONE writ
 });
 
 // ------------------------------------------------------------------------------------------------------------------ the real command line
-test("the real `esspi` command line, run as separate processes against the same state: status, mail, hand-off, integrate, report and metrics for a ticket", async () => {
+test("the real `esspi` command line, run as separate processes against the same state: status, the removed mailbox, hand-off, integrate, report and metrics for a ticket", async () => {
   try {
     const sc = scene("github", { proposal: TWO }); startWork(sc); startSessions(sc); const lead = sc.lead; const api = sc.child("api"), ui = sc.child("ui");
     const run = async (cwd: string, ...args: string[]): Promise<string> => { const r = await esspiCliAs(cwd, cwd, args); assert.equal(r.code, 0, `esspi ${args.join(" ")}: ${r.err}${r.out}`); return r.out; };
     assert.match(await run(lead().worktree, "ticket", "status", "T1"), /Ticket ABC-123[\s\S]*api[\s\S]*ui/);
-    const sent = await run(api.worktree, "mail", "send", `team${ui.team}`, "--kind", "contract", "--body", "The endpoint returns {ok:boolean}."); assert.match(sent, /M-\d+-[0-9a-f]+/);
-    assert.match(await run(ui.worktree, "mail", "inbox"), /returns \{ok:boolean\}/);
+    const gone = await esspiCliAs(api.worktree, api.worktree, ["mail", "send", `team${ui.team}`, "--kind", "contract", "--body", "x"]);
+    assert.notEqual(gone.code, 0, "there is no mailbox command any more"); assert.match(gone.err + gone.out, /mailbox was removed[\s\S]*SendMessage/);
     commitIn(api.worktree, "src/api/handler.ts", "export const a = 1;\n"); advance(sc.store, api.team, "VERIFYING"); sc.verified(api.team);
     assert.match(await run(api.worktree, "ticket", "handoff", `team${api.team}`), /DONE_CHILD|handed off|hand-off/i);
     assert.equal(sc.child("api").state, "DONE_CHILD", "the CLI process wrote the state this process reads");
@@ -120,7 +120,8 @@ test("the real `esspi` command line, run as separate processes against the same 
     assert.match(await run(lead().worktree, "report", "T1"), /# Ticket report: ABC-123[\s\S]*team \d+ \[api\][^\n]*INTEGRATED/);
     const json = JSON.parse(await run(lead().worktree, "report", "T1", "--json")); assert.equal(json.workers.find((w: { key: string }) => w.key === "api").integration !== null, true);
     assert.match(await run(lead().worktree, "metrics", "T1"), /WALL CLOCK[\s\S]*CUMULATIVE[\s\S]*tokens: n\/a/);
-    assert.match(await run(f_root(sc), "ticket", "lead-command", "T1"), /claude --(resume|continue)[^\n]*--settings/);
+    assert.match(await run(f_root(sc), "ticket", "migrate-beta15"), /already schema 3/, "the developer's migration command is idempotent");
+    for (const gone of ["lead-command", "lead-launch"]) assert.notEqual((await esspiCliAs(f_root(sc), f_root(sc), ["ticket", gone, "T1"])).code, 0, `${gone} no longer exists`);
   } finally { reset(); }
 });
 const f_root = (sc: { f: { work: string } }): string => sc.f.work;

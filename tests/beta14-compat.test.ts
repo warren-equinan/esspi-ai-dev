@@ -12,8 +12,7 @@ import { openStore, startTeam } from "../plugins/esspi-ai-dev/engine/coordinator
 import { decide } from "../plugins/esspi-ai-dev/engine/guard.ts";
 import { Store } from "../plugins/esspi-ai-dev/engine/state.ts";
 import { resolveRepo } from "../plugins/esspi-ai-dev/engine/paths.ts";
-import { DEFAULT_CONFIG } from "../plugins/esspi-ai-dev/engine/types.ts";
-import { MAILBOX_LIMITS, TICKET_LIMITS } from "../plugins/esspi-ai-dev/engine/ticketconfig.ts";
+import { TICKET_LIMITS } from "../plugins/esspi-ai-dev/engine/ticketconfig.ts";
 import { makeFixture, PLUGIN } from "./helpers.ts";
 
 const BETA13_COMMIT = "13a8674d0f0cda2a2979b8379fa00cbae9dc58a8";
@@ -105,20 +104,20 @@ test("THE RISK: if ticket data stayed in a schema-1 state, Beta.13 would open it
   assert.ok(hasTicketData(store.read()));
 });
 
-test("THE MECHANISM: upgradeForTickets moves the state to schema 2 with a one-time byte-exact backup; Beta.13 then refuses it and its guard fails closed; Beta.14 still reads it", { skip: skip() }, () => {
+test("THE MECHANISM: upgradeForTickets moves the state to schema 3 with a one-time byte-exact backup; Beta.13 then refuses it and its guard fails closed; Beta.14 still reads it", { skip: skip() }, () => {
   const f = makeFixture(); old("start", f.work);
   const store = new Store(resolveRepo(f.work)); const bytes = readFileSync(store.stateFile, "utf8");
   assert.equal(upgradeForTickets(store, { lister: NO_SESSIONS }), true);
   const m = store.read().migration!; const backup = backupPathOf(store, m.backup);
   assert.equal(readFileSync(backup, "utf8"), bytes, "the backup is the exact Beta.13 file");
-  assert.equal(store.read().schema, 2);
+  assert.equal(store.read().schema, 3);
   assert.equal(upgradeForTickets(store, { lister: NO_SESSIONS }), false, "idempotent");
   assert.equal(readFileSync(backup, "utf8"), bytes, "the backup is never overwritten");
-  const r = old("read", f.work); assert.equal(r.ok, false); assert.equal(r.code, "CORRUPT_STATE"); assert.match(String(r.message), /schema 2/);
-  const mu = old("mutate", f.work); assert.equal(mu.ok, false, "Beta.13 cannot rewrite a schema-2 state");
+  const r = old("read", f.work); assert.equal(r.ok, false); assert.equal(r.code, "CORRUPT_STATE"); assert.match(String(r.message), /schema 3/);
+  const mu = old("mutate", f.work); assert.equal(mu.ok, false, "Beta.13 cannot rewrite a schema-3 state");
   const t1 = Object.values(store.read().tasks).find((t) => t.team === "1")!;
   for (const tool of ["Write", "Bash"]) { const g = old("guard", t1.worktree, tool); assert.equal(g.decision, "deny", `Beta.13 guard: ${tool}`); assert.match(String(g.reason), /failing closed/); }
-  assert.equal(decide({ tool_name: "Bash", tool_input: { command: "git status" }, cwd: t1.worktree }).decision, "allow", "Beta.14 keeps working in the same repository");
+  assert.equal(decide({ tool_name: "Bash", tool_input: { command: "git status" }, cwd: t1.worktree }).decision, "allow", "Beta.15 keeps working in the same repository");
   assert.equal(JSON.parse(readFileSync(store.stateFile, "utf8")).tasks[t1.id].team, "1", "no record was altered by the upgrade");
 });
 
@@ -127,7 +126,7 @@ test("the way back is never automatic and never lossy: refused while anything co
   const store = new Store(resolveRepo(f.work)); upgradeForTickets(store, { lister: NO_SESSIONS }); withLead(store);
   const r1 = downgradeVerified(store);
   assert.equal(r1.done, false); assert.ok(r1.blockers!.some((b) => /T-20261217-deadbeef/.test(b)), "the live lead task is named");
-  assert.equal(store.read().schema, 2); assert.equal(old("read", f.work).ok, false);
+  assert.equal(store.read().schema, 3); assert.equal(old("read", f.work).ok, false);
   store.mutate((s) => { s.tasks["T-20261217-deadbeef"]!.state = "COMPLETED"; s.teams.T1!.activeTaskId = null; });
   const r2 = downgradeVerified(store);
   assert.equal(r2.done, false); assert.ok(r2.blockers!.some((b) => /mailbox/.test(b)), "mailbox data cannot be archived by this function, so it blocks");
@@ -152,42 +151,36 @@ test("hasTicketData sees each kind of ticket record and nothing else", () => {
   for (const patch of [(x: any) => { x.delegations = []; }, (x: any) => { x.mailbox = {}; }]) { const x = s(); patch(x); assert.equal(hasTicketData(x), false); }
 });
 
-test("a state schema nobody knows is still refused by Beta.14", () => {
+test("a state schema nobody knows is still refused", () => {
   const f = makeFixture(); const store = openStore(f.work); startTeam(store, { team: "1", title: "Header" });
-  const s = JSON.parse(readFileSync(store.stateFile, "utf8")); s.schema = 3; writeFileSync(store.stateFile, JSON.stringify(s));
-  assert.throws(() => store.read(), /Unsupported state schema 3/);
+  const s = JSON.parse(readFileSync(store.stateFile, "utf8")); s.schema = 4; writeFileSync(store.stateFile, JSON.stringify(s));
+  assert.throws(() => store.read(), /Unsupported state schema 4/);
 });
 
 // ----------------------------------------------------------------------------------------------------------------- configuration
-test("config: ticket and mailbox limits have safe defaults, are configurable, and bad values clamp instead of disabling a limit", () => {
+test("config: the ticket worker limit has a safe default, is configurable and clamps; every Beta.13 setting is read as before", () => {
   const f = makeFixture(); const store = openStore(f.work);
   const c0 = store.config();
-  assert.deepEqual(c0.ticket, { maxTeams: 3, requireMessagingDeny: true }); assert.deepEqual(c0.mailbox, DEFAULT_CONFIG.mailbox); assert.equal(c0.maxActiveTeams, undefined, "no repository-wide ceiling by default (Beta.13 behaviour)");
-  assert.deepEqual(c0.mailbox, { wakeIntervalSeconds: 300, maxWakesPerSession: 6, maxMessageBytes: 2048, maxQueuedMessages: 100 });
+  assert.deepEqual(c0.ticket, { maxTeams: 3 }); assert.equal(c0.maxActiveTeams, undefined, "no repository-wide ceiling by default (Beta.13 behaviour)");
+  assert.equal((c0 as unknown as Record<string, unknown>).mailbox, undefined, "there is no mailbox setting any more");
   mkdirSync(store.ctx.stateDir, { recursive: true });
   const write = (o: unknown) => writeFileSync(store.configFile, JSON.stringify(o));
-  write({ ticket: { maxTeams: 5 }, mailbox: { wakeIntervalSeconds: 120, maxWakesPerSession: 2, maxMessageBytes: 4096, maxQueuedMessages: 20 }, maxActiveTeams: 6 });
-  const c1 = store.config();
-  assert.deepEqual(c1.ticket, { maxTeams: 5, requireMessagingDeny: true }); assert.deepEqual(c1.mailbox, { wakeIntervalSeconds: 120, maxWakesPerSession: 2, maxMessageBytes: 4096, maxQueuedMessages: 20 }); assert.equal(c1.maxActiveTeams, 6);
-  write({ ticket: { maxTeams: 99 }, mailbox: { wakeIntervalSeconds: 1, maxWakesPerSession: 1000, maxMessageBytes: 5, maxQueuedMessages: 1e9 } });
-  const c2 = store.config(); assert.equal(c2.ticket.maxTeams, TICKET_LIMITS.maxTeams[1]);
-  assert.deepEqual(c2.mailbox, { wakeIntervalSeconds: MAILBOX_LIMITS.wakeIntervalSeconds[0], maxWakesPerSession: MAILBOX_LIMITS.maxWakesPerSession[1], maxMessageBytes: MAILBOX_LIMITS.maxMessageBytes[0], maxQueuedMessages: MAILBOX_LIMITS.maxQueuedMessages[1] });
-  write({ ticket: { maxTeams: 0 }, mailbox: { maxWakesPerSession: 0 } });
-  const c3 = store.config(); assert.equal(c3.ticket.maxTeams, 1, "below the range clamps up: a ticket always has at least one worker"); assert.equal(c3.mailbox.maxWakesPerSession, 0, "0 is a valid choice: automatic wake-up off, next-interaction delivery stays");
-  write({ ticket: "x", mailbox: 7, maxActiveTeams: "many" });
-  let c = store.config(); assert.equal(c.ticket.maxTeams, 3); assert.deepEqual(c.mailbox, DEFAULT_CONFIG.mailbox); assert.equal(c.maxActiveTeams, undefined, "a bad ceiling means no ceiling");
-  write({ ticket: { maxTeams: "abc" }, mailbox: { wakeIntervalSeconds: null, maxMessageBytes: -5, maxWakesPerSession: 1.9 } });
-  c = store.config(); assert.equal(c.ticket.maxTeams, 3); assert.equal(c.mailbox.wakeIntervalSeconds, 300); assert.equal(c.mailbox.maxMessageBytes, 256, "a negative size clamps to the smallest allowed, never to 'unlimited'"); assert.equal(c.mailbox.maxWakesPerSession, 1);
-  write({ ticket: null, mailbox: [], maxActiveTeams: false });
-  c = store.config(); assert.equal(c.ticket.maxTeams, 3); assert.deepEqual(c.mailbox, DEFAULT_CONFIG.mailbox); assert.equal(c.maxActiveTeams, undefined);
+  write({ ticket: { maxTeams: 5 }, maxActiveTeams: 6 });
+  const c1 = store.config(); assert.deepEqual(c1.ticket, { maxTeams: 5 }); assert.equal(c1.maxActiveTeams, 6);
+  write({ ticket: { maxTeams: 99 } }); assert.equal(store.config().ticket.maxTeams, TICKET_LIMITS.maxTeams[1]);
+  write({ ticket: { maxTeams: 0 } }); assert.equal(store.config().ticket.maxTeams, 1, "below the range clamps up: a ticket always has at least one worker");
+  write({ ticket: "x", maxActiveTeams: "many" }); let c = store.config(); assert.equal(c.ticket.maxTeams, 3); assert.equal(c.maxActiveTeams, undefined, "a bad ceiling means no ceiling");
+  write({ ticket: { maxTeams: "abc" } }); assert.equal(store.config().ticket.maxTeams, 3);
+  write({ ticket: null, maxActiveTeams: false }); c = store.config(); assert.equal(c.ticket.maxTeams, 3); assert.equal(c.maxActiveTeams, undefined);
   write({ maxActiveTeams: 0 }); assert.equal(store.config().maxActiveTeams, 1, "a ceiling is at least 1");
-  write({ pollIntervalSeconds: 30, protectedBranches: ["main"] }); const c4 = store.config(); assert.equal(c4.pollIntervalSeconds, 30); assert.deepEqual(c4.mailbox, DEFAULT_CONFIG.mailbox, "every Beta.13 setting is read exactly as before");
+  write({ pollIntervalSeconds: 30, protectedBranches: ["main"] }); assert.equal(store.config().pollIntervalSeconds, 30);
 });
 
-test("config: ticket.requireMessagingDeny is ON by default; only the boolean false opts out, anything else keeps the safe default (on), and it never affects the worker ceiling", () => {
+test("config: Beta.14 mailbox settings and ticket.requireMessagingDeny are ignored (never an error, never a weaker or stronger rule) and named as obsolete", () => {
   const f = makeFixture(); const store = openStore(f.work); mkdirSync(store.ctx.stateDir, { recursive: true });
   const write = (o: unknown) => writeFileSync(store.configFile, JSON.stringify(o));
-  write({ ticket: { requireMessagingDeny: true, maxTeams: 2 } }); assert.deepEqual(store.config().ticket, { maxTeams: 2, requireMessagingDeny: true });
-  write({ ticket: { requireMessagingDeny: false, maxTeams: 2 } }); assert.deepEqual(store.config().ticket, { maxTeams: 2, requireMessagingDeny: false }, "the one explicit opt-out");
-  for (const v of ["false", 0, "no", null, [], {}, undefined]) { write({ ticket: { requireMessagingDeny: v } }); assert.equal(store.config().ticket.requireMessagingDeny, true, String(JSON.stringify(v))); assert.equal(store.config().ticket.maxTeams, 3); }
+  write({ ticket: { requireMessagingDeny: false, maxTeams: 2 }, mailbox: { wakeIntervalSeconds: 120, maxWakesPerSession: 2 } });
+  assert.deepEqual(store.config().ticket, { maxTeams: 2 }, "the old opt-out does not survive");
+  assert.deepEqual(store.obsoleteConfigKeys().sort(), ["mailbox", "ticket.requireMessagingDeny"]);
+  write({ ticket: { maxTeams: 2 } }); assert.deepEqual(store.obsoleteConfigKeys(), []);
 });

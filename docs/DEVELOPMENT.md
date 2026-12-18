@@ -21,6 +21,15 @@ It builds with Node alone (no dependencies, no network):
 node extensions/esspi-launcher/scripts/build-vsix.mjs
 ```
 
+The plugin bundles the built package (`plugins/esspi-ai-dev/launcher/`) so that `/esspi-ai-dev:setup` can install it. After changing the extension, rebuild and refresh the bundle, then check it:
+
+```bash
+node extensions/esspi-launcher/scripts/bundle-launcher.mjs          # rebuilds and writes the plugin's launcher/ bundle
+node extensions/esspi-launcher/scripts/bundle-launcher.mjs --check  # verifies it
+```
+
+Tests never reach a real VS Code: the test helper sets `ESSPI_LAUNCHER_CODE` to an empty value (no `code`), and tests that need one use a fake `code` script.
+
 See [extensions/esspi-launcher/README.md](../extensions/esspi-launcher/README.md) for the details.
 
 ## Related documents
